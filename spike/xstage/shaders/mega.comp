@@ -1,0 +1,106 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// The whole synthetic token as ONE dispatch: W persistent workgroups walk a static stage table. Stage s is cut into 16 KB units;
+// workgroup w takes units w, w+W, ... Between stages a grid barrier through one monotonic counter (every workgroup adds 1 per stage;
+// stage s waits for base + s*W). flags bit0 = preload: after its own work of stage s a workgroup issues the loads of its first two
+// units of stage s+1 BEFORE it waits (unless the stage's weights depend on the previous stage). Every wait is bounded; a wait that
+// gives up sets bit 31 of the counter (satisfies every later wait) and the run is reported as failed.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WV { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile coherent buffer U32C { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer DESC { uint v[]; };
+layout(push_constant) uniform PC {
+    uint64_t w;        // weights
+    uint64_t act0;     // activation buffers (u32 words)
+    uint64_t act1;
+    uint64_t ctr;
+    uint64_t tab;
+    uint64_t desc;     // per stage: unit offset, units, phops, ehops, dep, early (8 words)
+    uint ns;           // stages
+    uint W;            // workgroups in the grid
+    uint base;         // counter value at the start of this token
+    uint gbase;        // global index of the token's first stage (activation parity)
+    uint flags;        // bit0 preload
+    uint cap;          // poll cap per wait
+    uint zero;
+} pc;
+shared uint sh[8];
+shared uint go;
+void waitfor(uint target) {
+    if (gl_LocalInvocationID.x == 0u) {
+        U32C c = U32C(pc.ctr);
+        uint i = 0u;
+        uint v = c.v[0];
+        if ((pc.flags & 2u) != 0u) { while (v < target && i < pc.cap) { v = atomicAdd(c.v[0], 0u); i++; } }
+        else { while (v < target && i < pc.cap) { v = c.v[0]; i++; } }
+        if (v < target) { atomicOr(c.v[0], 0x80000000u); atomicCompSwap(c.v[3], 0u, target); }
+        go = v;
+    }
+    barrier();
+    memoryBarrierShared();
+}
+uvec4 ld(uint wbase, uint u, uint nu, uint j, uint tid) {
+    return u < nu ? WV(pc.w).v[wbase + u * 1024u + tid + 256u * j] : uvec4(0);
+}
+void main() {
+    const uint wg = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    U32C tb = U32C(pc.tab);
+    DESC D = DESC(pc.desc);
+    bool pre = (pc.flags & 1u) != 0u;
+    uvec4 r0[4], r1[4];     // loaded units 0 and 1 of the stage about to run
+    uint rs = 0xffffffffu;  // stage the registers were loaded for
+    for (uint s = 0u; s < pc.ns; s++) {
+        uint wbase = D.v[s * 8u] * 1024u, nu = D.v[s * 8u + 1u], ph = D.v[s * 8u + 2u], eh = D.v[s * 8u + 3u], dep = D.v[s * 8u + 4u];
+        // wait for the previous stage
+        if (s > 0u) waitfor(pc.base + s * pc.W);
+        else if (pc.base != 0u) waitfor(pc.base);
+        uint z = 0u;
+        if (ph != 0u) {
+            if (tid == 0u) { uint h = wg; for (uint i = 0u; i < ph; i++) h = tb.v[h & 16383u]; sh[0] = h & pc.zero; }
+            barrier(); z = sh[0]; barrier();
+        }
+        if (rs != s) {
+            for (uint j = 0u; j < 4u; j++) { r0[j] = ld(wbase + z, wg, nu, j, tid); r1[j] = ld(wbase + z, wg + pc.W, nu, j, tid); }
+        }
+        U32C xin = U32C(((pc.gbase + s) & 1u) != 0u ? pc.act1 : pc.act0);
+        U32C xout = U32C(((pc.gbase + s) & 1u) != 0u ? pc.act0 : pc.act1);
+        uint x = xin.v[tid];
+        uvec4 c0 = r0[0], c1 = r0[1], c2 = r0[2], c3 = r0[3];
+        uvec4 n0 = r1[0], n1 = r1[1], n2 = r1[2], n3 = r1[3];
+        for (uint u = wg; u < nu; u += pc.W) {
+            uint un = u + 2u * pc.W;      // the unit two steps ahead: loaded while the current one is consumed (k >= 2)
+            uvec4 m0 = n0, m1 = n1, m2 = n2, m3 = n3;
+            uvec4 l0 = uvec4(0), l1 = uvec4(0), l2 = uvec4(0), l3 = uvec4(0);
+            // lookahead of one unit beyond the two registers: unit k+2 is requested now and consumed two iterations later
+            if (un < nu) { l0 = ld(wbase + z, un, nu, 0u, tid); l1 = ld(wbase + z, un, nu, 1u, tid); l2 = ld(wbase + z, un, nu, 2u, tid); l3 = ld(wbase + z, un, nu, 3u, tid); }
+            uvec4 s4 = c0 + c1 + c2 + c3;
+            uint sv = x ^ (s4.x + s4.y * 3u + s4.z * 5u + s4.w * 7u);
+            sv = subgroupAdd(sv);
+            if (gl_SubgroupInvocationID == 0u) sh[gl_SubgroupID] = sv;
+            barrier();
+            if (tid == 0u) {
+                uint t = 0u;
+                for (uint i = 0u; i < gl_NumSubgroups; i++) t += sh[i];
+                if (eh != 0u) { uint h = t; for (uint i = 0u; i < eh; i++) h = tb.v[(h + i) & 16383u]; t += h & pc.zero; }
+                xout.v[u] = t;
+            }
+            barrier();
+            c0 = m0; c1 = m1; c2 = m2; c3 = m3;
+            n0 = l0; n1 = l1; n2 = l2; n3 = l3;
+        }
+        // arrive
+        if (tid == 0u) { memoryBarrierBuffer(); atomicAdd(U32C(pc.ctr).v[0], 1u); }
+        // preload the first two units of the next stage unless its weights depend on this stage
+        rs = 0xffffffffu;
+        if (pre && s + 1u < pc.ns) {
+            uint nb = D.v[(s + 1u) * 8u] * 1024u, nn = D.v[(s + 1u) * 8u + 1u], nd = D.v[(s + 1u) * 8u + 4u];
+            if (nd == 0u) {
+                for (uint j = 0u; j < 4u; j++) { r0[j] = ld(nb, wg, nn, j, tid); r1[j] = ld(nb, wg + pc.W, nn, j, tid); }
+                rs = s + 1u;
+            }
+        }
+    }
+}

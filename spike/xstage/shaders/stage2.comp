@@ -1,0 +1,100 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// One dependent stage of a synthetic token, in two shapes selected by push constants.
+//  barrier shape (wait1 = wait2 = 0, arrive = 0): the stage relies on a compute barrier before it, as the engine does today.
+//  counter shape: no barrier between dispatches. Every workgroup of every stage adds 1 to one monotonic counter when its output
+//  is written (release); a workgroup waits until the counter reaches the number of workgroups of all earlier stages (bounded poll).
+//  flags bit0 = preload: issue the weight loads BEFORE the late wait (the weights do not depend on the previous stage's output).
+//  wait1 = early wait for weights that depend on an earlier stage (routed experts after the router): taken before the loads.
+// A wait that gives up sets bit 31 of the counter, which satisfies every later wait, so a broken schedule ends fast and shows up.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WV { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile coherent buffer U32C { uint v[]; };
+layout(push_constant) uniform PC {
+    uint64_t w;        // weight slice of this stage
+    uint64_t ain;      // activation in (u32 words)
+    uint64_t aout;     // activation out, one word per workgroup
+    uint64_t ctr;      // counter word
+    uint64_t tab;      // 64 KB table of dependent-load chains
+    uint nvec;         // uvec4 count of the slice
+    uint phops;        // dependent hops after the early wait, before the weight loads
+    uint ehops;        // dependent hops after the reduction
+    uint zero;         // always 0 at run time, opaque to the compiler
+    uint wait1;        // counter value the early wait needs (0 = none)
+    uint wait2;        // counter value the late wait needs (0 = none)
+    uint flags;        // bit0 preload, bit1 arrive, bit2 count polls
+    uint cap;          // poll cap
+} pc;
+shared uint sh[8];
+shared uint go;
+void waitfor(uint target) {
+    if (target == 0u) return;
+    if (gl_LocalInvocationID.x == 0u) {
+        U32C c = U32C(pc.ctr);
+        uint i = 0u;
+        uint v = c.v[0];
+        if ((pc.flags & 8u) != 0u) { while (v < target && i < pc.cap) { v = atomicAdd(c.v[0], 0u); i++; } }
+        else { while (v < target && i < pc.cap) { v = c.v[0]; i++; } }
+        if (v < target) { atomicOr(c.v[0], 0x80000000u); atomicCompSwap(c.v[3], 0u, target); }
+        if ((pc.flags & 4u) != 0u) atomicMax(c.v[2], i);
+        go = v;
+    }
+    barrier();
+    memoryBarrierShared();
+}
+void main() {
+    const uint wg = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    U32C tb = U32C(pc.tab);
+    waitfor(pc.wait1);
+    uint z = 0u;
+    if (pc.phops != 0u) {
+        if (tid == 0u) {
+            uint h = wg;
+            for (uint i = 0u; i < pc.phops; i++) h = tb.v[h & 16383u];
+            sh[0] = h & pc.zero;
+        }
+        barrier();
+        z = sh[0];
+        barrier();
+    }
+    WV W = WV(pc.w);
+    uvec4 a0, a1, a2, a3;
+    uint base = wg * 1024u + tid + z;
+    bool pre = (pc.flags & 1u) != 0u;
+    if (pre) {
+        a0 = base < pc.nvec ? W.v[base] : uvec4(0);
+        a1 = base + 256u < pc.nvec ? W.v[base + 256u] : uvec4(0);
+        a2 = base + 512u < pc.nvec ? W.v[base + 512u] : uvec4(0);
+        a3 = base + 768u < pc.nvec ? W.v[base + 768u] : uvec4(0);
+    }
+    if (pc.wait2 != pc.wait1) waitfor(pc.wait2);
+    if (!pre) {
+        a0 = base < pc.nvec ? W.v[base] : uvec4(0);
+        a1 = base + 256u < pc.nvec ? W.v[base + 256u] : uvec4(0);
+        a2 = base + 512u < pc.nvec ? W.v[base + 512u] : uvec4(0);
+        a3 = base + 768u < pc.nvec ? W.v[base + 768u] : uvec4(0);
+    }
+    uint x = U32C(pc.ain).v[tid];
+    uvec4 s4 = a0 + a1 + a2 + a3;
+    uint s = x ^ (s4.x + s4.y * 3u + s4.z * 5u + s4.w * 7u);
+    s = subgroupAdd(s);
+    if (gl_SubgroupInvocationID == 0u) sh[gl_SubgroupID] = s;
+    barrier();
+    if (tid == 0u) {
+        uint t = 0u;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) t += sh[i];
+        if (pc.ehops != 0u) {
+            uint h = t;
+            for (uint i = 0u; i < pc.ehops; i++) h = tb.v[(h + i) & 16383u];
+            t += h & pc.zero;
+        }
+        U32C(pc.aout).v[wg] = t;
+        if ((pc.flags & 2u) != 0u) {
+            memoryBarrierBuffer();
+            atomicAdd(U32C(pc.ctr).v[0], 1u);
+        }
+    }
+}

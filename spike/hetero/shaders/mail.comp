@@ -1,0 +1,13 @@
+#version 450
+// The "stage A" of a hand-over probe: one lane publishes a serial number into a word the host polls.
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint MODE = 0;   // 0 coherent store, 1 atomicExchange, 2 store + memoryBarrierBuffer
+layout(push_constant) uniform PC { uint serial; } pc;
+layout(binding = 0, std430) coherent buffer M { uint m[]; };
+void main() {
+    if (gl_LocalInvocationID.x == 0u) {
+        if (MODE == 0u) m[0] = pc.serial;
+        else if (MODE == 1u) atomicExchange(m[0], pc.serial);
+        else { m[0] = pc.serial; memoryBarrierBuffer(); }
+    }
+}

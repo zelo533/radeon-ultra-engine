@@ -39,7 +39,7 @@ src/server/           HTTP API (OpenAI and Anthropic style)
 src/cli/              the `rue` program
 tools/                remote build tool (box), oracle tools, benchmark client and scripts, head study, replay tools
 docs/                 this file and the other documents
-spike/                the two measurement programs that set the design (dispatch cost, bandwidth roofline)
+spike/                stand-alone measurement programs: bandwidth and cache probes (`bw`), dispatch cost (`gap`), a second-queue prefetcher (`pf2q`), a synthetic token of 347 stages (`xstage`), host cores and PCIe (`hetero`), analysis of the stored bytes (`bytes`), round arithmetic (`window-algebra`)
 ```
 
 ## Build and test

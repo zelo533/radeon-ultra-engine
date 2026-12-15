@@ -1,0 +1,6 @@
+#version 450
+// The "stage B" of a hand-over probe: reads the word the host wrote after it saw stage A's mail, copies it out.
+layout(local_size_x = 32) in;
+layout(binding = 1, std430) coherent readonly buffer I { uint inw[]; };
+layout(binding = 2, std430) writeonly buffer O { uint o[]; };
+void main() { if (gl_LocalInvocationID.x == 0u) o[0] = inw[0]; }

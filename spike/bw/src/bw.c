@@ -42,6 +42,7 @@ static VkPhysicalDeviceProperties g_props;
 static VkPhysicalDeviceVulkan11Properties g_p11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES };
 static VkPhysicalDeviceVulkan13Properties g_p13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES };
 static double g_tsPeriod; static bool g_coop;
+static bool g_vmm;   // request the Vulkan memory model feature (only `bw icpin` needs it: its non-temporal shader variant uses it)
 static VkCommandPool g_cpool; static VkDescriptorSetLayout g_dsl; static VkPipelineLayout g_pl;
 static VkDescriptorPool g_dpool; static VkDescriptorSet g_ds; static VkQueryPool g_qp; static VkFence g_fence;
 static uint32_t g_maxGroupsX;
@@ -89,12 +90,15 @@ static void vk_init(void) {
     VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = g_coop ? &fcm : NULL,
         .subgroupSizeControl = VK_TRUE, .computeFullSubgroups = VK_TRUE, .shaderIntegerDotProduct = VK_TRUE, .synchronization2 = VK_TRUE };
     VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13,
-        .scalarBlockLayout = VK_TRUE, .shaderInt8 = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE, .uniformAndStorageBuffer8BitAccess = VK_TRUE };
+        .scalarBlockLayout = VK_TRUE, .vulkanMemoryModel = g_vmm, .shaderInt8 = VK_TRUE, .storageBuffer8BitAccess = VK_TRUE, .uniformAndStorageBuffer8BitAccess = VK_TRUE };
     VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12, .storageBuffer16BitAccess = VK_TRUE };
     VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11, .features.shaderInt16 = VK_TRUE };
-    const char *exts[] = { "VK_KHR_cooperative_matrix" };
+    const char *exts[] = { "VK_KHR_cooperative_matrix", "VK_AMD_device_coherent_memory" };
+    VkPhysicalDeviceCoherentMemoryFeaturesAMD fcoh = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD, .pNext = &f11, .deviceCoherentMemory = VK_TRUE };
+    uint32_t nexts = g_coop ? 1 : 0;
+    if (getenv("BW_COHERENT")) { f2.pNext = &fcoh; if (!g_coop) { exts[0] = exts[1]; nexts = 1; } else nexts = 2; }   // mall mode: uncached device memory types
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = g_coop ? 1 : 0, .ppEnabledExtensionNames = exts };
+        .enabledExtensionCount = nexts, .ppEnabledExtensionNames = exts };
     VKC(vkCreateDevice(g_pd, &dci, NULL, &g_dev));
     vkGetDeviceQueue(g_dev, g_qf, 0, &g_q);
 
@@ -652,18 +656,142 @@ static void run_small(MV *m, const char *tag, const MRes *tops, int ntop) {
     }
 }
 
+
+// ---------------------------------------------------------------- 5. does a hot region survive a sweep through the Infinity Cache?
+// Reads a hot buffer H twice (second read = warm), then sweeps a big buffer S, then reads H again. If the sweep does not
+// allocate in the cache, the read of H after the sweep is as fast as the warm read; otherwise it is as slow as a cold read.
+// Every dispatch is one submission of its own and reads at most 1 GiB (about 1.4 ms).
+static double mall_read(const Buf *data, uint64_t bytes, VkPipeline p, uint32_t tile) {
+    Buf *bs[6] = { (Buf *)data, &g_so }; bind_buffers(bs);
+    VkCommandBuffer cb = cb_begin();
+    vkCmdResetQueryPool(cb, g_qp, 0, 2); ts_write(cb, 0);
+    cmd_bind(cb, p); uint32_t pc[1] = { 0 }; cmd_dispatch(cb, pc, 1, (uint32_t)(bytes / tile), 1);
+    ts_write(cb, 1); cb_submit_wait(cb);
+    double us = read_ts_ns() / 1000.0; vkFreeCommandBuffers(g_dev, g_cpool, 1, &cb); return us;
+}
+static void mall_fill(Buf *b) {
+    VkCommandBuffer cb = cb_begin(); vkCmdFillBuffer(cb, b->b, 0, VK_WHOLE_SIZE, 0x3c003c00u); cb_submit_wait(cb); vkFreeCommandBuffers(g_dev, g_cpool, 1, &cb);
+}
+static Buf buf_new_flags(VkDeviceSize size, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, bool *ok) {
+    Buf r = { .size = size };
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VKC(vkCreateBuffer(g_dev, &bi, NULL, &r.b));
+    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(g_dev, r.b, &mr);
+    uint32_t t = find_mem(mr.memoryTypeBits, want, avoid);
+    if (t == UINT32_MAX) { *ok = false; vkDestroyBuffer(g_dev, r.b, NULL); memset(&r, 0, sizeof r); return r; }
+    VkMemoryAllocateInfo ma = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = t };
+    VKC(vkAllocateMemory(g_dev, &ma, NULL, &r.m)); VKC(vkBindBufferMemory(g_dev, r.b, r.m, 0)); *ok = true; return r;
+}
+static int cmp_dd(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static double med_of(double *v, int n) { qsort(v, n, sizeof *v, cmp_dd); return v[n / 2]; }
+static void cmd_mall(int reps) {
+    printf("# MALL: does a hot region survive a sweep? (shim loaded: %s)\n", getenv("LD_PRELOAD") ? getenv("LD_PRELOAD") : "no");
+    for (uint32_t i = 0; i < g_mem.memoryTypeCount; i++)
+        printf("# memory type %u: heap %u flags 0x%x\n", i, g_mem.memoryTypes[i].heapIndex, g_mem.memoryTypes[i].propertyFlags);
+    SCfg cf = { 4, 256, 4, 1, 0, 32 };
+    VkPipeline p = stream_pipe(&cf); uint32_t tile = scfg_tile_bytes(&cf);
+    g_so = buf_new(160u << 20, true);
+    const uint64_t SMAX = 1024ull << 20;
+    bool ok;
+    Buf sn = buf_new_flags(SMAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | 0x80u, &ok); mall_fill(&sn);
+    Buf su = buf_new_flags(SMAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | 0x80u, 0, &ok); bool have_uc = ok; if (ok) mall_fill(&su);
+    printf("# uncached device memory type available: %d\n", (int)have_uc);
+    uint64_t hots[] = { 16, 32, 64 }, sweeps[] = { 0, 32, 64, 128, 256, 512, 1024 };
+    for (int mode = 0; mode < (have_uc ? 3 : 1); mode++) {
+        // mode 0: S normal; mode 1: S uncached (H normal); mode 2: H uncached and S normal
+        for (int hi = 0; hi < 3; hi++) {
+            uint64_t hb = hots[hi] << 20; bool ok2;
+            Buf h = (mode == 2) ? buf_new_flags(hb, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | 0x80u, 0, &ok2)
+                                : buf_new_flags(hb, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | 0x80u, &ok2);
+            mall_fill(&h);
+            const Buf *S = (mode == 1) ? &su : &sn;
+            for (int si = 0; si < 7; si++) {
+                uint64_t sb = sweeps[si] << 20;
+                double cold[64], warm[64], after[64], sw[64]; int n = reps > 63 ? 63 : reps;
+                for (int r = -2; r < n; r++) {
+                    if (mode != 1 || sb == 0) mall_read(S, 1u << 20, p, tile);          // wake the card
+                    double c = mall_read(&h, hb, p, tile);                              // first read of H (cold if something else ran)
+                    double w = mall_read(&h, hb, p, tile);                              // second read (warm)
+                    double s = sb ? mall_read(S, sb, p, tile) : 0;                      // the sweep
+                    double a = mall_read(&h, hb, p, tile);                              // H after the sweep
+                    if (r >= 0) { cold[r] = c; warm[r] = w; sw[r] = s; after[r] = a; }
+                }
+                double mc = med_of(cold, n), mw = med_of(warm, n), ma = med_of(after, n), ms = med_of(sw, n);
+                printf("MALL|mode=%d(%s)|hotMiB=%llu|sweepMiB=%llu|first-read us=%.1f|warm us=%.1f (%.0f GB/s)|sweep us=%.1f (%.0f GB/s)|after-sweep us=%.1f (%.0f GB/s)|after/warm=%.2f\n",
+                       mode, mode == 0 ? "S normal" : mode == 1 ? "S uncached" : "H uncached,S normal", (unsigned long long)hots[hi], (unsigned long long)sweeps[si],
+                       mc, mw, hb / (mw * 1e3), ms, sb ? sb / (ms * 1e3) : 0.0, ma, hb / (ma * 1e3), ma / mw);
+                fflush(stdout);
+            }
+            buf_free(&h);
+        }
+    }
+    buf_free(&sn); if (have_uc) buf_free(&su); buf_free(&g_so);
+    vkDestroyPipeline(g_dev, p, NULL);
+}
+
+// ---------------------------------------------------------------- icpin: does a stream of non-temporal / coherent loads leave a hot set in the Infinity Cache?
+// One command buffer per trial: H read three times (hot), then S (a long cold stream) with the kernel under test, then H read twice. Timestamps between the phases.
+// If the stream does not evict H, the first read of H after S takes as long as the hot read (about 20 us for 48 MiB), else as long as a cold read (about 62 us).
+static void cmd_icpin(void) {
+    uint64_t N = 3072ull << 20; g_sN = N;
+    Buf d = buf_new(N, false), o = buf_new(160u << 20, true);
+    fill_words(&d, (uint32_t)(N / 4), 0);
+    Buf *bs[6] = { &d, &o }; bind_buffers(bs);
+    uint32_t spec[4] = { 256, 4, 1, 0 };          // wg 256, unroll 4, iters 1, lane-interleaved: 16 KiB per workgroup
+    const uint32_t TILE = 16384;
+    const char *names[3] = { "stream_v4", "stream_nt_v4", "stream_coh_v4" }; const char *label[3] = { "normal", "nontemporal", "coherent" };
+    VkPipeline pipe[3]; for (int i = 0; i < 3; i++) pipe[i] = make_pipe(names[i], spec, 4, 32, 256);
+    VkQueryPoolCreateInfo qpi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 16 };
+    VkQueryPool qp; VKC(vkCreateQueryPool(g_dev, &qpi, NULL, &qp));
+    uint32_t hs[] = { 24, 48, 64 }; uint32_t ss[] = { 256, 1024 };
+    printf("# icpin: H (hot set) and S (stream) sizes in MiB; times in us, medians of 9 trials; cold H = a region never read since the fill\n");
+    printf("# H MiB | S MiB | stream kernel | hot H | S | H after S (1st) | H after S (2nd) | cold H\n");
+    for (int hi = 0; hi < 3; hi++) for (int si = 0; si < 2; si++) for (int k = 0; k < 3; k++) {
+        uint32_t hg = (uint32_t)((uint64_t)hs[hi] * 1048576 / TILE), sg = (uint32_t)((uint64_t)ss[si] * 1048576 / TILE);
+        uint32_t hbase = 0, sbase = (uint32_t)((512ull << 20) / TILE), cbase = (uint32_t)((1792ull << 20) / TILE);
+        double v[16][9];
+        for (int tr = -1; tr < 9; tr++) {
+            VkCommandBuffer cb = cb_begin();
+            vkCmdResetQueryPool(cb, qp, 0, 16);
+            int q = 0;
+            #define TSW() vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, q++)
+            #define DISP(pi, base, groups) do { cmd_bind(cb, pipe[pi]); uint32_t pc[1] = { base }; cmd_dispatch(cb, pc, 1, groups, 1); cb_barrier(cb); } while (0)
+            // cold reference first (a region far from H and S), so that it is not in the cache: read once
+            TSW(); DISP(0, cbase + (uint32_t)(tr < 0 ? 0 : tr) * hg, hg); TSW();           // 0,1: cold H' (a fresh region each trial)
+            DISP(0, hbase, hg); DISP(0, hbase, hg); TSW();                                  // 2: H warmed
+            DISP(0, hbase, hg); TSW();                                                      // 3: hot H
+            DISP(k, sbase, sg); TSW();                                                      // 4: S
+            DISP(0, hbase, hg); TSW();                                                      // 5: H after S
+            DISP(0, hbase, hg); TSW();                                                      // 6: H after S again
+            VKC(vkEndCommandBuffer(cb));
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+            VKC(vkResetFences(g_dev, 1, &g_fence)); VKC(vkQueueSubmit(g_q, 1, &si, g_fence)); VKC(vkWaitForFences(g_dev, 1, &g_fence, VK_TRUE, 20ull * 1000000000ull));
+            uint64_t t[8]; VKC(vkGetQueryPoolResults(g_dev, qp, 0, 7, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+            if (tr >= 0) { v[0][tr] = (t[1] - t[0]) * g_tsPeriod / 1000; v[1][tr] = (t[3] - t[2]) * g_tsPeriod / 1000; v[2][tr] = (t[4] - t[3]) * g_tsPeriod / 1000;
+                           v[3][tr] = (t[5] - t[4]) * g_tsPeriod / 1000; v[4][tr] = (t[6] - t[5]) * g_tsPeriod / 1000; }
+            vkFreeCommandBuffers(g_dev, g_cpool, 1, &cb);
+        }
+        double cold = stat_of(v[0], 9).med, hot = stat_of(v[1], 9).med, st = stat_of(v[2], 9).med, a1 = stat_of(v[3], 9).med, a2 = stat_of(v[4], 9).med;
+        printf("ICPIN|%u|%u|%s|hot=%.1f|S=%.1f|after1=%.1f|after2=%.1f|cold=%.1f|S_GBps=%.0f\n", hs[hi], ss[si], label[k], hot, st, a1, a2, cold, ss[si] * 1.048576e6 / st / 1e3);
+    }
+}
+
 // ---------------------------------------------------------------- command line
 void cmd_coop(void);
 static int kind_of(const char *s) { for (int i = 0; i < 4; i++) if (!strcmp(s, kind_name[i])) return i; die("kind must be q8|f16|q4|q4n"); return 0; }
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: bw info | stream [GiB] | mv <kind> <rows> <K> [opts] | small <kind> <rows> <K> [opts] | coop\n"
+    if (argc < 2) { fprintf(stderr, "usage: bw info | stream [GiB] | mv <kind> <rows> <K> [opts] | small <kind> <rows> <K> [opts] | coop | mall [reps] | icpin\n"
                                     "opts: --layout L (q8: 0 gguf34-u16, 1 gguf34-dword-pairs, 2 repacked)  --roof GBps  --pool MiB  --top N  --geom wg,lpr,rpt,sg,red\n"); return 1; }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    g_vmm = !strcmp(argv[1], "icpin");
     vk_init(); print_card_hint();
     const char *cmd = argv[1];
     if (!strcmp(cmd, "info")) { cmd_info(); return 0; }
     if (!strcmp(cmd, "stream")) { cmd_stream(argc > 2 ? atof(argv[2]) : 2.5); return 0; }
     if (!strcmp(cmd, "coop")) { cmd_coop(); return 0; }
+    if (!strcmp(cmd, "mall")) { cmd_mall(argc > 2 ? atoi(argv[2]) : 15); return 0; }
+    if (!strcmp(cmd, "icpin")) { cmd_icpin(); return 0; }
     bool small = !strcmp(cmd, "small");
     if ((small || !strcmp(cmd, "mv")) && argc >= 5) {
         int kind = kind_of(argv[2]); uint32_t rows = atoi(argv[3]), K = atoi(argv[4]);

@@ -5,6 +5,17 @@
 // Each workgroup reduces one contiguous tile of ITERS*UNROLL*WG vectors. UNROLL loads are issued before they
 // are folded (loads in flight per thread). PATTERN 0: lane-interleaved (consecutive lanes read consecutive
 // vectors in every load); PATTERN 1: each thread reads UNROLL consecutive vectors.
+#ifdef NT
+// without the Vulkan memory model glslang ignores the qualifier ("Nontemporal without the Vulkan Memory Model is ignored")
+#extension GL_EXT_nontemporal_keyword : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+#define MQ nontemporal
+#elif defined(COH)
+#define MQ coherent
+#else
+#define MQ
+#endif
 #ifndef VEC
 #define VEC 4
 #endif
@@ -20,7 +31,7 @@ layout(constant_id = 1) const uint UNROLL = 4;
 layout(constant_id = 2) const uint ITERS = 4;
 layout(constant_id = 3) const uint PATTERN = 0;
 layout(push_constant) uniform PC { uint baseTile; } pc;   // first tile of this dispatch (rotating through the buffer)
-layout(binding = 0, std430) readonly buffer D { VT d[]; };
+layout(binding = 0, std430) MQ readonly buffer D { VT d[]; };
 layout(binding = 1, std430) writeonly buffer O { uint o[]; };
 uint fold(VT v) {
 #if VEC == 1

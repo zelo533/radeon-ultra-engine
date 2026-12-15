@@ -111,9 +111,10 @@ These were built, measured and removed or left off by default. Each is bit-ident
   not ordered (the harness fails a chain without barriers: it counts 1 where 257 is expected); a full memory barrier on the event marks changed nothing.
 * **A shader cannot poll host-written memory on this driver.** A kernel spinning on a word the host writes later (volatile load, atomics; word in
   VRAM over the BAR or in host-cached memory) never sees the write (5 of 5 variants timed out): the GPU L2 serves a stale line, and a shader's store to host
-  memory is not visible to the host before the fence. This is why the gate is a command-processor event wait and not an in-kernel spin.
+  memory is not reliably visible to the host before the fence (visible in one probe pattern, not in a chain of stages: `FINDINGS.md` 2.4). This is why the gate is a command-processor event wait and not an in-kernel spin.
 * **Other fusions that were not faster:** one dispatch for two matrices of the same tensor (qkv and z): no change; a decode-once `moe_down`: the
   kernel is not limited by the decode.
+* **What did work, outside the engine so far:** the Infinity Cache can be told per mapping not to allocate weights (a kernel flag that Vulkan and RADV never set); with a preload shim it took 3.4 to 6.4 % off the plain token with an identical token hash. The engine does not set it itself and the released speeds do not include it (`FINDINGS.md` 1.7).
 
 ## 5. Kernel families and the test harness
 

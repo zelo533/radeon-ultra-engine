@@ -4,7 +4,7 @@ CFLAGS  ?= -std=c17 -O2 -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE
 GLSLC   ?= glslc
 GFLAGS  := --target-env=vulkan1.3 -O -Ishaders
 
-SPV := build/stream_v1.spv build/stream_v2.spv build/stream_v4.spv \
+SPV := build/stream_v1.spv build/stream_v2.spv build/stream_v4.spv build/stream_nt_v4.spv build/stream_coh_v4.spv \
        build/fill_words.spv build/fill_q8.spv build/fill_q4.spv build/sgprobe.spv build/coop_i8.spv build/coop_i8_u4.spv build/coop_i8_u8.spv build/mv_i8.spv \
        build/mv_f16_r1.spv build/mv_f16_r2.spv build/mv_f16_r4.spv \
        build/mv_q4_r1.spv build/mv_q4_r2.spv build/mv_q4_r4.spv build/mv_q4n_r1.spv build/mv_q4n_r2.spv build/mv_q4n_r4.spv \
@@ -21,6 +21,10 @@ build:
 
 build/stream_v%.spv: shaders/stream.comp shaders/common.glsl | build
 	$(GLSLC) $(GFLAGS) -DVEC=$* -o $@ $<
+build/stream_nt_v%.spv: shaders/stream.comp shaders/common.glsl | build
+	$(GLSLC) $(GFLAGS) -DVEC=$* -DNT=1 -o $@ $<
+build/stream_coh_v%.spv: shaders/stream.comp shaders/common.glsl | build
+	$(GLSLC) $(GFLAGS) -DVEC=$* -DCOH=1 -o $@ $<
 build/fill_%.spv: shaders/fill_%.comp shaders/common.glsl | build
 	$(GLSLC) $(GFLAGS) -o $@ $<
 build/sgprobe.spv: shaders/sgprobe.comp | build
@@ -46,3 +50,8 @@ build/mv_i8.spv: shaders/mv_i8.comp | build
 clean:
 	rm -rf build
 .PHONY: all clean
+
+# experiment helper for `bw mall` (see src/mall_shim.c); run with LD_PRELOAD=build/mall_shim.so
+all: build/mall_shim.so
+build/mall_shim.so: src/mall_shim.c | build
+	$(CC) -O2 -shared -fPIC -o $@ $< -ldl

@@ -6,7 +6,20 @@
 
 ## Result
 
-**On one Radeon RX 7900 XT (20 GB), with the Qwen4-35B-A3B uncensored (abliterated) GSQ-RCO IQ3_S model file, Radeon Ultra Engine v1.0.0 was faster than each of the four other engines we could run on that card and file (Citron, AMD-Engine, llama.cpp with Vulkan, Strata) in every column we measured: plain decoding, code and thinking text with drafting, and reading a 7,810-token and a 37,224-token prompt.**
+**Radeon Ultra Engine is the fastest engine we know of for decoding the Qwen4-35B-A3B uncensored (abliterated) GSQ-RCO IQ3_S model file on a Radeon RX 7900 XT (20 GB).** On that card and file, v1.0.0 was faster than each of the four other engines we could run (Citron, AMD-Engine, llama.cpp with Vulkan, Strata) in every column we measured: plain decoding, code and thinking text with drafting, and reading a 7,810-token and a 37,224-token prompt. Its plain decode (252 tokens per second) is also above every published decode speed without speculation that we found for this model on a single Radeon RX 7000 card, and its speeds with drafting (538 and 342) are above every published single-card median or mean we found (the highest are 332, and 338.5 in one engine's opt-in sparse mode, both on an RX 7900 XTX with another quantisation; for thinking text that is a margin of 1 to 3 % on different prompts, so read it as level, and the code margin as real), as of 2026-12-14; the published figures are listed in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), section 7.
+That is the whole claim. It is about decoding, those four engines and versions, this card and file at stock settings, this client and these four prompts. Others have published higher prompt-reading speeds on other files and cards, so we do not claim the fastest prompt reading; and it is not a claim for any other card, file, driver or workload, or against engines we did not run or find.
+
+At a glance, tokens per second, every engine on the same card, file, client and prompts (best measured cell of each engine; details below and in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), section 5):
+
+| | this engine | next fastest engine | this engine is ahead by |
+|---|---:|---|---:|
+| plain decoding | 252 | Citron 190 | +33 % |
+| code, with drafting | 538 | Citron 396 | +36 % |
+| thinking text, with drafting | 342 | AMD-Engine 223 | +53 % |
+| reading a 7,810-token prompt | 4,996 | AMD-Engine 4,308 | +16 % |
+| reading a 37,224-token prompt | 5,047 | AMD-Engine 4,213 | +20 % |
+
+Measured by us on one card on 2026-12-12 (the other engines) and 2026-12-14 (this engine); the other engines were not tuned for this file by us or by their authors, and none ran on the file it was built for. The full table with all four engines and the ratios follows.
 
 All five engines ran on the same card, with the same model file, the same client (`tools/bench/rue_speed.py`), the same four requests, greedy sampling, stock clock and voltage and a power cap of 253 W (the card's default is 282 W). The other four were measured on 2026-12-12 and this engine on 2026-12-14. The table gives the best measured value of each engine in each column; versions, settings, what had to be patched to load the file and the fairness limits are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), section 5.
 
@@ -39,7 +52,8 @@ With every engine's own default launch instead the ratios are larger. AMD-Engine
 Drafting speed depends on the text: on two equally valid continuations of the code prompt (the greedy text and the text of a client that sends only a seed) the same engine accepted 77 and 71 % of drafted tokens with `--draft mtp` and 75 and 78 % with `--draft dflash2`.
 
 **What this does and does not say.** It is a statement about one card, one model file, four prompts, greedy decoding and the versions named, measured as tokens per second. None of the other engines was run on the file it was built for and none was tuned for this file by us or its author; this engine is built for exactly this file. Two of the others ran with local patches (Citron two small ones: its GPU-name check, and an environment switch that forces its prompt batch in the 4,096 rows; AMD-Engine seventeen, on an older commit, because its current head refuses this file). A different card, file, version or setting can change the order. The text of this engine with drafting equals its text without drafting; the other engines' does not (`docs/BENCHMARKS.md`, section 5).
-**Published results.** We found no published measurement of this exact file on a Radeon card. Published decode medians for a single card (270 to 332 tokens per second on an RX 7900 XTX with other quantisations, 125 to 190 on an RX 7900 XT) are below the code and thinking-text speeds above, but published prompt-reading speeds are higher than ours (6,188 on an RX 7900 XT with a 5-bit hybrid file and a 253,626-token prompt; 5,900 to 8,625 on the RX 7900 XTX with other engines and files). **We therefore make no claim of the fastest prompt reading against published figures.** Those results use other quantisations, prompts and operating systems and are not like-for-like (`docs/BENCHMARKS.md`, section 7).
+**What is not in these numbers.** (1) The Infinity Cache. The kernel can be told per mapping not to allocate weights in the card's last-level cache, a flag that Vulkan and the Mesa driver never set. With a preload shim (`spike/bw`) it made the plain decode token 3.4 to 6.4 % cheaper (+3.5 to +6.9 % tokens per second) with an identical token hash, measured on the plain benchmark only; drafting, the server, prompt reading and long context were not run under it, the engine does not set the flag itself yet, and **the other engines were not run with it**, so every table here is at stock settings and whether the others gain as well is not known ([`docs/FINDINGS.md`](docs/FINDINGS.md), section 1.7). (2) Card tuning is a separate setting, shown in its own table. (3) Published results of others are not like-for-like (see below); we make no claim of the fastest prompt reading against them.
+**Published results.** We found no published measurement of this exact file on a Radeon card. Published decode medians for a single card (270 to 332 tokens per second on an RX 7900 XTX with other quantisations, up to 338.5 in one engine's opt-in sparse mode; 125 to 190 on an RX 7900 XT) are below the code and thinking-text speeds above, but published prompt-reading speeds are higher than ours (6,188 on an RX 7900 XT with a 5-bit hybrid file and a 253,626-token prompt; 5,900 to 8,625 on the RX 7900 XTX with other engines and files). **We therefore make no claim of the fastest prompt reading against published figures.** Those results use other quantisations, prompts and operating systems and are not like-for-like (`docs/BENCHMARKS.md`, section 7).
 If you have measured Qwen4-35B-A3B faster than this on a Radeon RX 7000 card, with any engine, please open an issue with the card, driver, engine and version, model file and checksum, prompt and command ([`CONTRIBUTING.md`](CONTRIBUTING.md)); we will add it to the page and measure it on our card where we can.
 
 ### With the card tuned (a separate measurement, not part of the table above)
@@ -66,7 +80,7 @@ It is meant for people who own a similar Radeon card, and for their AI coding ag
 * **One model file.** Every number here, for the engine and for the card tuning alike, was measured with one model file, `Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_S-00001-of-00002.gguf` (the uncensored, abliterated build of Qwen4-35B-A3B in the 3-bit GSQ-RCO IQ3_S quantisation, with its n-gram table), on one Radeon RX 7900 XT. Another file, another quantisation or another card will give other numbers.
 * It is not a general GGUF runner, not an official AMD project, and not a way to run other models.
 * **Drafting never changes the output**: the text with `--draft mtp`, `dflash2`, `copy` or `auto` equals the text without drafting (see "What exact means" below).
-* Plain decode of 300 tokens per second was not reached, and the measurements of this version give no route to it without changing the weights or the way the driver treats the card's memory (a conclusion from measurements, not a proof; work on the second continues); 252 is 77 % of what streaming the weights at the measured ceiling would allow (`docs/STATUS.md`, 1).
+* Plain decode of 300 tokens per second was not reached. A token of this model streams about 2.2 GB (2,094.7 MB of weights, 126 MB of recurrent state, some attention cache); with every wait between its 347 dependent stages removed, a synthetic token with the engine's real stage list takes 2,832 us (353 tokens per second), and the engine takes 3,969 us (252 through the server is 77 % of the 328 tokens per second that streaming the file's 2.41 GB at the measured ceiling would allow). Two exact levers were measured outside the engine, the Infinity Cache flag above and a barrier-free chain of stages; projected plain speed with them built is about 282 expected and about 321 at the upper bound on the stock card, projections and not measurements (`docs/STATUS.md`, 1). Changes of the weights were examined on paper only and are not part of this engine.
 
 ## Requirements
 
@@ -82,7 +96,7 @@ git clone https://github.com/zelo533/radeon-ultra-engine.git && cd radeon-ultra-
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build -L unit        # tests that need neither a model file nor the card
-build/src/cli/rue version             # rue 1.0.0 (Radeon Ultra Engine)
+build/src/cli/rue version             # rue 1.0.1 (Radeon Ultra Engine)
 ```
 
 Tested in a Fedora 45 container with GCC 16.2.1, CMake 4.3.0, Ninja 1.13.2, glslc (shaderc 2026.4), Python 3.15.2 and Vulkan headers 1.4.363. On 16 threads the build took about 70 seconds without the oracle option and 130 seconds with it, the build tree is about 900 MB, and `ctest -L unit` took about 7 minutes (19 tests, 20 with the oracle option). The build prints a few compiler warnings in test programs and no errors. Other compilers and distributions were not tried.
@@ -129,7 +143,8 @@ Plain decode, the two model drafters and the copy drafter, batched prompt readin
 | document | what is in it |
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | the instruction set for an AI agent: check the machine, get the files, build, test, measure |
-| [`docs/FINDINGS.md`](docs/FINDINGS.md) | what was measured about the card and the driver, and what did not work |
+| [`docs/FINDINGS.md`](docs/FINDINGS.md) | what was measured about the card and the driver (including the Infinity Cache flag, the exact bytes and floor of a token, what a window row is made of), and what did not work |
+| `spike/` | stand-alone measurement programs with their own READMEs: bandwidth and cache probes and the no-allocate shim (`bw`), dispatch cost (`gap`), second-queue prefetcher (`pf2q`), a synthetic token of 347 stages (`xstage`), host cores and PCIe (`hetero`), analysis of the stored weights (`bytes`), round arithmetic (`window-algebra`). Build them only with the user's agreement: they put the card under full load |
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | method, tables, the other engines, published results, reproduction |
 | [`docs/CARD-TUNING.md`](docs/CARD-TUNING.md) | what the card's own clock and voltage settings add, and how to find them safely |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | the engine as built, and how it is verified |

@@ -1,0 +1,28 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Streaming read of two buffers in one dispatch. Workgroup g of every 64 reads buffer B (host memory) when
+// (g % 64) < kB, else buffer A (device memory); one tile = 256 threads x 8 x 2 x 16 B = 64 KiB per workgroup.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint baseA; uint baseB; uint kB; uint pad; } pc;
+layout(binding = 0, std430) readonly buffer A { uvec4 a[]; };
+layout(binding = 1, std430) readonly buffer B { uvec4 b[]; };
+layout(binding = 2, std430) writeonly buffer O { uint o[]; };
+const uint UNR = 8, ITERS = 2;
+void main() {
+    uint g = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x;
+    uint blk = g / 64u, r = g % 64u;
+    bool isB = r < pc.kB;
+    uint tile = isB ? (pc.baseB + blk * pc.kB + r) : (pc.baseA + blk * (64u - pc.kB) + (r - pc.kB));
+    uint base = tile * (ITERS * UNR * 256u);
+    uvec4 acc = uvec4(0);
+    for (uint it = 0; it < ITERS; it++) {
+        uvec4 v[UNR];
+        for (uint u = 0; u < UNR; u++) {
+            uint ix = base + (it * UNR + u) * 256u + lid;
+            v[u] = isB ? b[ix] : a[ix];
+        }
+        for (uint u = 0; u < UNR; u++) acc ^= v[u];
+    }
+    uint x = subgroupXor(acc.x ^ acc.y ^ acc.z ^ acc.w);
+    if (subgroupElect()) o[g * 8u + gl_SubgroupID] = x;
+}

@@ -17,13 +17,32 @@ What works, what does not, and why. Each item says what was measured or read in 
 
 ### 1. Plain decode of 300 tokens per second was not reached
 
-Plain decode takes 3.97 ms of card time per token (250 tokens per second in process, 252 through the server). A token reads about 2.41 GB of weights; the streaming ceiling measured on
+Plain decode takes 3.97 ms of card time per token (250 tokens per second in process, 252 through the server). A token reads about 2.41 GB of weights (every tensor byte of the file; see below for what the engine streams); the streaming ceiling measured on
 this card is 791 GB/s, so reading the weights takes 3.05 ms at best (328 tokens per second; plain decode reaches 77 % of that) if every byte streamed at the ceiling. 300 tokens per second is 3.33 ms,
 which would need the whole token, including every small dependent stage, at 91 % of that ceiling (2.41 GB in 3.33 ms is 723 GB/s). The measurements say why that does not happen:
 large matrices reach 91 to 97 % of the ceiling, but matrices below 2 MB run at 450 to 650 GB/s, a dependent stage costs 1 to 1.6 us whatever it moves (the
 greedy plan has 347 of them, section 4 of `ARCHITECTURE.md`: 0.35 to 0.55 ms of the 3.97 ms; added to the 3.05 ms of an ideal stream that is 3.4 to 3.6 ms, 278 to 294 tokens per second, as a rough estimate), and the attempts to hide those costs (reading weights ahead, replacing barriers by in-kernel counters,
 fusing across the dependency) were measured and are zero-sum or slower. What remains is fewer bytes per token, which means other weights (a smaller quantisation
 or fewer routed experts per token), or a different driver behaviour. This is a conclusion from the measurements, not a proof.
+
+What the study of 2026-12-14 added (numbers, conditions and what was not tested: `FINDINGS.md` sections 1.7, 3, 6.8 to 6.10 and 9; none of it is in the released speeds):
+
+* **The floor.** The 2.41 GB above are every tensor byte of the file. The engine streams 2,094.7 MB of weights per token at the positions of the plain benchmark (2,115.7 MB from position 2,051 on) and moves another 126 MB for the recurrent state (read and written) and about 14 MB of attention cells: about 2.2 GB. A synthetic token with the engine's real stage list and byte counts and **every wait removed** takes 2,832 us (781 GB/s, 353 tokens per second); 300 tokens per second (3,333 us) is 85 % of that floor and 350 is 99 %.
+  The engine's 3,969 us are 1,137 us above it; it averages 557 GB/s, 70 % of the 791 GB/s ceiling. Where those 1.1 ms go: per stage type, per boundary and in one traced stage, `FINDINGS.md` section 3.
+* **The exact levers that were measured, with their corrected sizes** (all keep the output bit-identical; plain decode unless stated). The Infinity Cache can be told not to allocate weights: **-3.4 % (weights only) to -6.4 % of the token time, +3.5 to +6.9 % tokens per second** [the in-process rates measured +3.4 to +3.5 % for the weights-only variant and +6.9 % for the 64 MiB variant], token hash unchanged in 12 of 12 runs, measured with a preload shim on the plain benchmark only (a second person reproduced the weights-only case: -3.6 %); the round loop, the server, prompt reading and long context were not run under it, code and thinking text are computed from window costs (+3.5 % and +4.7 %), and the engine does not set the flag itself yet (`FINDINGS.md` 1.7).
+  A barrier-free chain with counters and weight loads before the wait: -12.7 % on a synthetic token, expected 1.5 to 7 % in the engine (central 3.5 %), not built, and unsafe unless every activation read is coherent (`FINDINGS.md` 3.2, 9). Moving the attention gate rows -0.15 %, the expert-kernel prologue overlap -0.15 %, a larger compiler scheduler window -0.35 % (needs a driver the user builds). Lazy state write-back 0 to +0.5 % and a lossless BF16 repack +0.3 to +0.7 % (both computed, not timed).
+* **What does not add anything:** host cores, the integrated GPU and weights over PCIe (at most +0.8 %), entropy coding, duplicates, low rank or pair fusion of the stored weights, a persistent dispatch for the token, the second-queue prefetcher (-1.7 % when built into the engine, and it competes with the cache flag), non-temporal loads, a newer driver release (`FINDINGS.md` 6.1, 6.8 to 6.10).
+* **Expected and upper-bound speeds on the stock card if the exact levers above were built** (projections from the figures above, with overlaps removed; **not measurements and not promises** [assumption]); today's values are the upper ends of the released ranges:
+
+  | tokens per second | plain | code (DFlash2) | thinking text (MTP) |
+  |---|---:|---:|---:|
+  | released v1.0.0 | 252 | 540 | 343 |
+  | the cache flag in the engine and the two smallest items, built | about 270 (+7 %) | about 560 (+4 %) | about 358 (+4 %) |
+  | plus the open leads of `FINDINGS.md` section 9 at the middle of their ranges (counter edges, lazy state write-back, the BF16 repack, the expert pair cost, the hyper-connection read at 2 and 3 columns, the draft-head correction; the sum is not a measurement) | about 282 (+12 %) | about 582 (+8 %) | about 377 (+10 %) |
+  | upper bound: every exact lever at the top of its range, no overlap penalty | about 321 (+27 %) | about 610 (+13 %) | about 405 (+18 %) |
+
+  So 300 tokens per second plain is above the expected figure and below the upper bound: it is not excluded, and it needs both large levers to work. The code and thinking figures rest on window costs that were not run under the flag.
+* **Changes of the weights** (fewer bits for the hyper-connection and shared-expert weights, 6 instead of 8 routed experts per token, the state in bf16) were examined **on paper only** and are not part of this engine: by arithmetic on bytes they add up to about +12.5 % of plain speed (+17 % with 6 experts), they change the output, and no quality measurement exists.
 
 ### 2. Some sampling settings at temperature above 0 do not draft, and use a CPU sampler
 

@@ -3,6 +3,25 @@
 All notable changes are listed here, newest first. Versioning: see "Versioning" in `README.md`.
 Every number names its conditions: Radeon RX 7900 XT 20 GB, Mesa RADV 26.3.1, model file `Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_S-00001-of-00002.gguf` with the n-gram table named in `docs/MODEL-FILES.md`, stock clock and voltage, power cap 253 W, greedy sampling, 700 generated tokens, through `rue serve`, client `tools/bench/rue_speed.py`, release gate of 2026-12-14 unless stated otherwise.
 
+## [1.0.1] - 2026-12-14
+
+Documents and stand-alone measurement programs only. No change to `src/`, to the engine's behaviour, speeds or tests; the figures and the gate of 1.0.0 stand (the version number in `CMakeLists.txt` is the only change the build sees).
+
+### Added
+- `docs/FINDINGS.md`: the Infinity Cache can be steered by a per-mapping kernel flag (section 1.7: mechanism, +3.5 to +6.9 % plain tokens per second with a preload shim, what was not tested, how to try it); the exact bytes of a token (2,094.7 MB of weights at the positions of the plain benchmark, 2,115.7 MB from position 2,051, 126 MB of state), the 2,832 us no-wait floor of a token with the real stage list, what a stage boundary is in the command stream and the trace of one stage (section 3.1-3.5); what a verification-window row is made of and the cost of windows of 9 to 16 rows as a prototype (section 5.2); more dead ends with their numbers: the prefetcher inside the engine (-1.74 %), one persistent dispatch, host cores, the integrated GPU and PCIe, entropy/duplicates/low rank of the stored weights, tree and hybrid drafting, the selector fine-tune pilot, a newer driver release and compiler switches, non-temporal loads (sections 6.1 to 6.10); open leads rewritten (section 9).
+- `docs/STATUS.md`: the floor arithmetic, the measured exact levers with their sizes, and projected speeds for plain, code and thinking text on the stock card, labelled as projections.
+- `spike/`: `bw mall`, `bw icpin` and `mall_shim.so` (the no-allocate shim), `xstage`, `hetero`, `bytes`, `window-algebra`, each with a README (what it measures, how to build and run it, the result on the tested card).
+
+### Corrected
+- The plain benchmark streams 2,094.7 MB of weights, not 2,115 MB; the token also moves 126 MB of state. The attn_proj row of the stage profile is the sparse plan's bytes. A shader's store to host memory is "not reliably" visible to the host before the fence, not "not visible". The Infinity Cache size sentence referring to 96 MB was removed (the card has 80 MB).
+
+### Checked
+- Sources under `src/` and `cmake/` are byte-identical to 1.0.0, so its gate stands (unit 20 of 20, card suites 59 of 59). This tree was built from a fresh export on a second machine (GCC 16.2.1, CMake 4.5.1, no model file, no card): 1,003 build steps without error, `rue version` prints `rue 1.0.1`, `ctest -L unit` 19 of 19 (the 20th test needs the oracle option).
+- The stand-alone programs under `spike/` build from the same export (`make` in `bw`, `gap`, `pf2q`, `xstage`, `hetero`; the Python programs parse and `window-algebra` runs). The new ones were measured on the card in the form their READMEs report; afterwards input limits and bounds were added, and that final form was built but not run on the card again.
+
+### Known limits (additions)
+- The cache flag is not set by the engine and is not in any released number; it was measured on the plain benchmark only, and the other engines were not run with it.
+
 ## [1.0.0] - 2026-12-14
 
 First public version.
