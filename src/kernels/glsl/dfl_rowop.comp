@@ -1,0 +1,96 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+#include "dfl_common.glsl"
+// dfl_rowop: the row-wise glue of the DFlash2 drafter, one workgroup per row t (2048 values, wave32 x 8):
+//     y   = CONV ? conv(x)[t] : x[t]            the dynamic depthwise causal convolution of dflash2.cpp: with the coefficients of row t
+//                                               w_tap[c] = dyn[t][SIDE*256 + tap*128 + c/16] + base[c + 2048 * (tap + 2*SIDE)]
+//                                               conv[t][c] = w_0 * x[t][c] + w_1 * x[t-1][c]   (x[-1] = 0: rows are one block)
+//     v   += RES ? res[t] : 0
+//     hout[t] = v                                (W_H)
+//     n   = NORM ? (v * 1/sqrt(mean(v^2) + 1e-6)) * gamma : v        (ggml's rms norm, then the weight multiply: two roundings)
+//     nout[t] = RND ? bf16(n) : n                (W_N)
+//     act32(n) -> oq / od / os, flat block index t * 64 + b   (A32)
+// START = 1: the input rows are the block's token embeddings: row 0 from x, rows >= 1 from x1 (floats, 2048).
+// Used for: the first norm of the block, conv + act32 (before the q/k/v and the FFN products), conv + residual + norm (after the attention and the FFN),
+// the norm of the injected context vector, the final norm.
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint CONV = 0;
+layout(constant_id = 2) const uint SIDE = 0;
+layout(constant_id = 3) const uint RES = 0;
+layout(constant_id = 4) const uint NORM = 1;
+layout(constant_id = 5) const uint W_H = 0;
+layout(constant_id = 6) const uint W_N = 0;
+layout(constant_id = 7) const uint START = 0;
+layout(constant_id = 8) const uint RND = 0;
+layout(constant_id = 9) const uint A32 = 1;
+layout(push_constant, std430) uniform PC {
+    RoF32 x;
+    RoF32 x1;
+    RoF32 dyn;
+    RoF32 base;
+    RoF32 res;
+    RoF32 gamma;
+    RwF32 hout;
+    RwF32 nout;
+    RwU32 oq;
+    RwF32 od;
+    RwI32 os;
+    uint xs;      // row stride of x / res / hout / nout in floats
+    uint dyns;    // row stride of dyn in floats
+} pc;
+shared float sh_ss[8];
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    // phase 1: every load of the row (nothing is stored before them, so they are all in flight together)
+    float xv[8], xp[8], w0[8], w1[8], rv[8], gv[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        const uint idx = (wave * 8u + j) * 32u + lane;
+        if (START != 0u) xv[j] = (t == 0u) ? pc.x.v[idx] : pc.x1.v[idx];
+        else xv[j] = pc.x.v[t * pc.xs + idx];
+        if (CONV != 0u) {
+            const uint g = idx >> 4;
+            w0[j] = pc.dyn.v[t * pc.dyns + SIDE * 256u + g] + pc.base.v[idx + 2048u * (2u * SIDE)];
+            w1[j] = pc.dyn.v[t * pc.dyns + SIDE * 256u + 128u + g] + pc.base.v[idx + 2048u * (1u + 2u * SIDE)];
+            xp[j] = (t > 0u) ? pc.x.v[(t - 1u) * pc.xs + idx] : 0.0;
+        }
+        if (RES != 0u) rv[j] = pc.res.v[t * pc.xs + idx];
+        if (NORM != 0u) gv[j] = pc.gamma.v[idx];
+    }
+    float v[8];
+    float ss = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        float y = xv[j];
+        if (CONV != 0u) y = fma(w1[j], xp[j], w0[j] * xv[j]);
+        if (RES != 0u) y += rv[j];
+        v[j] = y;
+        ss = fma(y, y, ss);
+    }
+    float scale = 1.0;
+    if (NORM != 0u) {
+        ss = subgroupAdd(ss);
+        if (lane == 0u) sh_ss[wave] = ss;
+        barrier();
+        float tot = 0.0;
+        [[unroll]] for (uint w = 0u; w < 8u; w++) tot += sh_ss[w];
+        scale = 1.0 / sqrt(tot * (1.0 / 2048.0) + 1e-6);
+    }
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        const uint idx = (wave * 8u + j) * 32u + lane;
+        if (W_H != 0u) pc.hout.v[t * pc.xs + idx] = v[j];
+        float n = v[j];
+        if (NORM != 0u) n = (v[j] * scale) * gv[j];
+        if (W_N != 0u) pc.nout.v[t * pc.xs + idx] = (RND != 0u) ? dfl_bf16(n) : n;
+        if (A32 != 0u) {
+            Act32Out o = act32_block(n);
+            act32_store(o, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), t * 64u + wave * 8u + j);
+        }
+    }
+}

@@ -1,0 +1,12 @@
+#version 450
+// inc that also (re)writes the indirect dispatch arguments of the next dispatch (args = {1,1,1}).
+layout(local_size_x = 32) in;
+layout(binding = 0) buffer InB   { uint v[]; } inb;
+layout(binding = 1) buffer OutB  { uint v[]; } outb;
+layout(binding = 2) buffer ArgsB { uint a[]; } args;
+void main() {
+    if (gl_LocalInvocationID.x == 0u) {
+        outb.v[0] = inb.v[0] + 1u;
+        args.a[0] = 1u; args.a[1] = 1u; args.a[2] = 1u;
+    }
+}

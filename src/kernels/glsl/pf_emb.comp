@@ -1,0 +1,35 @@
+#version 450
+// pf_emb: chunk start. The BF16 embedding rows of T tokens become the four residual streams:  R[t][s][i] = float(emb[t][i]) for s = 0..3.
+// Two sources (spec GATHER, same convention as step_begin):
+//   GATHER = 0: rows already gathered by the HOST into a staging area: row t at emb + t * emb_stride bytes (2 * 2048 bytes per row used)
+//   GATHER = 1: emb is the device BF16 token table, row t = table[tok[t]] (4096 bytes per row)
+// Grid: x = ceil(512 / WG), y = ceil(T / TPT). Each thread: 4 bf16 in, 4 streams x float4 out (32 KB per token written).
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint GATHER = 0;
+layout(constant_id = 2) const uint TPT = 1;
+layout(push_constant, std430) uniform PC {
+    RoU32x2 emb;
+    RoU32 tok;
+    RwV4 R;         // [T][4][2048] f32
+    uint T, emb_stride;
+} pc;
+
+void main() {
+    const uint i4 = gl_GlobalInvocationID.x;
+    if (i4 >= 512u) return;
+    const uint t0 = gl_WorkGroupID.y * TPT;
+    for (uint k = 0u; k < TPT; ++k) {
+        const uint t = t0 + k;
+        if (t >= pc.T) break;
+        uint64_t eb = uint64_t(pc.emb);
+        if (GATHER == 0u) eb += uint64_t(t) * uint64_t(pc.emb_stride);
+        else eb += uint64_t(pc.tok.v[t]) * uint64_t(4096);
+        const uvec2 e = RoU32x2(eb).v[i4];
+        const vec4 v = vec4(hc_bf16(e.x & 0xFFFFu), hc_bf16(e.x >> 16u), hc_bf16(e.y & 0xFFFFu), hc_bf16(e.y >> 16u));
+        [[unroll]] for (uint s = 0u; s < 4u; ++s) pc.R.v[(t * 4u + s) * 512u + i4] = floatBitsToUint(v);
+    }
+}

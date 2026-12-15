@@ -1,0 +1,120 @@
+# Status and known limits
+
+What works, what does not, and why. Each item says what was measured or read in the source. Measurements are from the setup of `BENCHMARKS.md`
+(one RX 7900 XT, Mesa RADV 26.3.1, one model file, 2026-12-13 and 2026-12-14).
+
+## What works
+
+* Plain decode of the model on the card through `rue serve` and `rue generate`: 252 tokens per second, 250 in the in-process benchmark.
+* Drafting with the model's own draft block (MTP), the DFlash2 drafter (optional file) and a copy drafter; every drafting configuration produces the same
+  text as plain decode (greedy, sampled over the whole vocabulary, and sampled with top-k up to 32, top-p and penalties). 510 to 540 tokens per second on the code prompt, 311 to 343 on the thinking prompt (greedy).
+* Sampling on the card with the server's own defaults (top-k 20, top-p, presence penalty), exact against its CPU twin, at 246 tokens per second plain and 310 to 512 with drafting (`BENCHMARKS.md` 3.2).
+* Batched prompt reading on the matrix cores: 5,000 to 5,450 tokens per second, about 1 % less with drafters attached.
+* OpenAI-style and Anthropic-style endpoints, streaming, tools in the prompt format, prompt reuse for a conversation, cancellation, an API key.
+* The CPU reference (`--backend ref`) as the specification and test oracle.
+
+## Known limits
+
+### 1. Plain decode of 300 tokens per second was not reached
+
+Plain decode takes 3.97 ms of card time per token (250 tokens per second in process, 252 through the server). A token reads about 2.41 GB of weights; the streaming ceiling measured on
+this card is 791 GB/s, so reading the weights takes 3.05 ms at best (328 tokens per second; plain decode reaches 77 % of that) if every byte streamed at the ceiling. 300 tokens per second is 3.33 ms,
+which would need the whole token, including every small dependent stage, at 91 % of that ceiling (2.41 GB in 3.33 ms is 723 GB/s). The measurements say why that does not happen:
+large matrices reach 91 to 97 % of the ceiling, but matrices below 2 MB run at 450 to 650 GB/s, a dependent stage costs 1 to 1.6 us whatever it moves (the
+greedy plan has 347 of them, section 4 of `ARCHITECTURE.md`: 0.35 to 0.55 ms of the 3.97 ms; added to the 3.05 ms of an ideal stream that is 3.4 to 3.6 ms, 278 to 294 tokens per second, as a rough estimate), and the attempts to hide those costs (reading weights ahead, replacing barriers by in-kernel counters,
+fusing across the dependency) were measured and are zero-sum or slower. What remains is fewer bytes per token, which means other weights (a smaller quantisation
+or fewer routed experts per token), or a different driver behaviour. This is a conclusion from the measurements, not a proof.
+
+### 2. Some sampling settings at temperature above 0 do not draft, and use a CPU sampler
+
+Drafting verifies drafted tokens against draws that depend only on seed, position, the logits of the row and (with penalties) the counts of the tokens generated so far; that holds for greedy requests, for sampling
+over the whole vocabulary without penalties, and for the K-list head: `top_k` 1 to 32 (1 to 25 when a penalty is set, because a verification window of 8 rows carries up to 7 drafted tokens into the 32-entry lists), any `top_p`, any presence, frequency
+and repetition penalty, which run exactly on the card in plain steps and in windows. What does not: `top_p` below 1 without a `top_k` (the nucleus of the whole vocabulary needs the sum over all 248,320 logits; the card decides it when
+the 20 best entries already reach `top_p`, otherwise the CPU sampler does), a penalty without a `top_k`, `top_k` above the limits and a repetition penalty <= 0 run without drafting and read the logits back (1 MB per token; 188.7 tokens per second when
+measured, against 232 for the card paths then). The server's own defaults always set `top_k` 20, so they run on the card and draft (`USAGE.md`, 4.3); a client reaches the CPU sampler only by sending `top_k: 0` or a large `top_k` with a penalty or a `top_p` below 1.
+The K-list head's threshold bound is empirical like the greedy head's (measured maximum times 1.5, no violation in the tens of thousands of columns compared); a column it cannot decide takes an exact slow path (full logits and the CPU twin of the head), which fired 0 times in those columns and is tested by forcing it (`RUE_KHEAD_FORCE`).
+Drafting acceptance under sampling is lower than under greedy (the drafters propose their best guess): 462 to 512 against 527 to 540 on the code request.
+
+### 3. Windows up to 8 rows, cut at position 2,051
+
+A verification window holds at most 8 rows. Wider windows (12, 16, 24, 32) were designed and not built. A window never spans position 2,051, where attention changes from the dense
+plan to the indexer plan (the sparse plan leaves unused selection entries unset, so it cannot serve earlier positions); the windows that start at positions 2,044 to 2,050 are narrower.
+The copy drafter could use wider windows on copy-heavy edits (a CPU replay gave 12 to 19 tokens per round at widths 16 to 32).
+
+### 4. Context limit 65,536
+
+The indexer plan runs `idx_select` with 16 candidates per thread (16,384 blocks of 4 cells); a larger context is refused at load. The DFlash2 drafter is switched off at positions of 131,056
+and above (a limit that the 65,536 context never reaches). Sparse attention was tested through 37,999 cells in the kernel tests and 37,224-token prompts end to end; **a prompt close to 65,536
+tokens was never read.**
+
+### 5. One live sequence on the card
+
+The card holds one sequence state. A second session takes it over and the first re-reads its prompt when it is used again (`--slots` above 1 thrashes). No concurrent clients were tested.
+
+### 6. The head's bound table is valid for one model file
+
+The two-stage head's per-workgroup error bounds were measured on one file's output matrix (`ARCHITECTURE.md`, 6). The engine now fingerprints the matrix at load (0.08 to 0.09 CPU
+seconds) and falls back, with one warning line, to the exact full head for any other file: correct, 7 % slower (230.9 against 249.0 tokens per second in the in-process benchmark, same tokens).
+A table for another file is made with `tools/headstudy` (`tools/headstudy/README.md`). The bound itself is empirical (measured maximum times 1.5): 0 violations in the
+calibration and held-out positions, no proof.
+
+### 7. Prompt-reading dense products use an accumulator form that differs from decode's
+
+The matrix-core products start the int32 accumulator at a float bit pattern and apply the weight scale with one fused multiply-add, so the integer part is exact (all sums below 2^22) but
+the float step differs from decode's; the error is below one integer count per 32-weight group, within the kernels' tolerance of 1e-5 of the sum of absolute terms. The model amplifies such
+differences: after a batched read the first decode step has the same top-1 token as after a decode-step read in every case tried, but the greedy streams separate wherever the margin between the two
+best tokens is small (identical for 5 to 42 of 64 tokens, 10 of 32 in one case), and both streams are valid.
+
+### 8. A request that continues a cached conversation can give different text from a cold read of the same prompt
+
+The rows kept in the session stay as they were computed: the answer by decode steps or verification windows, the earlier prompt in chunks that ended at other positions. A fresh read of the whole prompt computes
+all of them in chunks (except the last token, which goes through a decode step). Both are correct evaluations (`ARCHITECTURE.md`, 10), and they differ in the way two correct evaluations of this model differ: a prompt fed in parts against the same tokens in one feed gave
+a first-token KL of 1.4e-3 to 5.2e-3 in five cases (a 2,099-token text split in four different ways, a 5,300-token text cut at 4,099) and 5.5e-2 in one case where the two best next tokens were 0.47 logits apart.
+`cache_prompt: false` forces a full re-read. With drafting on or off the text of one request in one cache state is the same (greedy, or sampled with a fixed seed).
+
+In the cases tested, the state after a full read did not depend on what the card's memory held before. Before the fix of the sparse value fetch it did. The sparse attention of the batched read loaded the
+not yet written value cell behind a chunk's last row and multiplied it by a probability of exactly zero; a negative leftover value made that a negative-zero term, which, as far as the experiments show (the instruction set was not checked), changes the matrix-core sum: 8 to 19
+of the 128 output scales of that row changed, by one unit in the last place in the case that was inspected. The model amplified it: against the same read on fresh memory the first-token KL was 3.5e-4 to 5.1e-3 with
+the top token unchanged in the 12 comparisons made with the test tool (the old fetch can be switched back on for this: `RUE_PF_ATTN2_ABL=256 rue-pfpoison --mode right`), and through the server the second of two
+alternating reads of a 7,810-token and a 37,224-token prompt returned other answer text than the first. Exposed were reads in which the last row of a chunk sat at an even position from 2,052 on (for example every prompt
+of even length above 2,052 tokens) on an engine that had read a long prompt before. The fetch now loads zero there, as the dense form always did. A poison mode guards it: before every
+chunk the plan's workspace and the staging rows are filled, and at the start of every read the sequence's not yet written cells, with zeros, finite patterns, NaN or random words (or the cells are left as the previous read
+left them; another prompt's leftovers in `gpu_pfpoison_right`), and the sequence state has to come out bit-identical (`ctest -R gpu_pfpoison`, `DEV.md`).
+
+### 9. Tested on one card, one driver
+
+RX 7900 XT (Navi 31), Mesa RADV 26.3.1, Linux, one host. The default device choice is the PCI id of that card; other RDNA3 cards might work through `RUE_DEVICE` and were not tried, and nothing is claimed for them. The
+kernel parameters (workgroup sizes, tiles, lanes) were tuned on this card. The look-ahead loop relies on the driver executing a host-set event wait in a command buffer, which the Vulkan validation layer does
+not accept (`ARCHITECTURE.md`, 4.2); `RUE_GATE=sem` is the legal fallback, 2 tokens per second slower. A step that is queued when the process is stopped with SIGSTOP or killed with SIGKILL leaves the card waiting until
+the kernel driver's job timeout. A host thread is spun at every token boundary: on a loaded host decode is slower.
+
+### 10. No Windows build
+
+The code uses POSIX calls (memory mapping, sockets, signals) and was built with GCC on Linux only.
+
+## Other things that are not done or not verified
+
+* **Reading with drafters attached is 0.8 to 1.3 % slower** (it was 6 to 7 % while the MTP drafter caught up in passes of 8 rows; a stage profile puts the remaining cost of the catch-up at 1.5 us per prompt token, 0.8 % of the read).
+  A nondeterminism of the batched read seen earlier (the first read after a load differed from later reads of the same text) is traced and fixed: item 8.
+* **The poison tests and their text.** The registered `gpu_pfpoison_*` tests read three documents of this tree (`DESIGN.md`, `MODEL.md`, `FORMATS.md`), the first 5,400 tokens of the text and, for the tests that need a second text, a window 50,000 tokens further on (the text is about 69,600 tokens long). Nothing pins the text by hash, but the controls need it to expose the defect they test. These documents were reworded for release v1.0.0 (private pointers and process wording removed); all 19 were then run again on the card on the reworded text as part of the release gate of 2026-12-14 (the 59 card suites, all passed), and both controls (`control_lifetime`, `control_oldfetch`) still report `RESULT: FAIL` inside as they must.
+* **The poison tests, not covered:** the registered tests read three documents of this tree, up to 5,400 tokens; runs by hand used a larger text made from this tree's files, up to 8,200 tokens, plus two reads at the end of a 65,536-cell context;
+  contexts in between were not scanned. One card and one driver. Chunk capacities: 4,096 (the default) and 256 in registered tests, 16 in one registered test, 48 to 2,048 by hand; no others. The chunk-lifetime poison ran in two cases.
+  The window and head tests under poison compare two paths inside one poisoned process (a dependence both paths share would pass); only plain-decode token streams (greedy, whole vocabulary, top-k; 700 tokens at a context of 16,384 cells)
+  are compared with a clean run, and the proof that a switch reached memory looks at the last step's workspace and one cell.
+  Real requests through `rue serve` were not run under poison (the tests run the library tools; through the server two long prompts were read twice without poison and gave the same text). The draft layout was covered by
+  five cases in the registered test (six by hand), whole drafting rounds under poison by one prompt (the same token hash for three drafter settings). The older wave64 form of the attention (`RUE_PF_ATTN2=0`) was fixed too and run by hand in 36 cases, not by a
+  registered test. The head plan that returns full logits was run under poison through the head comparison, look-ahead and the window logits form, not as a stream of its own. That a negative-zero term is not neutral in
+  the card's matrix operation is concluded from experiments (only the sign of the stale value mattered), not from the instruction set.
+* **Sampled code with `--draft auto` is 461 to 486 tokens per second**, not 500; the DFlash2 drafter has no keyed noise for its proposals and `auto` uses the MTP block when a request samples (on one code prompt and one seed the forced `--draft dflash2` was faster: 509 to 512 with the defaults; not changed).
+* **Agreement with llama.cpp** is at the noise floor of llama.cpp against itself, by a strict reading marginally above it (`ARCHITECTURE.md`, 10). It is not bit-exact and cannot be: the model amplifies rounding.
+* **K-list head, not verified:** the case of more than 1,024 entries above the threshold (a flat distribution) never occurred on real text and is tested only by forcing it; the kernel parity variants with 32 candidates per workgroup or 16 per wave were run
+  only before the last correction of their test definitions (the variants in use ran after it); the Vulkan validation layer was not run on it; the number of submit groups of the sparse K-list window plans was not recorded (the dense ones: 5 to 10 of the 17 a pass may hold; a longer calibration now lengthens the groups instead of failing).
+* **The batched catch-up of the draft block, not run:** a cancelled batched read with drafters attached, `RUE_PREFILL_CHUNK` other than 4,096 with the drafters attached, a prompt read in the middle of a generation with drafted rows in flight, memory at the 65,536 context with both drafters
+  (the plan adds about 9 MB, computed not measured). Its cache cells equal the 8-row path's within f16 rounding (relative error 6e-5 on average, 6e-3 at most); the token streams with and without it were equal in every comparison.
+* **Not run:** the Vulkan validation layer on whole generations (only on 20-token to 24-token runs); the full parity sweeps of `moe_down` and of some kernels on the final tree
+  (bounded versions and the end-to-end gates ran); a 1e5-token soak (12,000-token and 2,200-token identity runs were done); positions at and above 131,056; images (the API rejects them); constrained decoding
+  (`tool_choice` `required` or named does not constrain); the reasoning budget is not enforced; the batched read of the 37,224-token prompt was compared with the decode-step read by the answers only (both correct, worded differently).
+* **A defect that is known and not reachable in normal use:** with the indexer plan forced below 2,051 cells (`RUE_FORCE_SPARSE=1`) `idx_select` leaves entries unset and a page fault follows. The engine never does that.
+* **Memory:** 16.7 GiB at the full context without drafters, 19.7 GiB with both and the reading workspace; the 21.8 GB n-gram table is memory-mapped on the host and pre-faulted at load, so the host needs the page
+  cache for it (60 GB of RAM was used; less was not tried).
+* **The measured numbers are one card, one model file, two days** (`BENCHMARKS.md`).

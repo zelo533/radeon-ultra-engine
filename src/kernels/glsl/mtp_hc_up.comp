@@ -1,0 +1,105 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+// mtp_hc_up: the second half of a hyper-connection read (and of the head mixer) of the MTP block, whose up projection is Q4_K (the trunk's hc_up reads
+// Q8_0 or BF16). Same job and same geometry as hc_up.comp (docs/MODEL.md 4.3 / 4.4):
+//   lo     = silu(lo_raw[0..255] / 4)                      act32 of lo (the input of the Q4_K product), per column, in LDS
+//   G[s][i]= sum_k Wup[s*2048 + i][k] * lo[k]              Wup Q4_K [8192 rows][K = 256] (one 144-byte block per row, GGUF layout), 4 lanes per row, 1 unit each
+//   x[i]   = (1/4) * ( ((t0 + t1) + t2) + t3 ),  t_s = sigmoid(G[s][i]) * xn[s][i]     (xn = (R * rinv) * gamma, as hc_down / hc_norm)
+// Outputs x as float [COLS][2048] AND as act32 (q, d, s of act32.glsl, flat block c * 64 + wg) for the next quantised product.
+// lo_stride = 260 (hyper-connection read with the four inject rows) or 256 (head mixer: no inject rows).
+// A workgroup owns 32 consecutive columns of x (one act32 block): 128 rows (stream s, column j) with 4 lanes each = 512 threads; the four streams of
+// a column are adjacent row groups of one wave (the stream mix is 3 shuffles). Every column of the window has its own instruction sequence with constant
+// bounds: the words of column c never depend on COLS (row-exact). Arithmetic of the product: dec_k.glsl (Q4_K: fma chains per 32-weight sub-block).
+layout(local_size_x = 512) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 5) const uint DK_LAYOUT = 0;
+#include "dec_k.glsl"
+#include "act32.glsl"
+#include "hc_common.glsl"
+layout(push_constant, std430) uniform PC {
+    RoU32 w;        // Up weights Q4_K [8192][256]
+    RoF32 lo;       // lo_raw [COLS][lo_stride] (the product of the down projection; the first 256 of each column are used)
+    RoF32 R;        // [COLS][4][2048]
+    RoF32 rinv;     // [COLS][4]
+    RoF32 gamma;    // [8192]
+    RwF32 x;        // [COLS][2048]
+    RwU32 xq;       // int8 [COLS][2048]
+    RwF32 xd;       // [COLS][64]
+    RwI32 xs;       // [COLS][128]
+    uint lo_stride; // 260 or 256
+} pc;
+
+const uint LPR = 4u;
+const uint NW = 16u;
+
+shared uint s_q[COLS * 64u];     // act32 of lo, per column 8 blocks x 8 words
+shared float s_d[COLS * 8u];
+shared int s_s[COLS * 16u];
+shared float s_x[COLS * 32u];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint wv = gl_LocalInvocationID.x >> 5u;
+    const uint rg = lane / LPR, sub = lane % LPR;
+    const uint s = rg & 3u;                      // stream
+    const uint j = wv * 2u + (rg >> 2u);         // column inside the workgroup's 32
+    const uint i0 = gl_WorkGroupID.x * 32u;
+    const uint row = s * 2048u + i0 + j;
+
+    // 1. this lane's weights: unit `sub` of the single block of the row
+    DkW4 wq = dk_load_q4(uint64_t(pc.w) + uint64_t(row) * 144ul, sub);
+    // 2. prologue: lo = silu(lo_raw / 4) -> act32 for every column (wave c handles column c)
+    RoF32 lof = pc.lo;
+    for (uint c = wv; c < COLS; c += NW) {
+        [[unroll]] for (uint b = 0; b < 8u; ++b) {
+            const float v = hc_silu(lof.v[c * pc.lo_stride + b * 32u + lane] * 0.25);
+            Act32Out o = act32_block(v);
+            ACT32_STORE_SHARED(o, s_q, s_d, s_s, c * 8u + b);
+        }
+    }
+    // the lane's xn values, one per column
+    float xnv[COLS];
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        float r = pc.R.v[(c * 4u + s) * 2048u + i0 + j];
+        xnv[c] = hc_xn_elem(r, pc.rinv.v[c * 4u + s], pc.gamma.v[s * 2048u + i0 + j]);
+    }
+    barrier();
+
+    // 3. dot, stream mix, x
+    const DkP45 pw = dk_prep_q4(wq, sub);
+    const uint src0 = lane - s * LPR;                        // lane of stream 0 in this lane's column group (same sub)
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        const uint bb = c * 8u + 2u * sub;                   // first act32 block of the unit
+        DkAct64 a;
+        a.q0 = uvec4(s_q[bb * 8u + 0u], s_q[bb * 8u + 1u], s_q[bb * 8u + 2u], s_q[bb * 8u + 3u]);
+        a.q1 = uvec4(s_q[bb * 8u + 4u], s_q[bb * 8u + 5u], s_q[bb * 8u + 6u], s_q[bb * 8u + 7u]);
+        a.q2 = uvec4(s_q[bb * 8u + 8u], s_q[bb * 8u + 9u], s_q[bb * 8u + 10u], s_q[bb * 8u + 11u]);
+        a.q3 = uvec4(s_q[bb * 8u + 12u], s_q[bb * 8u + 13u], s_q[bb * 8u + 14u], s_q[bb * 8u + 15u]);
+        a.d = vec2(s_d[bb], s_d[bb + 1u]);
+        a.s = ivec4(s_s[bb * 2u], s_s[bb * 2u + 1u], s_s[bb * 2u + 2u], s_s[bb * 2u + 3u]);
+        float acc = dk_dot_q45(pw, a, 0.0);
+        for (uint o = 1u; o < LPR; o <<= 1u) acc += subgroupShuffleXor(acc, o);       // all LPR lanes now hold G
+        float t = hc_sigmoid(acc) * xnv[c];
+        float t0 = subgroupShuffle(t, src0), t1 = subgroupShuffle(t, src0 + LPR), t2 = subgroupShuffle(t, src0 + 2u * LPR),
+              t3 = subgroupShuffle(t, src0 + 3u * LPR);
+        precise float xo = (((0.0 + t0) + t1) + t2) + t3;
+        xo = xo * 0.25;
+        if (s == 0u && sub == 0u) {
+            pc.x.v[c * 2048u + i0 + j] = xo;
+            s_x[c * 32u + j] = xo;
+        }
+    }
+    barrier();
+    // 4. act32 of the 32 columns of x (one block per column set): wave c, lane l = column l (act32.glsl, the one quantiser)
+    for (uint c = wv; c < COLS; c += NW) {
+        Act32Out o = act32_block(s_x[c * 32u + lane]);
+        act32_store(o, uint64_t(pc.xq), uint64_t(pc.xd), uint64_t(pc.xs), c * 64u + gl_WorkGroupID.x);
+    }
+}

@@ -1,0 +1,34 @@
+#version 450
+// step_begin: the token embedding row (BF16, 2048) becomes the 4 residual streams: R[c][s][i] = float(emb[c][i]) (exact widening,
+// no scaling; MODEL.md 4.1). Two sources (spec GATHER):
+//   GATHER = 0: emb points at the rows given by the host (the step buffer): row c starts at emb + c * emb_stride bytes
+//   GATHER = 1: emb is the BF16 token table (GPU embedding, look-ahead): row c = table[tok[c]], tok = u32 token ids
+// Grid: x = ceil(512 / WG) workgroups (one thread per float4 of i), y = column.   spec 0: workgroup size, 1: GATHER
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint GATHER = 0;
+layout(push_constant, std430) uniform PC {
+    RoU32x2 emb;    // BF16 data, 8-byte aligned rows
+    RoU32 tok;      // GATHER = 1: token ids [COLS]
+    RwV4 R;         // [COLS][4][2048] f32
+    uint emb_stride;// bytes between the rows of two columns (GATHER = 0)
+    uint pad;
+} pc;
+
+void main() {
+    const uint i4 = gl_GlobalInvocationID.x;
+    const uint c = gl_WorkGroupID.y;
+    if (i4 >= 512u) return;
+    uint64_t eb = uint64_t(pc.emb);
+    if (GATHER == 0u) eb += uint64_t(c) * uint64_t(pc.emb_stride);
+    else eb += uint64_t(pc.tok.v[c]) * uint64_t(4096);
+    uvec2 e = RoU32x2(eb).v[i4];
+    vec4 v = vec4(hc_bf16(e.x & 0xFFFFu), hc_bf16(e.x >> 16u), hc_bf16(e.y & 0xFFFFu), hc_bf16(e.y >> 16u));
+    RwF32 op = RUE_PTR(RwF32, pc.R, (c * 8192u + i4 * 4u) * 4u);
+    [[unroll]] for (uint s = 0; s < 4u; ++s) {
+        op.v[s * 2048u + 0u] = v.x; op.v[s * 2048u + 1u] = v.y; op.v[s * 2048u + 2u] = v.z; op.v[s * 2048u + 3u] = v.w;
+    }
+}

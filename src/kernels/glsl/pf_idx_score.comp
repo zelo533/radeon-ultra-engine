@@ -1,0 +1,106 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+
+// pf_idx_score: the indexer's block scores for a group of rows of a prefill chunk, on the matrix cores (docs/DESIGN-prefill.md 6.2, MODEL.md 4.7):
+//     score[row][b] = (1/sqrt(128)) * sum_{h=0..3} max(0, iq_h . pooled_b)        for the blocks b < nv(row) = (p + 1) / 4
+// iq = the prepared indexer queries of pf_kv, held as f16 hi + f16 lo (iq = hi + lo to 22 bits): two products per dot (hi.k and lo.k, f32 accumulation inside
+// the matrix op) give the f32 dot of the decode kernel idx_score up to summation order (~1e-7 relative), so the selection of idx_select on these scores
+// is the decode selection except at true ties of the scores below that rounding. SPLIT = 0 skips the lo product (one f16 product, 2x faster, 5e-4 relative
+// error of the scores: near-threshold blocks can flip: a "fast" variant for measurement only).
+// One wave = 16 rows (a "row tile": rows trow0 + 16 x ... ) x NB x 16 blocks; heads outer, k (8 steps of 16 dims) middle, so every A fragment (iq) is loaded
+// once per NB block tiles; B fragments (pooled keys, f16 [block][128], column-major from global memory) are re-read per head from the cache.
+// Grid: x = row tile of the group, y = block group (WAVES waves x NB x 16 blocks). Scores are written for whole 16 x 16 tiles: the score buffer must have a
+// row count and stride that are multiples of 16; elements at b >= nv(row) hold meaningless numbers (idx_select ignores them).
+// Rows of the dense domain (p <= 2050) are not scored when the whole tile is dense. Contract: iqh [Tpad][2][4][128] f16 (Tpad = T rounded up to 16), pooled
+// allocated for the block count rounded up to 16.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint NB = 4;
+layout(constant_id = 2) const uint SPLIT = 1;
+layout(constant_id = 3) const uint WAVES = 4;
+layout(constant_id = 5) const uint ORD = 0;         // 0: heads outer, B fragments re-read per head (the original); 1: dims (ks) outer: every B fragment is loaded ONCE and used by 4 heads x (hi, lo), 4 NB accumulators per head
+layout(constant_id = 4) const uint WAVE = 64;       // must equal the pipeline's subgroup size (accumulator elements per lane = 256 / WAVE)
+const uint E = 256u / WAVE;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RoH { float16_t v[]; };
+layout(push_constant, std430) uniform PC {
+    RoH iqh;         // f16 [Tpad][2][4][128]
+    RoH pooled;      // f16 [nblocks_pad][128]
+    RwF32 score;     // [rows_pad][score_stride]  (group-relative rows)
+    uint pos0;       // position of token 0 of the chunk
+    uint T;          // tokens in the chunk
+    uint trow0;      // first token of the group (multiple of 16)
+    uint score_stride;
+} pc;
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+void main() {
+    const uint wave = gl_SubgroupID;
+    const uint t0 = pc.trow0 + gl_WorkGroupID.x * 16u;               // first token of the row tile
+    if (t0 >= pc.T) return;
+    const uint plast = pc.pos0 + min(t0 + 15u, pc.T - 1u);
+    if (plast <= 2050u) return;                                      // dense rows: no indexer
+    const uint nvmax = (plast + 1u) >> 2;
+    const uint bt0 = (gl_WorkGroupID.y * WAVES + wave) * NB;         // first 16-block tile of this wave
+    if (bt0 * 16u >= nvmax) return;
+    const uint ntiles = (nvmax + 15u) >> 4;                          // tiles holding blocks < nvmax (the buffers are padded to 16 blocks)
+    ACC tot[NB];
+    [[unroll]] for (uint nb = 0; nb < NB; nb++) tot[nb] = ACC(0.0);
+    if (ORD != 0u) {
+        ACC acc4[4][NB];
+        [[unroll]] for (uint h = 0; h < 4u; h++)
+            [[unroll]] for (uint nb = 0; nb < NB; nb++) acc4[h][nb] = ACC(0.0);
+        [[unroll]] for (uint ks = 0; ks < 8u; ks++) {
+            MATB bb[NB];
+            [[unroll]] for (uint nb = 0; nb < NB; nb++)
+                if (bt0 + nb < ntiles) coopMatLoad(bb[nb], pc.pooled.v, ((bt0 + nb) * 16u) * 128u + ks * 16u, 128u, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint h = 0; h < 4u; h++) {
+                MATA ah, al;
+                coopMatLoad(ah, pc.iqh.v, ((t0 * 2u) * 4u + h) * 128u + ks * 16u, 1024u, gl_CooperativeMatrixLayoutRowMajor);
+                if (SPLIT != 0u) coopMatLoad(al, pc.iqh.v, ((t0 * 2u + 1u) * 4u + h) * 128u + ks * 16u, 1024u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint nb = 0; nb < NB; nb++) {
+                    if (bt0 + nb < ntiles) {
+                        acc4[h][nb] = coopMatMulAdd(ah, bb[nb], acc4[h][nb]);
+                        if (SPLIT != 0u) acc4[h][nb] = coopMatMulAdd(al, bb[nb], acc4[h][nb]);
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint h = 0; h < 4u; h++)
+            [[unroll]] for (uint nb = 0; nb < NB; nb++)
+                [[unroll]] for (uint e = 0; e < E; e++) tot[nb][e] += max(acc4[h][nb][e], 0.0);
+    } else
+    [[unroll]] for (uint h = 0; h < 4u; h++) {
+        ACC acc[NB];
+        [[unroll]] for (uint nb = 0; nb < NB; nb++) acc[nb] = ACC(0.0);
+        [[unroll]] for (uint ks = 0; ks < 8u; ks++) {
+            MATA ah, al;
+            coopMatLoad(ah, pc.iqh.v, ((t0 * 2u) * 4u + h) * 128u + ks * 16u, 1024u, gl_CooperativeMatrixLayoutRowMajor);
+            if (SPLIT != 0u) coopMatLoad(al, pc.iqh.v, ((t0 * 2u + 1u) * 4u + h) * 128u + ks * 16u, 1024u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint nb = 0; nb < NB; nb++) {
+                if (bt0 + nb < ntiles) {
+                    MATB b;
+                    coopMatLoad(b, pc.pooled.v, ((bt0 + nb) * 16u) * 128u + ks * 16u, 128u, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[nb] = coopMatMulAdd(ah, b, acc[nb]);
+                    if (SPLIT != 0u) acc[nb] = coopMatMulAdd(al, b, acc[nb]);
+                }
+            }
+        }
+        [[unroll]] for (uint nb = 0; nb < NB; nb++)
+            [[unroll]] for (uint e = 0; e < E; e++) tot[nb][e] += max(acc[nb][e], 0.0);
+    }
+    const uint srow = gl_WorkGroupID.x * 16u;
+    [[unroll]] for (uint nb = 0; nb < NB; nb++) {
+        if (bt0 + nb >= ntiles) continue;
+        [[unroll]] for (uint e = 0; e < E; e++) tot[nb][e] *= 0.08838834764831845;
+        coopMatStore(tot[nb], pc.score.v, srow * pc.score_stride + (bt0 + nb) * 16u, pc.score_stride, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

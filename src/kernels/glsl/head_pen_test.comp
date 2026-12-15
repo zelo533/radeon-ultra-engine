@@ -1,0 +1,24 @@
+#version 450
+// rue:base
+// rue:variant head_pen_test_n RUE_PEN_DIV_NEAREST=1
+// rue:variant head_pen_test_b RUE_PEN_RES=1
+// rue:variant head_pen_test_c RUE_PEN_RES=2
+// rue:variant head_pen_test_nb RUE_PEN_DIV_NEAREST=1 RUE_PEN_RES=1
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+// head_pen_test: rue_pen_exact (include/head_pen.glsl) on arrays, for the kernel parity test (defs/head_ktop.cpp, kernel head_pen): the penalties of the K-list head against the CPU's
+// division and float arithmetic (rue::ksample::penalise), bit for bit.
+layout(local_size_x = 256) in;
+#include "head_pen.glsl"
+layout(push_constant, std430) uniform PC {
+    uint64_t z; uint64_t cnt; uint64_t out_;
+    uint n; float rep; float inv_rep; float freq; float pres; uint pad0;
+} pc;
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    RoF32 zp = RUE_PTR(RoF32, pc.z, i * 4u);
+    RoU32 cp = RUE_PTR(RoU32, pc.cnt, i * 4u);
+    RwF32 op = RUE_PTR(RwF32, pc.out_, i * 4u);
+    op.v[0] = rue_pen_exact(zp.v[0], cp.v[0], pc.rep, pc.inv_rep, pc.freq, pc.pres);
+}

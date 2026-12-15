@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+// decode_swiglu: the shared expert's hidden activation of one token, packed for the down projection (engine-side kernel of the
+// GPU decode assembly; no kernel of src/kernels fuses SwiGLU into a dense mat-vec epilogue).
+//   h[i] = sigmoid(sg) * silu(g[i]) * u[i]        i = 0..511    (g = ffn_gate_shexp . x, u = ffn_up_shexp . x, sg = ffn_gate_inp_shexp . x)
+//   -> act32 (q int8[512], d float[16], s int32[32]) of h, by the shared producer act32_block().
+// The scalar gate of the shared expert multiplies the OUTPUT of the down projection in the model (MODEL.md 4.8); the down
+// projection is linear, so scaling the hidden vector before it gives the same value up to the rounding of the act32 scale
+// (the quantiser sees v * sg and d * sg: the int8 words are the same except at exact rounding ties). The CPU reference
+// (ggml mode) quantises the unscaled hidden vector; the difference is far below the int8 quantisation noise.
+// Grid: x = 1 workgroup of 512 threads (16 waves of 32 = 16 blocks), y = column (verification windows): column c reads g[c][512], u[c][512], the gate
+// logit at sg + c * 1024 BYTES (the router stage writes the gate row with the stride of its logits) and writes its 16 act32 blocks at flat block 16 c.
+layout(local_size_x = 512) in;
+layout(push_constant, std430) uniform PC {
+    RoF32 g;        // [512]
+    RoF32 u;        // [512]
+    RoF32 sg;       // [1]  the gate logit (pre-sigmoid)
+    RwU32 oq;       // int8 q[512]
+    RwF32 od;       // float d[16]
+    RwI32 os;       // int s[32]
+} pc;
+
+void main() {
+    const uint c = gl_WorkGroupID.y;
+    const uint i = gl_GlobalInvocationID.x;
+    const float gv = pc.g.v[c * 512u + i];
+    const float silu = gv / (1.0 + exp(-gv));
+    const float sgate = 1.0 / (1.0 + exp(-pc.sg.v[c * 256u]));
+    const float v = sgate * silu * pc.u.v[c * 512u + i];
+    Act32Out o = act32_block(v);
+    act32_store(o, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), c * 16u + (i >> 5));
+}

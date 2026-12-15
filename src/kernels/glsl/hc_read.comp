@@ -1,0 +1,597 @@
+#version 450
+// hc_read: the whole hyper-connection read of one module in ONE dispatch (docs/MODEL.md 4.3, 4.4). It replaces the three
+// dependent stages hc_norm -> hc_down -> hc_up of the first assembly (same math; the code of the roles is the code of those kernels):
+//   rinv[s]   = 1 / sqrt(mean(R[s]^2) + eps),  xn = (R * rinv) * gamma, act32 of xn              (hc_norm.comp)
+//   lo_raw    = Wdi . xn  (260 rows: 256 low-rank codes + 4 inject scalars, Q8_0 x act32)          (hc_down.comp, ACT 1)
+//   x         = 1/4 sum_s sigmoid(Wup . silu(lo_raw / 4))[s] * xn[s],  x float + act32 of x         (hc_up.comp, wg 512)
+// Why one dispatch: a stage of the assembled token costs 1 to 2.6 us more than the same kernel stand-alone (launch, weights that are only
+// fetched after the barrier, the tail of the stage before); here the weights of all three steps are requested when the dispatch starts, and
+// the steps hand over to each other through global memory with device-scope counters (0.4 us per hand-over measured with hc_hop).
+//
+// Workgroups: all of 32 * (4 + COLS) threads = 4 compute waves + COLS control waves, in this order, so that a producer is always launched
+// before the workgroups that wait for it (a waiting workgroup then never keeps a producer from starting):
+//   SPLIT = 0
+//   wg [0, 2 COLS)          role N: (column c, stream pair); wave = (stream, half); writes rinv and the act32 of xn to scratch; adds 1 to counter A per wave
+//   wg [2 COLS, +65)        role D: rows 4 g .. 4 g + 3, one row per compute wave (hc_down's lane / pair / order); the control wave waits for A == 8 COLS and
+//                           stages the act32 of xn in LDS; rows < 256 add 1 to counter B per wave after storing their lo_raw
+//   wg [.., +64)            role U: 32 columns x 4 streams per workgroup (hc_up's lane / pair / order, 4 passes of 4 waves); control wave c waits for
+//                           B == 256, loads lo_raw and rinv of column c, builds the act32 of silu(lo / 4) in LDS; the compute waves hold their
+//                           weights in registers from the start; control wave c also writes the act32 of x of column c at the end
+//   SPLIT = 1 (no role N; the plain token's form): role D works per stream: wave = (4 rows, stream); its lanes own the blocks 2 l, 2 l + 1 of the stream, so the wave sees all
+//   2048 values of the stream: ss = subgroupAdd of the lane sums, scale, xn, act32 of its two blocks, dot with its four rows. No hand-over and
+//   no LDS before the dot; 4 per-stream partial sums per row go to scratch, role U adds them ((p0 + p1) + p2) + p3 (B counts 260 waves).
+//   SPLIT = 2 (PRE, window plans, COLS > 1): role N again, one workgroup per column, wave = stream, with the code of SPLIT = 1's down wave (lane l owns elements 64 l .. 64 l + 63 of
+//   the stream; ss = subgroupAdd((q0 + q1) + (q2 + q3)); the same float operations in the same order, so every column's words equal those of SPLIT = 1 at COLS = 1): it writes the act32 codes of its two
+//   blocks per lane (piece j of lane l at (j * 32 + l) * 16 bytes: a load instruction reads 512 contiguous bytes), their scales and rinv to scratch and adds 1 to counter A. Role D (wave = stream,
+//   4 rows) waits (control wave) for A == 4 COLS, then every column costs a wave the loads of its codes (64 B + 8 B per lane), the 64 dot products and the four subgroupAdds: no norm, no quantisation,
+//   no dependent load per column (SPLIT = 1 walks the columns one after the other, 3.3 us each). The four waves of a D workgroup add the four streams' partial sums in LDS (((p0 + p1) + p2) + p3, the
+//   order of the other forms), store lo of their 4 rows and add 1 to counter B (65 workgroups). Role U as in SPLIT = 1, but the control waves only wait and ALL waves of the workgroup share the columns
+//   (silu + act32 of lo before the products, act32 of x after them); lo is read from global memory, no partial sums.
+// Counter C counts the control waves that are done waiting; the last one resets A, B and C to zero so that the next read finds zero. They must
+// be zero before the first read (the plan clears them at the start of every token). Every wait is bounded (MAXSPIN polls, ~100 ms): a failed
+// wait gives wrong numbers, never a hang.
+// Memory model: none of Vulkan's; data that crosses workgroups goes through `coherent` references, a release (memoryBarrierBuffer) precedes every
+// arrival and an acquire follows every wait, in the control wave; compute waves only read LDS and their own registers after the barrier.
+//   spec 0: workgroup size = 32 * (4 + COLS) (SPLIT 2: 32 * (4 + NCW), NCW = 1 .. COLS control waves), spec 1: COLS (1..8), spec 2: MODE (timing studies), spec 3: SPLIT, spec 4: LA, spec 5: COH
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "rue_q8.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint MODE = 0;      // timing studies only (results are wrong when != 0): 1 = no waits, 2 = role U off, 4 = role D off, 8 = role N off
+layout(constant_id = 3) const uint SPLIT = 0;     // 0 fused, 1 split, 2 split with a separate norm role (PRE)
+layout(constant_id = 4) const uint LA = 8;        // PRE, role D: columns whose codes are requested ahead
+layout(constant_id = 5) const uint COH = 1;       // PRE, role D: 1 = the code loads are `coherent` (bypass the vector cache), 0 = plain loads (the control wave's acquire invalidates the cache before them)
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent volatile buffer CoU32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CoF32 { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) coherent buffer CoV4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) coherent buffer CoF4 { vec4 v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RoU32 wd;       // Q8_0 [260][8192] (GGUF layout, 8704 B per row)
+    RoU32 wu;       // Q8_0 [8192][256] (272 B per row)
+    RoF4 R;         // [COLS][4][2048]
+    RoF4 gamma;     // [8192]
+    CoF32 lo;       // [COLS][260] out (lo_raw, not scaled by 1/4)
+    CoU32 scr;      // scratch (hc_read_scratch_bytes(COLS)): sync words, rinv, act32 of xn (d, q), partial sums
+    RwF32 x;        // [COLS][2048] out
+    RwU32 xq;       // int8 [COLS][2048] out (act32 of x)
+    RwF32 xd;       // [COLS][64]
+    RwI32 xs;       // [COLS][128]
+} pc;
+
+const uint NDG = 65u;                     // role D workgroups: 4 rows each (260 rows)
+const uint NUG = 64u;                     // role U workgroups: 32 columns each
+const uint NN = SPLIT == 1u ? 0u : (SPLIT == 2u ? COLS : 2u * COLS);   // role N workgroups
+const uint SCR_RINV = 64u;                // byte offsets inside the scratch buffer (words 0..2 = A, B, C)
+const uint SCR_XND = 256u;
+const uint SCR_XNQ = 256u + COLS * 1024u;
+const uint SCR_PART = SCR_XNQ + COLS * 8192u;   // SPLIT: partial dot products [COLS][4 streams][260] floats
+const uint MAXSPIN = 262144u;
+const uint NCW = SPLIT == 2u ? gl_WorkGroupSize.x / 32u - 4u : COLS;   // control waves per workgroup (PRE: any 1..COLS; the others: one per column)
+const uint NARR = ((MODE & 4u) == 0u && SPLIT != 1u ? NDG : 0u) + ((MODE & 2u) == 0u ? NUG * (SPLIT == 2u ? NCW : 1u) : 0u);   // control waves that arrive on C
+const uint CPH = COLS < 4u ? COLS : 4u;   // role D: columns staged in LDS per phase (9 KB each)
+const uint NPH = (COLS + 3u) / 4u;
+
+shared uvec4 s_xq[SPLIT != 0u ? 1u : CPH * 512u];            // role D: act32 int8 of xn (8192 per column), staged by the control wave; element (j, lane) at j * 32 + lane
+shared float s_xd[SPLIT != 0u ? 1u : CPH * 256u];
+shared uvec4 s_lq[COLS * 16u];            // role U: act32 int8 of lo, 256 per column
+shared float s_ld[COLS * 8u];
+shared float s_x[COLS * 32u];
+shared float s_rinv[COLS * 4u];
+shared float s_dp[COLS * 16u];           // PRE role D: the partial sums of the four rows per (column, stream)
+shared uint s_go;                         // PRE role D: written (0) by the control wave after its wait; the compute waves add it to the addresses of their code loads (orders those loads behind the barrier)
+
+// wait until counter idx reaches `target` (all lanes poll the same word: one request); bounded
+// (a timed-out wait sets bit 0 of word 3: a flag the compiler cannot drop, and what a test looks at)
+void wait_counter(CoU32 p, uint idx, uint target) {
+    uint spin = 0u;
+    while (atomicAdd(p.v[idx], 0u) < target && spin < MAXSPIN) ++spin;
+    if (spin >= MAXSPIN) atomicOr(p.v[3], 1u);
+}
+
+// a control wave is done waiting: the last of them resets the counters
+void arrive_done(CoU32 s) {
+    if (gl_SubgroupInvocationID == 0u && atomicAdd(s.v[2], 1u) == NARR - 1u) {
+        atomicExchange(s.v[0], 0u);
+        atomicExchange(s.v[1], 0u);
+        atomicExchange(s.v[2], 0u);
+    }
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint wv = gl_LocalInvocationID.x >> 5u;
+    const uint wgid = gl_WorkGroupID.x;
+    CoU32 sync = RUE_PTR(CoU32, pc.scr, 0u);
+
+    if (wgid < NN) {
+        if ((MODE & 8u) != 0u) return;
+        if (SPLIT == 2u) {
+            // ------------------------------------------------------------ role N (PRE): one column per workgroup, wave = stream ---------------------
+            if (wv < 4u) {
+                const uint c = wgid, st = wv;
+                vec4 xr[16], gg[16];
+                RoF4 rp = RUE_PTR(RoF4, pc.R, ((c * 4u + st) * 2048u + lane * 64u) * 4u);
+                RoF4 gp = RUE_PTR(RoF4, pc.gamma, (st * 2048u + lane * 64u) * 4u);
+                [[unroll]] for (uint j = 0; j < 16u; ++j) { xr[j] = rp.v[j]; gg[j] = gp.v[j]; }
+                float q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+                [[unroll]] for (uint j = 0; j < 16u; ++j) {
+                    q0 = fma(xr[j].x, xr[j].x, q0);
+                    q1 = fma(xr[j].y, xr[j].y, q1);
+                    q2 = fma(xr[j].z, xr[j].z, q2);
+                    q3 = fma(xr[j].w, xr[j].w, q3);
+                }
+                const float ss = subgroupAdd((q0 + q1) + (q2 + q3));
+                const float scale = 1.0 / sqrt(ss * (1.0 / 2048.0) + HC_EPS);
+                vec4 xa[8], xb[8];
+                [[unroll]] for (uint j = 0; j < 8u; ++j) { xa[j] = (xr[j] * scale) * gg[j]; xb[j] = (xr[8u + j] * scale) * gg[8u + j]; }
+                uvec4 qa[2], qb[2];
+                float da, db;
+                ivec2 sa, sb;
+                hc_block_quantise(xa, qa, da, sa);
+                hc_block_quantise(xb, qb, db, sb);
+                const uint gb = (c * 4u + st) * 64u + lane * 2u;           // flat act32 block index of the lane's first block
+                // the codes of a stream (2048 B) as 4 x 512 B pieces: piece j of lane l at (j * 32 + l) * 16, so that one load instruction of the down wave reads 512 contiguous bytes
+                CoV4 qo = RUE_PTR(CoV4, pc.scr, SCR_XNQ + (c * 4u + st) * 2048u + lane * 16u);
+                qo.v[0] = qa[0]; qo.v[32] = qa[1]; qo.v[64] = qb[0]; qo.v[96] = qb[1];
+                CoF32 dop = RUE_PTR(CoF32, pc.scr, SCR_XND + gb * 4u);
+                dop.v[0] = da;
+                dop.v[1] = db;
+                if (lane == 0u) RUE_PTR(CoF32, pc.scr, SCR_RINV).v[c * 4u + st] = scale;
+                memoryBarrierBuffer();
+                if (lane == 0u) atomicAdd(sync.v[0], 1u);
+            }
+            return;
+        }
+        // ---------------------------------------------------------------- role N: norm + act32 of xn --------------------------------
+        if (wv < 4u) {
+            const uint c = wgid >> 1u, s = (wgid & 1u) * 2u + (wv >> 1u), hh = wv & 1u;
+            const uint blk = hh * 32u + lane;
+            vec4 xo[8], xt[8], go[8], xn[8];
+            float scale;
+            hc_half_load(RUE_PTR(RoF4, pc.R, ((c * 4u + s) * 2048u + blk * 32u) * 4u), RUE_PTR(RoF4, pc.R, ((c * 4u + s) * 2048u + ((1u - hh) * 32u + lane) * 32u) * 4u),
+                         RUE_PTR(RoF4, pc.gamma, (s * 2048u + blk * 32u) * 4u), xo, xt, go);
+            hc_half_norm(xo, xt, go, hh, xn, scale);
+            if (lane == 0u && hh == 0u) RUE_PTR(CoF32, pc.scr, SCR_RINV).v[c * 4u + s] = scale;
+            const uint gb = (c * 4u + s) * 64u + blk;            // flat act32 block index
+            uvec4 qw[2];
+            float d;
+            ivec2 sums;
+            hc_block_quantise(xn, qw, d, sums);
+            CoV4 qo = RUE_PTR(CoV4, pc.scr, SCR_XNQ + gb * 32u);
+            qo.v[0] = qw[0];
+            qo.v[1] = qw[1];
+            RUE_PTR(CoF32, pc.scr, SCR_XND).v[gb] = d;
+            memoryBarrierBuffer();
+            if (lane == 0u) atomicAdd(sync.v[0], 1u);
+        }
+    } else if (wgid < NN + NDG) {
+        if ((MODE & 4u) != 0u) return;
+        const uint g = wgid - NN;
+        if (SPLIT == 2u) {
+            // ------------------------------------------------------------ role D (PRE): partial lo of one stream from the codes of the N role ----------
+            // wave wv < 4 of workgroup g: stream wv, rows 4 g .. 4 g + 3 (g = 64: the inject rows); wave 4 (control) waits for the codes
+            uint wl[4][17];
+            if (wv < 4u) {
+                [[unroll]] for (uint r = 0; r < 4u; ++r) {
+                    RoU32 wp = RUE_PTR(RoU32, pc.wd, ((g * 4u + r) * 128u + wv * 32u + lane) * 68u);
+                    [[unroll]] for (uint j = 0; j < 17u; ++j) wl[r][j] = wp.v[j];
+                }
+            } else {
+                [[unroll]] for (uint r = 0; r < 4u; ++r)
+                    [[unroll]] for (uint j = 0; j < 17u; ++j) wl[r][j] = 0u;
+            }
+            if (wv == 4u) {
+                if ((MODE & 1u) == 0u) wait_counter(sync, 0u, 4u * COLS);
+                memoryBarrierBuffer();   // acquire: the codes are visible to the loads of this workgroup's waves that follow the barrier
+                arrive_done(sync);
+                s_go = 0u;
+            }
+            barrier();
+            if (wv < 4u) {
+                const uint st = wv;
+                const uint go = s_go;    // 0, but the compiler does not know: the loads below cannot move above the barrier
+                uvec4 cq[COLS][4];
+                vec2 cdd[COLS];
+                #define HC_PRE_LOAD(c) { \
+                    if (COH != 0u) { \
+                        CoV4 qp = RUE_PTR(CoV4, pc.scr, SCR_XNQ + ((c) * 4u + st) * 2048u + lane * 16u + go); \
+                        [[unroll]] for (uint j = 0; j < 4u; ++j) cq[(c)][j] = qp.v[32u * j]; \
+                    } else { \
+                        RoV4 qp = RUE_PTR(RoV4, pc.scr, SCR_XNQ + ((c) * 4u + st) * 2048u + lane * 16u + go); \
+                        [[unroll]] for (uint j = 0; j < 4u; ++j) cq[(c)][j] = qp.v[32u * j]; \
+                    } \
+                    CoF32 dp = RUE_PTR(CoF32, pc.scr, SCR_XND + (((c) * 4u + st) * 64u + lane * 2u) * 4u + go); \
+                    cdd[(c)] = vec2(dp.v[0], dp.v[1]); }
+                [[unroll]] for (uint c = 0; c < COLS; ++c) if (c < LA) HC_PRE_LOAD(c)
+                [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                    const uint cn = (c + LA < COLS) ? c + LA : 0u;
+                    if (c + LA < COLS) HC_PRE_LOAD(cn)
+                    uint x0[8], x1[8];
+                    [[unroll]] for (uint j = 0; j < 2u; ++j) {
+                        x0[4u * j] = cq[c][j].x; x0[4u * j + 1u] = cq[c][j].y; x0[4u * j + 2u] = cq[c][j].z; x0[4u * j + 3u] = cq[c][j].w;
+                        x1[4u * j] = cq[c][2u + j].x; x1[4u * j + 1u] = cq[c][2u + j].y; x1[4u * j + 2u] = cq[c][2u + j].z; x1[4u * j + 3u] = cq[c][2u + j].w;
+                    }
+                    const float da = cdd[c].x, db = cdd[c].y;
+                    float t4[4];
+                    [[unroll]] for (uint r = 0; r < 4u; ++r) {
+                        int a0 = 0, a1 = 0;
+                        [[unroll]] for (uint j = 0; j < 8u; ++j) {
+                            a0 = dot8((wl[r][j] >> 16u) | (wl[r][j + 1u] << 16u), x0[j], a0);
+                            a1 = dot8(wl[r][9u + j], x1[j], a1);
+                        }
+                        precise float s0 = unpackHalf2x16(wl[r][0]).x * da;
+                        precise float s1 = unpackHalf2x16(wl[r][8]).y * db;
+                        precise float acc = fma(s0, float(a0), 0.0);
+                        acc = fma(s1, float(a1), acc);
+                        t4[r] = subgroupAdd(acc);
+                    }
+                    if (lane == 0u) {
+                        s_dp[(c * 4u + st) * 4u] = t4[0]; s_dp[(c * 4u + st) * 4u + 1u] = t4[1]; s_dp[(c * 4u + st) * 4u + 2u] = t4[2]; s_dp[(c * 4u + st) * 4u + 3u] = t4[3];
+                    }
+                }
+            }
+            barrier();
+            if (wv == 0u) {   // lo of the rows 4 g .. 4 g + 3 of every column = ((p0 + p1) + p2) + p3 of the four streams' partial sums (the order the other forms use)
+                if (lane < COLS * 4u) {
+                    const uint c = lane >> 2u, r = lane & 3u;
+                    const float lo = ((s_dp[(c * 4u) * 4u + r] + s_dp[(c * 4u + 1u) * 4u + r]) + s_dp[(c * 4u + 2u) * 4u + r]) + s_dp[(c * 4u + 3u) * 4u + r];
+                    pc.lo.v[c * 260u + g * 4u + r] = lo;
+                }
+                memoryBarrierBuffer();
+                if (lane == 0u) atomicAdd(sync.v[1], 1u);
+            }
+        } else if (SPLIT == 1u) {
+            // ------------------------------------------------------------ role D (SPLIT): partial lo of one stream, the norm inside the wave -------
+            // wave wv of workgroup g: stream wv, rows 4 g .. 4 g + 3 (g = 64: the inject rows)
+            if (wv < 4u) {
+                const uint st = wv;
+                vec4 xr[16], gg[16];
+                uint wl[4][17];
+                RoF4 rp = RUE_PTR(RoF4, pc.R, (st * 2048u + lane * 64u) * 4u);
+                RoF4 gp = RUE_PTR(RoF4, pc.gamma, (st * 2048u + lane * 64u) * 4u);
+                [[unroll]] for (uint j = 0; j < 16u; ++j) { xr[j] = rp.v[j]; gg[j] = gp.v[j]; }
+                [[unroll]] for (uint r = 0; r < 4u; ++r) {
+                    RoU32 wp = RUE_PTR(RoU32, pc.wd, ((g * 4u + r) * 128u + st * 32u + lane) * 68u);
+                    [[unroll]] for (uint j = 0; j < 17u; ++j) wl[r][j] = wp.v[j];
+                }
+                [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                    if (c > 0u) {
+                        RoF4 rpc = RUE_PTR(RoF4, pc.R, ((c * 4u + st) * 2048u + lane * 64u) * 4u);
+                        [[unroll]] for (uint j = 0; j < 16u; ++j) xr[j] = rpc.v[j];
+                    }
+                    float q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+                    [[unroll]] for (uint j = 0; j < 16u; ++j) {
+                        q0 = fma(xr[j].x, xr[j].x, q0);
+                        q1 = fma(xr[j].y, xr[j].y, q1);
+                        q2 = fma(xr[j].z, xr[j].z, q2);
+                        q3 = fma(xr[j].w, xr[j].w, q3);
+                    }
+                    const float ss = subgroupAdd((q0 + q1) + (q2 + q3));
+                    const float scale = 1.0 / sqrt(ss * (1.0 / 2048.0) + HC_EPS);
+                    vec4 xa[8], xb[8];
+                    [[unroll]] for (uint j = 0; j < 8u; ++j) { xa[j] = (xr[j] * scale) * gg[j]; xb[j] = (xr[8u + j] * scale) * gg[8u + j]; }
+                    uvec4 qa[2], qb[2];
+                    float da, db;
+                    ivec2 sa, sb;
+                    hc_block_quantise(xa, qa, da, sa);
+                    hc_block_quantise(xb, qb, db, sb);
+                    uint x0[8], x1[8];
+                    [[unroll]] for (uint j = 0; j < 2u; ++j) {
+                        x0[4u * j] = qa[j].x; x0[4u * j + 1u] = qa[j].y; x0[4u * j + 2u] = qa[j].z; x0[4u * j + 3u] = qa[j].w;
+                        x1[4u * j] = qb[j].x; x1[4u * j + 1u] = qb[j].y; x1[4u * j + 2u] = qb[j].z; x1[4u * j + 3u] = qb[j].w;
+                    }
+                    [[unroll]] for (uint r = 0; r < 4u; ++r) {
+                        int a0 = 0, a1 = 0;
+                        [[unroll]] for (uint j = 0; j < 8u; ++j) {
+                            a0 = dot8((wl[r][j] >> 16u) | (wl[r][j + 1u] << 16u), x0[j], a0);
+                            a1 = dot8(wl[r][9u + j], x1[j], a1);
+                        }
+                        precise float s0 = unpackHalf2x16(wl[r][0]).x * da;
+                        precise float s1 = unpackHalf2x16(wl[r][8]).y * db;
+                        precise float acc = fma(s0, float(a0), 0.0);
+                        acc = fma(s1, float(a1), acc);
+                        const float t = subgroupAdd(acc);
+                        if (lane == 0u) RUE_PTR(CoF32, pc.scr, SCR_PART).v[(c * 4u + st) * 260u + g * 4u + r] = t;
+                    }
+                    if (g == 0u && lane == 0u) RUE_PTR(CoF32, pc.scr, SCR_RINV).v[c * 4u + st] = scale;
+                }
+                memoryBarrierBuffer();
+                if (lane == 0u) atomicAdd(sync.v[1], 1u);
+            }
+        } else {
+            // ------------------------------------------------------------ role D: lo_raw = Wdi . xn --------------------------------------------
+            const uint row = g * 4u + wv;
+            uint wl[4][17];
+            if (wv < 4u) {
+                [[unroll]] for (uint i = 0; i < 4u; ++i) {
+                    RoU32 wp = RUE_PTR(RoU32, pc.wd, (row * 128u + i * 32u + lane) * 68u);
+                    [[unroll]] for (uint j = 0; j < 17u; ++j) wl[i][j] = wp.v[j];
+                }
+            } else {
+                [[unroll]] for (uint i = 0; i < 4u; ++i)
+                    [[unroll]] for (uint j = 0; j < 17u; ++j) wl[i][j] = 0u;
+            }
+            [[unroll]] for (uint ph = 0; ph < NPH; ++ph) {
+                if (wv == 4u) {
+                    if (ph == 0u) {
+                        if ((MODE & 1u) == 0u) wait_counter(sync, 0u, 8u * COLS);
+                        memoryBarrierBuffer();   // acquire: the codes of xn are visible to this wave's loads
+                        arrive_done(sync);
+                    }
+                    // stage the act32 codes of this phase's columns into LDS: element (i, j, lane) of column c = uvec4 (i * 32 + lane) * 4 + j of the codes,
+                    // stored at (i * 4 + j) * 32 + lane so that the reads of the compute waves are bank-conflict free
+                    [[unroll]] for (uint cc = 0; cc < CPH; ++cc) {
+                        const uint c = ph * CPH + cc;
+                        if (c < COLS) {
+                            [[unroll]] for (uint i = 0; i < 4u; ++i) {
+                                CoV4 xp = RUE_PTR(CoV4, pc.scr, SCR_XNQ + c * 8192u + (i * 32u + lane) * 64u);
+                                [[unroll]] for (uint j = 0; j < 4u; ++j) s_xq[cc * 512u + (i * 4u + j) * 32u + lane] = xp.v[j];
+                                CoF32 dp = RUE_PTR(CoF32, pc.scr, SCR_XND + c * 1024u + (i * 32u + lane) * 8u);
+                                s_xd[cc * 256u + (i * 2u) * 32u + lane] = dp.v[0];
+                                s_xd[cc * 256u + (i * 2u + 1u) * 32u + lane] = dp.v[1];
+                            }
+                        }
+                    }
+                }
+                barrier();
+                if (wv < 4u) {
+                    precise float acc[CPH];
+                    [[unroll]] for (uint cc = 0; cc < CPH; ++cc) acc[cc] = 0.0;
+                    [[unroll]] for (uint cc = 0; cc < CPH; ++cc) {
+                        [[unroll]] for (uint i = 0; i < 4u; ++i) {
+                            uint xv[16];
+                            [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                                uvec4 t = s_xq[cc * 512u + (i * 4u + j) * 32u + lane];
+                                xv[4u * j] = t.x; xv[4u * j + 1u] = t.y; xv[4u * j + 2u] = t.z; xv[4u * j + 3u] = t.w;
+                            }
+                            const float dx0 = s_xd[cc * 256u + (i * 2u) * 32u + lane], dx1 = s_xd[cc * 256u + (i * 2u + 1u) * 32u + lane];
+                            int a0 = 0, a1 = 0;
+                            [[unroll]] for (uint j = 0; j < 8u; ++j) {
+                                a0 = dot8((wl[i][j] >> 16u) | (wl[i][j + 1u] << 16u), xv[j], a0);   // block 0 quants start at byte 2
+                                a1 = dot8(wl[i][9u + j], xv[8u + j], a1);                              // block 1 quants are dword aligned
+                            }
+                            precise float s0 = unpackHalf2x16(wl[i][0]).x * dx0;
+                            precise float s1 = unpackHalf2x16(wl[i][8]).y * dx1;
+                            acc[cc] = fma(s0, float(a0), acc[cc]);
+                            acc[cc] = fma(s1, float(a1), acc[cc]);
+                        }
+                    }
+                    [[unroll]] for (uint cc = 0; cc < CPH; ++cc) {
+                        const uint c = ph * CPH + cc;
+                        const float t = subgroupAdd(acc[cc]);
+                        if (lane == 0u && c < COLS) pc.lo.v[c * 260u + row] = t;
+                    }
+                }
+                if (NPH > 1u) barrier();
+            }
+            if (wv < 4u) {
+                memoryBarrierBuffer();
+                if (lane == 0u && row < 256u) atomicAdd(sync.v[1], 1u);
+            }
+        }
+    } else {
+        if ((MODE & 2u) != 0u) return;
+        // ---------------------------------------------------------------- role U: silu, Wup, stream mix, act32 of x ---------------------
+        const uint u = wgid - NN - NDG;
+        const uint rg = lane >> 2u, sub = lane & 3u;
+        const uint s = rg & 3u;                      // stream
+        const uint i0 = u * 32u;
+        uint wl[4][17];                              // legacy form: pass p = old wave W = wv + 4 p of the 16-wave form: rows of column j = 2 W + (rg >> 2)
+        uint wls[68];                                // SPLIT form: lane = one row (K = 256 = 272 bytes, 17 aligned 128-bit loads), no cross-lane reduction
+        float rv[4][COLS], gv[4];
+        const uint rr = wv * 32u + lane, js = rr >> 2u;   // SPLIT: row of the lane = (stream rr & 3, column js)
+        if (SPLIT != 0u) {
+            if (wv < 4u) {
+                RoV4 wp = RUE_PTR(RoV4, pc.wu, ((rr & 3u) * 2048u + i0 + js) * 272u);
+                [[unroll]] for (uint e = 0; e < 17u; ++e) {
+                    uvec4 t = wp.v[e];
+                    wls[4u * e] = t.x; wls[4u * e + 1u] = t.y; wls[4u * e + 2u] = t.z; wls[4u * e + 3u] = t.w;
+                }
+                [[unroll]] for (uint c = 0; c < COLS; ++c) rv[0][c] = RUE_PTR(RoF32, pc.R, ((c * 4u + (rr & 3u)) * 2048u + i0 + js) * 4u).v[0];
+                gv[0] = RUE_PTR(RoF32, pc.gamma, ((rr & 3u) * 2048u + i0 + js) * 4u).v[0];
+            } else {
+                [[unroll]] for (uint e = 0; e < 68u; ++e) wls[e] = 0u;
+                [[unroll]] for (uint c = 0; c < COLS; ++c) rv[0][c] = 0.0;
+                gv[0] = 0.0;
+            }
+        } else if (wv < 4u) {
+            [[unroll]] for (uint p = 0; p < 4u; ++p) {
+                const uint j = (wv + 4u * p) * 2u + (rg >> 2u);
+                RoU32 wp = RUE_PTR(RoU32, pc.wu, ((s * 2048u + i0 + j) * 4u + sub) * 68u);
+                [[unroll]] for (uint e = 0; e < 17u; ++e) wl[p][e] = wp.v[e];
+                [[unroll]] for (uint c = 0; c < COLS; ++c) rv[p][c] = RUE_PTR(RoF32, pc.R, ((c * 4u + s) * 2048u + i0 + j) * 4u).v[0];
+                gv[p] = RUE_PTR(RoF32, pc.gamma, (s * 2048u + i0 + j) * 4u).v[0];
+            }
+        } else {
+            [[unroll]] for (uint p = 0; p < 4u; ++p) {
+                [[unroll]] for (uint e = 0; e < 17u; ++e) wl[p][e] = 0u;
+                [[unroll]] for (uint c = 0; c < COLS; ++c) rv[p][c] = 0.0;
+                gv[p] = 0.0;
+            }
+        }
+        if (SPLIT == 2u) {
+            // PRE: the control waves wait for the 65 down workgroups (lo final and visible), then ALL waves share the columns: silu + act32 of lo into LDS
+            if (wv >= 4u && wv - 4u < NCW) {
+                if ((MODE & 1u) == 0u) wait_counter(sync, 1u, 65u);
+                memoryBarrierBuffer();
+                arrive_done(sync);
+                if (wv == 4u) s_go = 0u;
+            }
+            barrier();
+            const uint go = s_go;    // 0, but the loads below cannot move above the barrier
+            const uint NW = 4u + NCW, NCC = (COLS + NW - 1u) / NW;
+            vec4 la_[NCC], lb_[NCC];
+            [[unroll]] for (uint cc = 0; cc < NCC; ++cc) {
+                const uint c = wv + cc * NW;
+                la_[cc] = vec4(0.0); lb_[cc] = vec4(0.0);
+                if (c < COLS) {
+                    CoF4 lp = RUE_PTR(CoF4, pc.lo, (c * 260u + lane * 8u) * 4u + go);
+                    la_[cc] = lp.v[0];
+                    lb_[cc] = lp.v[1];
+                    if (lane < 4u) s_rinv[c * 4u + lane] = RUE_PTR(CoF32, pc.scr, SCR_RINV + go).v[c * 4u + lane];
+                }
+            }
+            [[unroll]] for (uint cc = 0; cc < NCC; ++cc) {
+                const uint c = wv + cc * NW;
+                if (c < COLS) {
+                    const vec4 a = la_[cc], b = lb_[cc];
+                    float v[8] = float[8](hc_silu(a.x * 0.25), hc_silu(a.y * 0.25), hc_silu(a.z * 0.25), hc_silu(a.w * 0.25),
+                                          hc_silu(b.x * 0.25), hc_silu(b.y * 0.25), hc_silu(b.z * 0.25), hc_silu(b.w * 0.25));
+                    float m = 0.0;
+                    [[unroll]] for (uint e = 0; e < 8u; ++e) m = max(m, hc_absnan(v[e]));
+                    m = subgroupClusteredMax(m, 4u);
+                    float inv, d;
+                    hc_block_scales(m, inv, d);
+                    ivec4 q0 = hc_q4(vec4(v[0], v[1], v[2], v[3]), inv), q1 = hc_q4(vec4(v[4], v[5], v[6], v[7]), inv);
+                    uint p0 = hc_pack4(q0), p1 = hc_pack4(q1);
+                    const uint wi = c * 64u + lane * 2u;
+                    s_lq[wi >> 2u][wi & 3u] = p0;
+                    s_lq[(wi + 1u) >> 2u][(wi + 1u) & 3u] = p1;
+                    if ((lane & 3u) == 0u) s_ld[c * 8u + (lane >> 2u)] = d;
+                }
+            }
+        } else
+        if (wv >= 4u && wv - 4u < NCW) {
+            const uint cw = wv - 4u;
+            if ((MODE & 1u) == 0u) wait_counter(sync, 1u, SPLIT != 0u ? 260u : 256u);
+            memoryBarrierBuffer();
+            if (cw == 0u || SPLIT == 2u) arrive_done(sync);   // PRE: every control wave arrives (NARR counts them)
+            [[unroll]] for (uint cc = 0; cc < (COLS + NCW - 1u) / NCW; ++cc) {   // the columns cw, cw + NCW, ... of this control wave (NCW = COLS: one)
+            const uint c = cw + cc * NCW;
+            if (c < COLS) {
+            if (lane < 4u) s_rinv[c * 4u + lane] = RUE_PTR(CoF32, pc.scr, SCR_RINV).v[c * 4u + lane];
+            vec4 a, b;
+            if (SPLIT != 0u) {   // lo = ((p0 + p1) + p2) + p3 of the four per-stream partial sums; workgroup 0 stores it (the inject rows too: hc_write reads them)
+                CoF4 p0 = RUE_PTR(CoF4, pc.scr, SCR_PART + ((c * 4u + 0u) * 260u + lane * 8u) * 4u);
+                CoF4 p1 = RUE_PTR(CoF4, pc.scr, SCR_PART + ((c * 4u + 1u) * 260u + lane * 8u) * 4u);
+                CoF4 p2 = RUE_PTR(CoF4, pc.scr, SCR_PART + ((c * 4u + 2u) * 260u + lane * 8u) * 4u);
+                CoF4 p3 = RUE_PTR(CoF4, pc.scr, SCR_PART + ((c * 4u + 3u) * 260u + lane * 8u) * 4u);
+                a = ((p0.v[0] + p1.v[0]) + p2.v[0]) + p3.v[0];
+                b = ((p0.v[1] + p1.v[1]) + p2.v[1]) + p3.v[1];
+                if (u == 0u) {
+                    CoF4 lo4 = RUE_PTR(CoF4, pc.lo, (c * 260u + lane * 8u) * 4u);
+                    lo4.v[0] = a;
+                    lo4.v[1] = b;
+                    if (lane < 4u) {
+                        CoF32 q0 = RUE_PTR(CoF32, pc.scr, SCR_PART + ((c * 4u + 0u) * 260u + 256u + lane) * 4u);
+                        CoF32 q1 = RUE_PTR(CoF32, pc.scr, SCR_PART + ((c * 4u + 1u) * 260u + 256u + lane) * 4u);
+                        CoF32 q2 = RUE_PTR(CoF32, pc.scr, SCR_PART + ((c * 4u + 2u) * 260u + 256u + lane) * 4u);
+                        CoF32 q3 = RUE_PTR(CoF32, pc.scr, SCR_PART + ((c * 4u + 3u) * 260u + 256u + lane) * 4u);
+                        pc.lo.v[c * 260u + 256u + lane] = ((q0.v[0] + q1.v[0]) + q2.v[0]) + q3.v[0];
+                    }
+                }
+            } else {
+                CoF4 lp = RUE_PTR(CoF4, pc.lo, (c * 260u + lane * 8u) * 4u);
+                a = lp.v[0];
+                b = lp.v[1];
+            }
+            float v[8] = float[8](hc_silu(a.x * 0.25), hc_silu(a.y * 0.25), hc_silu(a.z * 0.25), hc_silu(a.w * 0.25),
+                                  hc_silu(b.x * 0.25), hc_silu(b.y * 0.25), hc_silu(b.z * 0.25), hc_silu(b.w * 0.25));
+            float m = 0.0;
+            [[unroll]] for (uint e = 0; e < 8u; ++e) m = max(m, hc_absnan(v[e]));
+            m = subgroupClusteredMax(m, 4u);
+            float inv, d;
+            hc_block_scales(m, inv, d);
+            ivec4 q0 = hc_q4(vec4(v[0], v[1], v[2], v[3]), inv), q1 = hc_q4(vec4(v[4], v[5], v[6], v[7]), inv);
+            uint p0 = hc_pack4(q0), p1 = hc_pack4(q1);
+            const uint wi = c * 64u + lane * 2u;
+            s_lq[wi >> 2u][wi & 3u] = p0;
+            s_lq[(wi + 1u) >> 2u][(wi + 1u) & 3u] = p1;
+            if ((lane & 3u) == 0u) s_ld[c * 8u + (lane >> 2u)] = d;
+            }
+            }
+        }
+        barrier();
+        if (wv < 4u && SPLIT != 0u) {
+            const uint ss = rr & 3u;
+            const uint src0 = lane - ss;             // lane of stream 0 of this column (the four streams of a column are adjacent lanes)
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                const float xnv = hc_xn_elem(rv[0][c], s_rinv[c * 4u + ss], gv[0]);
+                precise float acc = 0.0;
+                [[unroll]] for (uint q = 0; q < 4u; ++q) {
+                    uint xv[16];
+                    [[unroll]] for (uint e = 0; e < 4u; ++e) {
+                        uvec4 t = s_lq[c * 16u + q * 4u + e];
+                        xv[4u * e] = t.x; xv[4u * e + 1u] = t.y; xv[4u * e + 2u] = t.z; xv[4u * e + 3u] = t.w;
+                    }
+                    const float dx0 = s_ld[c * 8u + 2u * q], dx1 = s_ld[c * 8u + 2u * q + 1u];
+                    int a0 = 0, a1 = 0;
+                    [[unroll]] for (uint e = 0; e < 8u; ++e) {
+                        a0 = dot8((wls[17u * q + e] >> 16u) | (wls[17u * q + e + 1u] << 16u), xv[e], a0);
+                        a1 = dot8(wls[17u * q + 9u + e], xv[8u + e], a1);
+                    }
+                    precise float s0 = unpackHalf2x16(wls[17u * q]).x * dx0;
+                    precise float s1 = unpackHalf2x16(wls[17u * q + 8u]).y * dx1;
+                    acc = fma(s0, float(a0), acc);
+                    acc = fma(s1, float(a1), acc);
+                }
+                float t = hc_sigmoid(acc) * xnv;
+                float t0 = subgroupShuffle(t, src0), t1 = subgroupShuffle(t, src0 + 1u), t2 = subgroupShuffle(t, src0 + 2u), t3 = subgroupShuffle(t, src0 + 3u);
+                precise float xo = (((0.0 + t0) + t1) + t2) + t3;
+                xo = xo * 0.25;
+                if (ss == 0u) {
+                    pc.x.v[c * 2048u + i0 + js] = xo;
+                    s_x[c * 32u + js] = xo;
+                }
+            }
+        } else if (wv < 4u) {
+            const uint src0 = lane - s * 4u;         // lane of stream 0 in this lane's column group (same sub)
+            [[unroll]] for (uint p = 0; p < 4u; ++p) {
+                const uint j = (wv + 4u * p) * 2u + (rg >> 2u);
+                [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                    const float xnv = hc_xn_elem(rv[p][c], s_rinv[c * 4u + s], gv[p]);
+                    precise float acc = 0.0;
+                    {
+                        uint xv[16];
+                        [[unroll]] for (uint e = 0; e < 4u; ++e) {
+                            uvec4 t = s_lq[c * 16u + sub * 4u + e];
+                            xv[4u * e] = t.x; xv[4u * e + 1u] = t.y; xv[4u * e + 2u] = t.z; xv[4u * e + 3u] = t.w;
+                        }
+                        const float dx0 = s_ld[c * 8u + 2u * sub], dx1 = s_ld[c * 8u + 2u * sub + 1u];
+                        int a0 = 0, a1 = 0;
+                        [[unroll]] for (uint e = 0; e < 8u; ++e) {
+                            a0 = dot8((wl[p][e] >> 16u) | (wl[p][e + 1u] << 16u), xv[e], a0);
+                            a1 = dot8(wl[p][9u + e], xv[8u + e], a1);
+                        }
+                        precise float s0 = unpackHalf2x16(wl[p][0]).x * dx0;
+                        precise float s1 = unpackHalf2x16(wl[p][8]).y * dx1;
+                        acc = fma(s0, float(a0), acc);
+                        acc = fma(s1, float(a1), acc);
+                    }
+                    for (uint o = 1u; o < 4u; o <<= 1u) acc += subgroupShuffleXor(acc, o);       // all 4 lanes now hold G
+                    float t = hc_sigmoid(acc) * xnv;
+                    float t0 = subgroupShuffle(t, src0), t1 = subgroupShuffle(t, src0 + 4u), t2 = subgroupShuffle(t, src0 + 8u), t3 = subgroupShuffle(t, src0 + 12u);
+                    precise float xo = (((0.0 + t0) + t1) + t2) + t3;
+                    xo = xo * 0.25;
+                    if (s == 0u && sub == 0u) {
+                        pc.x.v[c * 2048u + i0 + j] = xo;
+                        s_x[c * 32u + j] = xo;
+                    }
+                }
+            }
+        }
+        barrier();
+        if (SPLIT == 2u) {   // every wave takes columns wv, wv + NW, ...
+            [[unroll]] for (uint cc = 0; cc < (COLS + 4u + NCW - 1u) / (4u + NCW); ++cc) {
+                const uint c = wv + cc * (4u + NCW);
+                if (c < COLS) {
+                    Act32Out o = act32_block(s_x[c * 32u + lane]);
+                    act32_store(o, uint64_t(pc.xq), uint64_t(pc.xd), uint64_t(pc.xs), c * 64u + u);
+                }
+            }
+        } else if (wv >= 4u && wv - 4u < NCW) {
+            [[unroll]] for (uint cc = 0; cc < (COLS + NCW - 1u) / NCW; ++cc) {
+                const uint c = wv - 4u + cc * NCW;
+                if (c < COLS) {
+                    Act32Out o = act32_block(s_x[c * 32u + lane]);
+                    act32_store(o, uint64_t(pc.xq), uint64_t(pc.xd), uint64_t(pc.xs), c * 64u + u);
+                }
+            }
+        }
+    }
+}

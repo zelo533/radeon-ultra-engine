@@ -1,0 +1,9 @@
+#version 450
+// Dependent tiny kernel: one workgroup, thread 0 reads in[0] and writes out[0] = in[0] + ADD.
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint ADD = 1u;
+layout(binding = 0) buffer InB  { uint v[]; } inb;
+layout(binding = 1) buffer OutB { uint v[]; } outb;
+void main() {
+    if (gl_LocalInvocationID.x == 0u) outb.v[0] = inb.v[0] + ADD;
+}

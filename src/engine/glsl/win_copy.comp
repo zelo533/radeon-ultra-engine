@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+// win_copy: copies `n` floats of every column (verification windows: the row features of docs/DESIGN-windows.md 7: the residual streams after the last
+// block and the taps of the attention hyper-connection read). Column c of the source starts at src + c * src_cs BYTES, of the destination at
+// dst + c * dst_cs BYTES. Grid: x = ceil(n / 256), y = column. A pure copy: the bits of the features are those of the plain step's buffers.
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC {
+    RoF32 src;
+    RwF32 dst;
+    uint n, src_cs, dst_cs, pad;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint c = gl_WorkGroupID.y;
+    if (i >= pc.n) return;
+    RoF32 s = RUE_PTR(RoF32, pc.src, c * pc.src_cs + i * 4u);
+    RwF32 d = RUE_PTR(RwF32, pc.dst, c * pc.dst_cs + i * 4u);
+    d.v[0] = s.v[0];
+}

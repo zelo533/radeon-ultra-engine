@@ -1,0 +1,54 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+#include "dfl_common.glsl"
+// dfl_topk2: second level of the drafter's candidate selection: merges the chunk lists of dfl_topk1 (nchunk * 16 <= 2048 entries per column) into the final
+// top 16: token ids (idmap[row], identity when idmap is 0) and logits, descending, ties lower row (= lower token id: the static shortlist is sorted by id) first.
+// Output row r = column + 1 of cand [8][16] (int) and logit [8][16] (float); entries that do not exist are (0, -inf). Grid (columns), 256 threads = 8 waves, same
+// scheme as dfl_topk1 (wave w takes 256 entries, then wave 0 merges the 8 x 16 survivors).
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC {
+    RoF32 lv;
+    RoU32 li;
+    RoU32 idmap;
+    RwU32 cand;
+    RwF32 logit;
+    uint nchunk;
+    uint pad;
+} pc;
+shared float lsv[8 * 16];
+shared uint lsi[8 * 16];
+void main() {
+    const uint lane = gl_SubgroupInvocationID, wave = gl_SubgroupID, col = gl_WorkGroupID.x;
+    const uint lb = col * pc.nchunk * 16u, E = pc.nchunk * 16u;
+    float v[8];
+    uint id[8];
+    [[unroll]] for (uint m = 0u; m < 8u; m++) {
+        const uint e = wave * 256u + m * 32u + lane;
+        v[m] = (e < E) ? pc.lv.v[lb + e] : DFL_NEG_INF;
+        id[m] = (e < E) ? pc.li.v[lb + e] : DFL_NO_ID;
+        if (v[m] == DFL_NEG_INF) id[m] = DFL_NO_ID;
+    }
+    [[unroll]] for (uint t = 0u; t < 16u; t++) {
+        float gv; uint gid;
+        dfl_pick(v, id, gv, gid);
+        if (lane == t) { lsv[wave * 16u + t] = gv; lsi[wave * 16u + t] = gid; }
+    }
+    barrier();
+    if (wave == 0u) {
+        float v2[8]; uint i2[8];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) { v2[k] = lsv[lane + 32u * k]; i2[k] = lsi[lane + 32u * k]; v2[k + 4u] = DFL_NEG_INF; i2[k + 4u] = DFL_NO_ID; }
+        [[unroll]] for (uint t = 0u; t < 16u; t++) {
+            float gv; uint gid;
+            dfl_pick(v2, i2, gv, gid);
+            if (lane == t) {
+                const bool real = gid != DFL_NO_ID;
+                pc.cand.v[(col + 1u) * 16u + t] = real ? ((uint64_t(pc.idmap) != uint64_t(0)) ? pc.idmap.v[gid] : gid) : 0u;
+                pc.logit.v[(col + 1u) * 16u + t] = real ? gv : DFL_NEG_INF;
+            }
+        }
+    }
+}

@@ -1,0 +1,85 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+#include "head_gumbel.glsl"
+// mtp_pick: the last stage of a draft step. Merges the per-workgroup top lists of head_exact (K_OUT = 2: the two best shortlist rows of every workgroup
+// of 1,024 rows, ids = shortlist slots, sorted by value, padded with (0xFFFFFFFF, -inf), list wg at lst[wg * 20]) into the best and the second best of the
+// whole shortlist, maps the slots to token ids (ids[slot]) and writes the step record
+//     res[0] token id of the best row      res[1] margin = logit1 - logit2 (float)      res[2] logit1      res[3] slot of the best row (the gather index of
+//     the next step's mtp_in)      res[4] token id of the second best      res[5] logit2      res[6..7] 0
+// to  out + step * 32 bytes  (a host-visible buffer in the plan). Ties between equal logits: the lower TOKEN id wins (the CPU model Shortlist::top).
+// SAMPLING NOISE: samp != 0 points at per-step sampling records of 8 words at samp + step * 32 bytes (the layout of the step buffer's sampling record:
+// [0] flags, bit 0 = noise on, [1] a = 1/T (float), [2] pos = absolute position of the token the step's proposal stands for, [3] seed_lo, [4] seed_hi). With the noise every
+// candidate's value is replaced by q = fma(z, a, g(seed, pos, token id)): the proposal is the best of the two best rows of every workgroup under the SAME keyed draw as the
+// verifier's row (so it equals the target's draw whenever the draft block and the trunk agree), and the margin is the gap of the perturbed values. NOTE: the lists hold the two best
+// exact logits per workgroup, so a token that wins only through its noise from outside them is not found: the proposal is an approximation of the noisy argmax (it only costs acceptance).
+// One wave32; nwg <= 64 lists (lane l reads lists l and l + 32). Nothing here depends on how many workgroups the head had beyond the list count.
+layout(local_size_x = 32) in;
+layout(push_constant, std430) uniform PC {
+    RoU32 lst_id;      // u32 [nwg][20]
+    RoF32 lst_val;     // f32 [nwg][20]
+    RoU32 ids;         // u32 [rows]: token id of shortlist slot r
+    RwU32 out_;        // 8 words per step
+    uint nwg;
+    uint step;
+    uint64_t samp;     // 0 = no noise
+} pc;
+
+const float NEG = uintBitsToFloat(0xFF800000u);
+const uint NOID = 0xFFFFFFFFu;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    bool noise = false; float na = 1.0; uint npos = 0u; uvec2 nseed = uvec2(0u);
+    if (pc.samp != uint64_t(0)) {
+        RoU32 r = RUE_PTR(RoU32, pc.samp, pc.step * 32u);
+        noise = (r.v[0] & 1u) != 0u;
+        if (noise) { na = uintBitsToFloat(r.v[1]); npos = r.v[2]; nseed = uvec2(r.v[3], r.v[4]); }
+    }
+    // candidates of this lane: lists lane and lane + 32, two entries each
+    float v[4];
+    uint sl[4], tk[4];
+    [[unroll]] for (uint k = 0; k < 4u; k++) {
+        const uint list = lane + 32u * (k >> 1);
+        const uint e = k & 1u;
+        v[k] = NEG; sl[k] = NOID; tk[k] = NOID;
+        if (list < pc.nwg) {
+            const uint s = pc.lst_id.v[list * 20u + e];
+            const float x = pc.lst_val.v[list * 20u + e];
+            if (s != NOID && !isnan(x)) {
+                sl[k] = s; tk[k] = pc.ids.v[s];
+                v[k] = noise ? fma(x, na, rue_gumbel(nseed, npos, tk[k])) : x;
+            }
+        }
+    }
+    float rv[2]; uint rs[2], rt[2];
+    [[unroll]] for (uint round = 0; round < 2u; round++) {
+        // lane-local best: highest value, lowest token id
+        float bv = NEG; uint bs = NOID, bt = NOID; uint bk = 4u;
+        [[unroll]] for (uint k = 0; k < 4u; k++) {
+            if (sl[k] != NOID && (bk == 4u || v[k] > bv || (v[k] == bv && tk[k] < bt))) { bv = v[k]; bs = sl[k]; bt = tk[k]; bk = k; }
+        }
+        const float gv = subgroupMax(bk == 4u ? NEG : bv);
+        const uint gt = subgroupMin((bk != 4u && bv == gv) ? bt : NOID);
+        const bool win = bk != 4u && bv == gv && bt == gt;
+        const uint wl = subgroupBallotFindLSB(subgroupBallot(win));
+        const uint wslot = subgroupShuffle(bs, wl);
+        rv[round] = gv; rs[round] = wslot; rt[round] = gt;
+        if (lane == wl && bk != 4u) { [[unroll]] for (uint k = 0; k < 4u; k++) if (k == bk) sl[k] = NOID; }
+    }
+    if (lane == 0u) {
+        RwU32 o = RUE_PTR(RwU32, pc.out_, pc.step * 32u);
+        o.v[0] = rt[0];
+        o.v[1] = floatBitsToUint(rv[0] - rv[1]);
+        o.v[2] = floatBitsToUint(rv[0]);
+        o.v[3] = rs[0];
+        o.v[4] = rt[1];
+        o.v[5] = floatBitsToUint(rv[1]);
+        o.v[6] = 0u; o.v[7] = 0u;
+    }
+}

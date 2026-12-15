@@ -1,0 +1,133 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Single-column mat-vec y = W x, W in Q8_0 style blocks (fp16 scale + 32 int8), x quantised to int8 with a
+// float scale per 32 values. Dot product: dotPacked4x8AccSatEXT (int8x4 packed in a uint).
+// Compile-time macros: LAYOUT 0 = GGUF 34-byte blocks read with 16-bit loads (one block per lane step)
+//                      LAYOUT 1 = GGUF 34-byte blocks read as 17 dwords per block PAIR (all loads 32-bit)
+//                      LAYOUT 2 = repacked: 32-byte quant blocks (128-bit loads) + separate fp16 scale array
+//                      RPT      = rows per lane group (register reuse of the activation loads)
+// Specialisation constants: 0 workgroup size, 1 LPR (lanes per row), 3 RED (0 xor-shuffle butterfly, 1 shared mem tree, 2 subgroupAdd = LPR == subgroup size).
+// Workgroup (x, y): x selects a slab of rows, y selects one of the matrices listed in idx[slot0 + y].
+#ifndef LAYOUT
+#define LAYOUT 1
+#endif
+#ifndef RPT
+#define RPT 1
+#endif
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint LPR = 8;
+layout(constant_id = 3) const uint RED = 0;
+layout(push_constant) uniform PC { uint rows; uint nb; uint matDw; uint slot0; uint yoff; } pc;
+layout(binding = 0, std430) readonly buffer W32 { uint w32[]; };
+layout(binding = 0, std430) readonly buffer W16 { uint16_t w16[]; };
+layout(binding = 0, std430) readonly buffer W128 { uvec4 w128[]; };
+layout(binding = 1, std430) readonly buffer XQ { uint xq[]; };
+layout(binding = 2, std430) readonly buffer XD { float xd[]; };
+layout(binding = 3, std430) readonly buffer IDX { uint idx[]; };
+layout(binding = 4, std430) writeonly buffer Y { float y[]; };
+shared float sh[gl_WorkGroupSize.x * RPT];
+
+int dot8(uint a, uint b, int acc) { return dotPacked4x8AccSatEXT(int(a), int(b), acc); }
+
+void main() {
+    const uint WG = gl_WorkGroupSize.x;
+    const uint GROUPS = WG / LPR;
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid % LPR, grp = lid / LPR;
+    uint row0 = (gl_WorkGroupID.x * GROUPS + grp) * RPT;
+    uint mat = idx[pc.slot0 + gl_WorkGroupID.y];
+    uint nb = pc.nb, rows = pc.rows;
+    float acc[RPT];
+    for (uint r = 0; r < RPT; r++) acc[r] = 0.0;
+
+#if LAYOUT == 0
+    uint mat16 = mat * pc.matDw * 2u;
+    for (uint b = lane; b < nb; b += LPR) {
+        uint xo = b * 8u;
+        uint x[8];
+        for (uint j = 0; j < 8; j++) x[j] = xq[xo + j];
+        float dx = xd[b];
+        for (uint r = 0; r < RPT; r++) {
+            uint row = row0 + r;
+            if (row < rows) {
+                uint o = mat16 + (row * nb + b) * 17u;
+                int a = 0;
+                for (uint j = 0; j < 8; j++) {
+                    uint q = uint(w16[o + 1u + 2u * j]) | (uint(w16[o + 2u + 2u * j]) << 16);
+                    a = dot8(q, x[j], a);
+                }
+                acc[r] += unpackHalf2x16(uint(w16[o])).x * dx * float(a);
+            }
+        }
+    }
+#elif LAYOUT == 1
+    uint matd = mat * pc.matDw;
+    uint np = nb / 2u;                         // block pairs: 68 bytes = 17 dwords, always dword aligned
+    for (uint p = lane; p < np; p += LPR) {
+        uint x[16];
+        for (uint j = 0; j < 16; j++) x[j] = xq[p * 16u + j];
+        float dx0 = xd[2u * p], dx1 = xd[2u * p + 1u];
+        for (uint r = 0; r < RPT; r++) {
+            uint row = row0 + r;
+            if (row < rows) {
+                uint o = matd + (row * np + p) * 17u;
+                uint w[17];
+                for (uint j = 0; j < 17; j++) w[j] = w32[o + j];
+                int a0 = 0, a1 = 0;
+                for (uint j = 0; j < 8; j++) {
+                    a0 = dot8((w[j] >> 16) | (w[j + 1u] << 16), x[j], a0);   // block 0 quants start at byte 2
+                    a1 = dot8(w[9u + j], x[8u + j], a1);                      // block 1 quants are dword aligned
+                }
+                acc[r] += unpackHalf2x16(w[0]).x * dx0 * float(a0) + unpackHalf2x16(w[8]).y * dx1 * float(a1);
+            }
+        }
+    }
+#else
+    uint mat128 = (mat * pc.matDw) >> 2;
+    uint sc16 = mat * pc.matDw * 2u + rows * nb * 16u;   // 16-bit index of the scale array (rows*nb*32 bytes in)
+    for (uint b = lane; b < nb; b += LPR) {
+        uint x[8];
+        for (uint j = 0; j < 8; j++) x[j] = xq[b * 8u + j];
+        float dx = xd[b];
+        for (uint r = 0; r < RPT; r++) {
+            uint row = row0 + r;
+            if (row < rows) {
+                uint bi = row * nb + b;
+                uvec4 qa = w128[mat128 + bi * 2u], qb = w128[mat128 + bi * 2u + 1u];
+                int a = dot8(qa.x, x[0], 0);
+                a = dot8(qa.y, x[1], a); a = dot8(qa.z, x[2], a); a = dot8(qa.w, x[3], a);
+                a = dot8(qb.x, x[4], a); a = dot8(qb.y, x[5], a); a = dot8(qb.z, x[6], a); a = dot8(qb.w, x[7], a);
+                acc[r] += unpackHalf2x16(uint(w16[sc16 + bi])).x * dx * float(a);
+            }
+        }
+    }
+#endif
+
+    // reduction over the LPR lanes of a row group
+    if (RED != 1) {
+        for (uint r = 0; r < RPT; r++) {
+            float s = acc[r];
+            if (RED == 2) s = subgroupAdd(s);                       // only valid when LPR == subgroup size
+            else for (uint o = LPR / 2u; o > 0u; o >>= 1) s += subgroupShuffleXor(s, o);   // butterfly inside the row group
+            uint row = row0 + r;
+            if (lane == 0 && row < rows) y[pc.yoff + gl_WorkGroupID.y * rows + row] = s;
+        }
+    } else {
+        for (uint r = 0; r < RPT; r++) sh[lid * RPT + r] = acc[r];
+        barrier();
+        for (uint s = LPR / 2u; s > 0u; s >>= 1) {
+            if (lane < s) for (uint r = 0; r < RPT; r++) sh[lid * RPT + r] += sh[(lid + s) * RPT + r];
+            barrier();
+        }
+        if (lane == 0) for (uint r = 0; r < RPT; r++) {
+            uint row = row0 + r;
+            if (row < rows) y[pc.yoff + gl_WorkGroupID.y * rows + row] = sh[lid * RPT + r];
+        }
+    }
+}

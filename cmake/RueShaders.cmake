@@ -1,0 +1,152 @@
+# RueShaders.cmake: GLSL -> SPIR-V at build time, embedded into a target as C arrays with a lookup-by-name table.
+#
+#   include(RueShaders)
+#   rue_add_shaders(<target>                      # an existing target; the generated .cpp is added to it
+#       SYMBOL <ns::function>                     # generated: rue::vk::ShaderSet <ns::function>()  (see vk/shader_blob.hpp)
+#       GLOB <pattern>...                         # every match is a shader; its name is the file stem (foo.comp -> "foo")
+#       SOURCES <file>...                         # explicit files, same naming
+#       INCLUDE_DIRS <dir>...                     # glslc -I (for #include, needs GL_GOOGLE_include_directive in the shader)
+#       VARIANT <name> <file> [DEFINES <A=1>...]  # the same file again under another name with -D defines (repeatable)
+#   )
+#
+# Variants can also be declared inside the GLSL file, which keeps "one GLSL file" per kernel:
+#       // rue:variant stream_read_vec2 VEC=2 UNROLL=1      (one line per variant, anywhere in the file)
+#       // rue:base                                         (also compile the file without defines, as its stem)
+# A file with rue:variant lines is compiled ONLY as those variants unless it also has a rue:base line.
+# The GLOB is re-evaluated at every build (CONFIGURE_DEPENDS), so a new .comp file is picked up without touching CMake;
+# a changed shader OR any file it #includes rebuilds just that shader (glslc -MD depfile).
+# Compilation: glslc --target-env=vulkan1.3 -O. Needs a CMake with DEPFILE support (3.20+, Ninja or Makefiles).
+
+include_guard(GLOBAL)
+set(_RUE_SHADERS_DIR "${CMAKE_CURRENT_LIST_DIR}" CACHE INTERNAL "directory of RueShaders.cmake")
+find_program(RUE_GLSLC glslc)
+
+function(rue_add_shaders target)
+  if(NOT RUE_GLSLC)
+    message(FATAL_ERROR "rue_add_shaders: glslc not found (install the shaderc / vulkan-tools package)")
+  endif()
+  set(symbol "")
+  set(incs "")
+  set(srcs "")
+  set(entries "")   # each "name|source|DEF1|DEF2"
+  set(mode "")
+  set(vname "")
+  foreach(arg IN LISTS ARGN)
+    if(arg STREQUAL "SYMBOL" OR arg STREQUAL "GLOB" OR arg STREQUAL "SOURCES" OR arg STREQUAL "INCLUDE_DIRS" OR arg STREQUAL "DEFINES")
+      set(mode "${arg}")
+      continue()
+    elseif(arg STREQUAL "VARIANT")
+      set(mode "VARIANT_NAME")
+      continue()
+    endif()
+    if(mode STREQUAL "SYMBOL")
+      set(symbol "${arg}")
+    elseif(mode STREQUAL "GLOB")
+      if(IS_ABSOLUTE "${arg}")
+        set(_pat "${arg}")
+      else()
+        set(_pat "${CMAKE_CURRENT_SOURCE_DIR}/${arg}")
+      endif()
+      file(GLOB _found CONFIGURE_DEPENDS "${_pat}")
+      list(SORT _found)
+      list(APPEND srcs ${_found})
+    elseif(mode STREQUAL "SOURCES")
+      cmake_path(ABSOLUTE_PATH arg BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE _abs)
+      list(APPEND srcs "${_abs}")
+    elseif(mode STREQUAL "INCLUDE_DIRS")
+      cmake_path(ABSOLUTE_PATH arg BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE _abs)
+      list(APPEND incs "${_abs}")
+    elseif(mode STREQUAL "VARIANT_NAME")
+      set(vname "${arg}")
+      set(mode "VARIANT_SRC")
+    elseif(mode STREQUAL "VARIANT_SRC")
+      cmake_path(ABSOLUTE_PATH arg BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE _abs)
+      list(APPEND entries "${vname}|${_abs}")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_abs}")
+      set(mode "VARIANT_REST")
+    elseif(mode STREQUAL "DEFINES")
+      list(POP_BACK entries _last)
+      list(APPEND entries "${_last}|${arg}")
+    else()
+      message(FATAL_ERROR "rue_add_shaders(${target}): unexpected argument '${arg}'")
+    endif()
+  endforeach()
+  if(NOT symbol)
+    message(FATAL_ERROR "rue_add_shaders(${target}): SYMBOL is required")
+  endif()
+
+  # variants declared inside the shader sources
+  foreach(src IN LISTS srcs)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${src}")
+    file(STRINGS "${src}" _dlines REGEX "^//[ \t]*rue:(variant|base)")
+    set(_has_variants FALSE)
+    set(_has_base FALSE)
+    foreach(line IN LISTS _dlines)
+      if(line MATCHES "^//[ \t]*rue:base")
+        set(_has_base TRUE)
+      elseif(line MATCHES "^//[ \t]*rue:variant[ \t]+([A-Za-z0-9_]+)(.*)$")
+        set(_vn "${CMAKE_MATCH_1}")
+        set(_rest "${CMAKE_MATCH_2}")
+        string(STRIP "${_rest}" _rest)
+        separate_arguments(_defs UNIX_COMMAND "${_rest}")
+        set(_e "${_vn}|${src}")
+        foreach(d IN LISTS _defs)
+          string(APPEND _e "|${d}")
+        endforeach()
+        list(APPEND entries "${_e}")
+        set(_has_variants TRUE)
+      endif()
+    endforeach()
+    if(NOT _has_variants OR _has_base)
+      cmake_path(GET src STEM LAST_ONLY _stem)
+      list(APPEND entries "${_stem}|${src}")
+    endif()
+  endforeach()
+
+  set(outdir "${CMAKE_CURRENT_BINARY_DIR}/shaders_${target}")
+  file(MAKE_DIRECTORY "${outdir}")
+  set(inc_args "")
+  foreach(d IN LISTS incs)
+    list(APPEND inc_args "-I${d}")
+  endforeach()
+
+  set(spv_files "")
+  set(list_content "")
+  set(seen_names "")
+  foreach(entry IN LISTS entries)
+    string(REPLACE "|" ";" parts "${entry}")
+    list(POP_FRONT parts name)
+    list(POP_FRONT parts src)
+    if(name IN_LIST seen_names)
+      message(FATAL_ERROR "rue_add_shaders(${target}): shader name '${name}' defined twice")
+    endif()
+    list(APPEND seen_names "${name}")
+    set(def_args "")
+    foreach(d IN LISTS parts)
+      list(APPEND def_args "-D${d}")
+    endforeach()
+    set(spv "${outdir}/${name}.spv")
+    add_custom_command(
+      OUTPUT "${spv}"
+      COMMAND "${RUE_GLSLC}" --target-env=vulkan1.3 -O -MD -MF "${spv}.d" ${inc_args} ${def_args} -o "${spv}" "${src}"
+      DEPENDS "${src}"
+      DEPFILE "${spv}.d"
+      COMMENT "glslc ${name}"
+      VERBATIM)
+    list(APPEND spv_files "${spv}")
+    string(APPEND list_content "${name}=${spv}\n")
+  endforeach()
+
+  set(list_file "${outdir}/${target}_shaders.list")
+  file(GENERATE OUTPUT "${list_file}" CONTENT "${list_content}")
+  set(gen_cpp "${outdir}/${target}_embedded.cpp")
+  add_custom_command(
+    OUTPUT "${gen_cpp}"
+    COMMAND "${CMAKE_COMMAND}" "-DOUT=${gen_cpp}" "-DLIST=${list_file}" "-DSYMBOL=${symbol}" -P "${_RUE_SHADERS_DIR}/RueEmbedShaders.cmake"
+    DEPENDS ${spv_files} "${list_file}" "${_RUE_SHADERS_DIR}/RueEmbedShaders.cmake"
+    COMMENT "embedding ${target} shaders"
+    VERBATIM)
+  target_sources(${target} PRIVATE "${gen_cpp}")
+  list(LENGTH entries _n)
+  message(STATUS "rue_add_shaders(${target}): ${_n} shaders")
+endfunction()

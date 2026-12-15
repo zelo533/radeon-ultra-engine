@@ -1,0 +1,100 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+// mtp_moe_gu: routed-expert gate/up of the MTP block (blk.40: 256 experts, Q4_K, GGUF layout), 8 selected experts, SwiGLU, act32 of the hidden vector.
+// The Q4_K counterpart of moe_gu.comp (same interface, same conventions; moe_gu reads the i-quants of the trunk):
+//   hid[c][s][0:512] = act32( silu(Wgate[e_cs] . x_c) * (Wup[e_cs] . x_c) ),  e_cs = s-th ranked expert of column c
+// * Router: the top-8 of the 256 logits of column c is computed redundantly in the prologue of every workgroup (top8.glsl: ties to the lowest index, NaN =
+//   -inf); the workgroup (x = 0, s = 0) of each column publishes ids[c][8] and the softmax weights w[c][8] (over the 8 selected logits) for mtp_moe_down.
+// * Geometry: grid (16, 8 * COLS): x = group of 32 hidden rows (= one act32 block of the output), y = c * 8 + s. A workgroup has 16 waves; wave w owns hidden
+//   rows 2w and 2w + 1 of its group; in a wave lanes 0..15 read the gate row and lanes 16..31 the up row of the same hidden row (2 units of 64 weights per lane,
+//   K = 2048 = 32 units), a row is summed over its 16 lanes by an xor butterfly, SwiGLU in the lane. The columns of a window are independent workgroups (an
+//   expert used by several columns is decoded again per column: there is no union step, the MTP block never runs on a window): the numbers of column c
+//   never depend on COLS or on the other columns.
+// * Float arithmetic: dec_k.glsl (Q4_K, GGUF layout) per unit, acc chained over the lane's two units (u = l, l + 16), butterfly xor 8, 4, 2, 1;
+//   h = (g / (1 + exp(-g))) * u (precise); act32_block() of the 32 hidden values (act32.glsl).
+layout(local_size_x = 512) in;
+layout(constant_id = 5) const uint DK_LAYOUT = 0;
+#include "dec_k.glsl"
+#include "act32.glsl"
+#include "top8.glsl"
+layout(push_constant, std430) uniform PC {
+    uint64_t gate, up;       // Q4_K arrays of the gate / up tensors, GGUF layout: expert e at e * stride bytes, 512 rows of 1152 bytes
+    uint64_t xq, xd, xs;     // act32 of x, COLS columns of 2048
+    uint64_t logits;         // f32 [COLS][256]
+    uint64_t ids, wts;       // out: u32 [COLS][8], f32 [COLS][8]
+    uint64_t hq, hd, hs;     // out: act32 of the hidden activations, COLS * 8 columns of 512
+    uint stride;             // bytes of one expert of the gate (and of the up) tensor
+    uint pad;
+} pc;
+
+shared float shv[32];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    const uint x = gl_WorkGroupID.x;
+    const uint y = gl_WorkGroupID.y;
+    const uint c = y >> 3, s0 = y & 7u;
+
+    // ---- router: the s0-th ranked expert of column c (every wave redundantly; uniform) ----
+    uint e0 = 0u;
+    {
+        float lv[8];
+        RoF4 lp = RUE_PTR(RoF4, pc.logits, c * 1024u + lane * 32u);
+        vec4 la = lp.v[0], lb = lp.v[1];
+        lv[0] = la.x; lv[1] = la.y; lv[2] = la.z; lv[3] = la.w; lv[4] = lb.x; lv[5] = lb.y; lv[6] = lb.z; lv[7] = lb.w;
+        const bool pub = (x == 0u) && (s0 == 0u);
+        uint ids[8];
+        float vals[8], w[8];
+        top8_select(lv, pub ? 8u : s0 + 1u, ids, vals);
+        [[unroll]] for (uint r = 0u; r < 8u; r++)
+            if (r == s0) e0 = ids[r];
+        if (pub) {
+            top8_weights(vals, w);
+            if (wave == 0u && lane == 0u) {
+                [[unroll]] for (uint r = 0u; r < 8u; r++) {
+                    RUE_PTR(RwU32, pc.ids, (c * 8u + r) * 4u).v[0] = ids[r];
+                    RUE_PTR(RwF32, pc.wts, (c * 8u + r) * 4u).v[0] = w[r];
+                }
+            }
+        }
+    }
+
+    // ---- the lane's rows: hidden rows 2 * wave + hh of the group; lanes 0..15 gate, 16..31 up ----
+    const uint grp = lane >> 4, l16 = lane & 15u;
+    const uint64_t mb = (grp == 0u ? pc.gate : pc.up) + uint64_t(e0) * uint64_t(pc.stride);
+    DkW4 wq[2][2];
+    [[unroll]] for (uint hh = 0u; hh < 2u; hh++) {
+        const uint hrow = x * 32u + wave * 2u + hh;
+        const uint64_t ra = mb + uint64_t(hrow) * 1152ul;
+        [[unroll]] for (uint i = 0u; i < 2u; i++) wq[hh][i] = dk_load_q4(ra, l16 + 16u * i);
+    }
+    const uint64_t xq = pc.xq + uint64_t(c) * 2048ul, xd = pc.xd + uint64_t(c) * 256ul, xs = pc.xs + uint64_t(c) * 512ul;
+    DkAct64 act[2];
+    [[unroll]] for (uint i = 0u; i < 2u; i++) act[i] = dk_act64(xq, xd, xs, l16 + 16u * i);
+    [[unroll]] for (uint hh = 0u; hh < 2u; hh++) {
+        float acc = 0.0;
+        [[unroll]] for (uint i = 0u; i < 2u; i++) acc = dk_dot_q45(dk_prep_q4(wq[hh][i], l16 + 16u * i), act[i], acc);
+        [[unroll]] for (uint o = 8u; o > 0u; o >>= 1) acc += subgroupShuffleXor(acc, o);
+        const float other = subgroupShuffleXor(acc, 16u);
+        const float g = grp == 0u ? acc : other;
+        const float u = grp == 0u ? other : acc;
+        precise float hv = (g / (1.0 + exp(-g))) * u;
+        if (lane == 0u) shv[wave * 2u + hh] = hv;
+    }
+    barrier();
+
+    // ---- act32 of the 32 hidden values ----
+    if (wave == 0u) {
+        Act32Out o = ACT32_BLOCK_FROM_SHARED(shv, 0u);
+        act32_store(o, pc.hq, pc.hd, pc.hs, (c * 8u + s0) * 16u + x);
+    }
+}

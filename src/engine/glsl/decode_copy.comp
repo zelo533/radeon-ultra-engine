@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+// decode_copy: copies n 32-bit words from src to dst. Two forms (spec constant 0, MODE):
+//   MODE 0  dst as given (a plain device-to-device copy of a feature row, used by the drafters);
+//   MODE 1  the SLOT form of the decode plan's tail stage: dst + step.v[0] * slot_words, where `step` points at the word of the step-buffer row that
+//           the host fills per step (step::kFeatSlot). The row r of a verification call copies its final residual into slot r of the feature buffer
+//           without the plan being re-recorded (the host only changes a word of the step buffer).
+// Grid x = ceil(n / 256), workgroup 256.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0;
+layout(push_constant, std430) uniform PC {
+    RoF32 src;
+    RwF32 dst;
+    RoU32 step;
+    uint n;
+    uint slot_words;
+    uint pad0;
+    uint pad1;
+} pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    uint base = 0u;
+    if (MODE == 1u) base = pc.step.v[0] * pc.slot_words;
+    pc.dst.v[base + i] = pc.src.v[i];
+}

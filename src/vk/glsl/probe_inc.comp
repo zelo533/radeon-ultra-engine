@@ -1,0 +1,10 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+// Tests: one workgroup, one thread reads in[0] and writes out[0] = in[0] + 1. A chain of these with a barrier between
+// every pair must count exactly; without the barrier it does not (that is what the barrier tests prove).
+layout(local_size_x = 32) in;
+layout(push_constant, std430) uniform PC { RoU32 src; RwU32 dst; } pc;
+void main() {
+    if (gl_LocalInvocationID.x == 0u) pc.dst.v[0] = pc.src.v[0] + 1u;
+}

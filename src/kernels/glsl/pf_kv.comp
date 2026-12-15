@@ -1,0 +1,213 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+#include "attn_rope.glsl"
+
+// pf_kv: the per-token preparation of one attention (QSA) layer for a CHUNK of T tokens (prefill; docs/DESIGN-prefill.md 6.3).
+// The same arithmetic, operation by operation, as the decode kernels attn_prep (q/k norms + RoPE, K/V cells, index-key ring, pooled keys) and the
+// query half of idx_score (indexer query norm + RoPE), so every value is BIT-IDENTICAL to what decode leaves behind token by token (the test compares
+// the words of pf_kv with the decode shader run once per token: rue-kbench parity pf_kv_dec / pf_kv with PF_HASH_OUT, see defs/pf_kv.cpp). One workgroup =
+// one token (position p = pos0 + t, 256 threads = 8 waves of 32); wave w handles the tasks w, w+8, w+16:
+//   task 0..15   q head h:   qn = RoPE( rms(q_h) * attn_q_norm ), f16 at qn[t][h][256]   (the gate half of qraw is NOT touched: the attention kernel reads it)
+//   task 16..17  kv head g:  K cell = RoPE( rms(k_g) * attn_k_norm ) f16 at kc[p][g][256];  V cell = f16(v_g) at vc[p][g][256]
+//   task 18..21  indexer query head h: iq = RoPE( rms(iq_raw_h) * indexer.q_norm ) (128 dims), written as f16 hi + f16 lo (lo = f16(iq - hi)): iqh[t][2][4][128]
+//   task 22      index key: ring slot p mod 37 (only the last 37 positions of the chunk are written), and when p mod 4 == 3 the pooled key of block p/4
+//                (mean of the four f16-rounded raw keys, rms * indexer.k_norm, RoPE at the block's first position 4b) as f16 at pooled[b][128]
+// The raw index keys of block members before pos0 (a chunk that starts inside a block) are read from the ring as the previous chunk left it. That ring read
+// races with the ring writes of tokens 34..36 when the chunk has at most 73 tokens: the workgroup that pools such a block therefore also performs those few
+// ring writes after it has read (and the workgroups of those tokens skip them). Everything is deterministic.
+// The reductions use the decode kernels' exact trees: 256 values = 8 partial sums of 32 lanes (subgroupAdd) added in order; 128 values likewise with 4.
+// Needs wave32 (subgroupAdd over 32 lanes is the decode tree).
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint KVONLY = 0;   // 1: the draft block's cache write : the q heads and the indexer query heads are not computed (their inputs need not exist), K / V / index keys as usual
+const bool PFDBG = false;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer CoU16 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer RwF4 { vec4 v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RoF32 qraw;      // [T][16][512]  per head: q (256) then gate (256)
+    RoF32 kraw;      // [T][512]
+    RoF32 vraw;      // [T][512]
+    RoF32 ikraw;     // [T][128]
+    RoF32 iqraw;     // [T][4][128]  indexer.q_proj output
+    RoF32 qnw;       // attn_q_norm [256]
+    RoF32 knw;       // attn_k_norm [256]
+    RoF32 iknw;      // indexer.k_norm [128]
+    RoF32 iqnw;      // indexer.q_norm [128]
+    CoU16 qn;        // out f16 [Tpad][16][256]
+    CoU16 kc;        // K cache f16 [pos][2][256]
+    CoU16 vc;        // V cache
+    CoU16 ikring;    // [37][128] f16
+    CoU16 pooled;    // [nblocks][128] f16
+    CoU16 iqh;       // out f16 [Tpad][2][4][128]: hi, lo
+    RwF32 iqdbg;     // [T][4][128] f32 normalised + roped indexer query (0 = skip)
+    uint pos0;
+    uint T;
+} pc;
+
+shared float shy[8 * 64];   // per wave: dims 0..63 of the normalised head (the decode kernel passes y through LDS to the RoPE: same here)
+
+uint16_t f16bits(float x) { return float16BitsToUint16(float16_t(x)); }
+float f16val(uint16_t b) { return float(uint16BitsToFloat16(b)); }
+// round to f16 (RNE) and back. float(float16_t(x)) is folded to x by the toolchain (measured: lo = 0 and unrounded pooled means) and packHalf2x16 rounds toward zero
+// (v_cvt_pkrtz): the bit pattern is XORed with a runtime zero (pos0 >> 31) so that nobody can see through the pair.
+float rf16(float x) { return f16val(f16bits(x) ^ uint16_t(pc.pos0 >> 31u)); }
+
+// sum of 8 partial sums in order (the decode kernel's rms256 tail)
+float rms_scale256(float s0, float s1, float s2, float s3, float s4, float s5, float s6, float s7) {
+    precise float tot = s0;
+    tot += s1; tot += s2; tot += s3; tot += s4; tot += s5; tot += s6; tot += s7;
+    precise float mean = tot / 256.0;
+    precise float sc = 1.0 / sqrt(mean + 1e-6);
+    return sc;
+}
+
+// rms-normalise + RoPE of one head of 256 values; lane l holds dims l + 32 j. Writes f16 (q: qn, k: kc) at `dst` (element offset of the head).
+void head256(RoF32 src, RoF32 gamma, CoU16 dst, uint p, float c, float s) {
+    const uint lane = gl_SubgroupInvocationID;
+    float x[8];
+    for (uint j = 0; j < 8u; j++) x[j] = src.v[j * 32u + lane];
+    precise float sq[8];
+    for (uint j = 0; j < 8u; j++) sq[j] = subgroupAdd(x[j] * x[j]);
+    const float sc = rms_scale256(sq[0], sq[1], sq[2], sq[3], sq[4], sq[5], sq[6], sq[7]);
+    float y[8];
+    for (uint j = 0; j < 8u; j++) y[j] = x[j] * sc * gamma.v[j * 32u + lane];
+    const uint wv = gl_SubgroupID * 64u;
+    shy[wv + lane] = y[0];
+    shy[wv + 32u + lane] = y[1];
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    const float x0 = shy[wv + lane], x1 = shy[wv + 32u + lane];
+    subgroupBarrier();
+    precise float a = x0 * c;
+    precise float b = x1 * c;
+    const float o0 = fma(-x1, s, a);
+    const float o1 = fma(x0, s, b);
+    dst.v[lane] = f16bits(o0);
+    dst.v[32u + lane] = f16bits(o1);
+    for (uint j = 2; j < 8u; j++) dst.v[j * 32u + lane] = f16bits(y[j]);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = tid >> 5;
+    const uint t = gl_WorkGroupID.x;
+    const uint p = pc.pos0 + t;
+    float c, s;
+    rope_cs(p, lane, c, s);
+    for (uint task = wave; task < 23u; task += 8u) {
+        if (task < 16u) {
+            if (KVONLY != 0u) continue;
+            RoF32 src = RUE_PTR(RoF32, pc.qraw, (t * 16u + task) * 2048u);
+            CoU16 dst = RUE_PTR(CoU16, pc.qn, (t * 16u + task) * 512u);
+            head256(src, pc.qnw, dst, p, c, s);
+        } else if (task < 18u) {
+            const uint g = task - 16u;
+            RoF32 src = RUE_PTR(RoF32, pc.kraw, (t * 512u + g * 256u) * 4u);
+            CoU16 dst = RUE_PTR(CoU16, pc.kc, (p * 512u + g * 256u) * 2u);
+            head256(src, pc.knw, dst, p, c, s);
+            CoU16 vd = RUE_PTR(CoU16, pc.vc, (p * 512u + g * 256u) * 2u);
+            RoF32 vs = RUE_PTR(RoF32, pc.vraw, (t * 512u + g * 256u) * 4u);
+            for (uint j = 0; j < 8u; j++) vd.v[j * 32u + lane] = f16bits(vs.v[j * 32u + lane]);
+        } else if (task < 22u) {
+            if (KVONLY != 0u) continue;
+            const uint h = task - 18u;
+            // as idx_score: lane holds dims 4 lane .. 4 lane + 3
+            vec4 x = RUE_PTR(RoF4, pc.iqraw, (t * 512u + h * 128u + lane * 4u) * 4u).v[0];
+            precise float sq = x.x * x.x;
+            sq = fma(x.y, x.y, sq); sq = fma(x.z, x.z, sq); sq = fma(x.w, x.w, sq);
+            precise float tot = subgroupAdd(sq);
+            precise float sc = 1.0 / sqrt(tot / 128.0 + 1e-6);
+            vec4 w = RUE_PTR(RoF4, pc.iqnw, lane * 16u).v[0];
+            vec4 y = vec4(x.x * sc * w.x, x.y * sc * w.y, x.z * sc * w.z, x.w * sc * w.w);
+            vec4 other = vec4(subgroupShuffleXor(y.x, 8u), subgroupShuffleXor(y.y, 8u), subgroupShuffleXor(y.z, 8u), subgroupShuffleXor(y.w, 8u));
+            if (lane < 16u) {
+                vec4 cs, sn;
+                for (uint k = 0; k < 4u; k++) {
+                    uint i = (lane & 7u) * 4u + k;
+                    float cc, ss;
+                    rope_cs(p, i, cc, ss);
+                    cs[k] = cc; sn[k] = ss;
+                }
+                vec4 r;
+                for (uint k = 0; k < 4u; k++) {
+                    precise float a;
+                    if (lane < 8u) { a = y[k] * cs[k]; r[k] = fma(-other[k], sn[k], a); }
+                    else { a = y[k] * cs[k]; r[k] = fma(other[k], sn[k], a); }
+                }
+                y = r;
+            }
+            if (uint64_t(pc.iqdbg) != 0ul) RUE_PTR(RwF4, pc.iqdbg, (t * 512u + h * 128u + lane * 4u) * 4u).v[0] = y;
+            CoU16 dh = RUE_PTR(CoU16, pc.iqh, ((t * 2u) * 4u + h) * 256u);
+            CoU16 dl = RUE_PTR(CoU16, pc.iqh, ((t * 2u + 1u) * 4u + h) * 256u);
+            for (uint k = 0; k < 4u; k++) {
+                const float hi = rf16(y[k]);
+                dh.v[lane * 4u + k] = f16bits(y[k]);
+                dl.v[lane * 4u + k] = f16bits(y[k] - hi);
+            }
+        } else {
+            // ---- index key: ring writes and pooling ----
+            const uint mod4 = pc.pos0 & 3u;
+            // Handover: positions q in [pos0 - mod4, pos0 - 1] (the first block of the chunk started before it) are read from the ring by the token that
+            // completes that block (t = 3 - mod4); their slots q mod 37 are overwritten by the last-37 tokens of this same dispatch, so that one
+            // workgroup does those writes itself after its reads, and the token whose own write it would be skips it.
+            const bool handover = mod4 != 0u && (3u - mod4) < pc.T;
+            const bool owner = handover && t == 3u - mod4;
+            const bool lastk = t + 37u >= pc.T;                       // this token's key is among the last 37 positions of the chunk
+            bool skip_ring = false;
+            if (handover && lastk)
+                for (uint m = 1; m <= mod4; m++) skip_ring = skip_ring || (p % 37u == (pc.pos0 - m) % 37u);
+            const bool pool = (p & 3u) == 3u;
+            if (lastk && !skip_ring) {
+                for (uint j = 0; j < 4u; j++) pc.ikring.v[(p % 37u) * 128u + j * 32u + lane] = f16bits(pc.ikraw.v[t * 128u + j * 32u + lane]);
+            }
+            if (pool) {
+                const uint b = p >> 2;
+                float mean[4];
+                for (uint j = 0; j < 4u; j++) {
+                    float xs[4];
+                    for (uint m = 0; m < 4u; m++) {
+                        const uint q = 4u * b + m;
+                        if (q >= pc.pos0) xs[m] = rf16(pc.ikraw.v[(q - pc.pos0) * 128u + j * 32u + lane]);
+                        else xs[m] = f16val(pc.ikring.v[(q % 37u) * 128u + j * 32u + lane]);
+                    }
+                    precise float m0 = ((xs[0] + xs[1]) + xs[2]) + xs[3];
+                    mean[j] = m0 * 0.25;
+                }
+                precise float sq0 = subgroupAdd(mean[0] * mean[0]);
+                precise float sq1 = subgroupAdd(mean[1] * mean[1]);
+                precise float sq2 = subgroupAdd(mean[2] * mean[2]);
+                precise float sq3 = subgroupAdd(mean[3] * mean[3]);
+                precise float tot = ((sq0 + sq1) + sq2) + sq3;
+                precise float sc = 1.0 / sqrt(tot / 128.0 + 1e-6);
+                float y[4];
+                for (uint j = 0; j < 4u; j++) y[j] = mean[j] * sc * pc.iknw.v[j * 32u + lane];
+                float cs, sn;
+                rope_cs(4u * b, lane, cs, sn);
+                if (PFDBG && b == ((pc.pos0 | 3u) >> 2) && uint64_t(pc.iqdbg) != 0ul) { RUE_PTR(RwF32, pc.iqdbg, (4000u + lane * 8u) * 4u).v[0] = tot; RUE_PTR(RwF32, pc.iqdbg, (4001u + lane * 8u) * 4u).v[0] = sc; RUE_PTR(RwF32, pc.iqdbg, (4002u + lane * 8u) * 4u).v[0] = cs; RUE_PTR(RwF32, pc.iqdbg, (4003u + lane * 8u) * 4u).v[0] = sn; RUE_PTR(RwF32, pc.iqdbg, (4004u + lane * 8u) * 4u).v[0] = mean[0]; RUE_PTR(RwF32, pc.iqdbg, (4005u + lane * 8u) * 4u).v[0] = y[0]; RUE_PTR(RwF32, pc.iqdbg, (4006u + lane * 8u) * 4u).v[0] = y[1]; }
+                precise float a = y[0] * cs;
+                precise float bb = y[1] * cs;
+                pc.pooled.v[b * 128u + lane] = f16bits(fma(-y[1], sn, a));
+                pc.pooled.v[b * 128u + 32u + lane] = f16bits(fma(y[0], sn, bb));
+                pc.pooled.v[b * 128u + 64u + lane] = f16bits(y[2]);
+                pc.pooled.v[b * 128u + 96u + lane] = f16bits(y[3]);
+            }
+            if (owner) {
+                for (uint m = 1; m <= mod4; m++) {
+                    const uint sl = (pc.pos0 - m) % 37u;
+                    const uint lo = pc.T > 37u ? pc.T - 37u : 0u;
+                    const uint r0 = (sl + 37u - pc.pos0 % 37u) % 37u;
+                    const uint t2 = lo + (r0 + 37u - lo % 37u) % 37u;     // the token of the last 37 whose position has this slot
+                    if (t2 < pc.T)
+                        for (uint j = 0; j < 4u; j++) pc.ikring.v[sl * 128u + j * 32u + lane] = f16bits(pc.ikraw.v[t2 * 128u + j * 32u + lane]);
+                }
+            }
+        }
+    }
+}

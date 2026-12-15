@@ -1,0 +1,67 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+// mtp_in_rows: the input stage of the MTP block (docs/MODEL.md section 5) for a whole CHUNK of prompt rows (batched catch-up). The same arithmetic as mtp_in
+// (every act32 block is bit-identical to the one mtp_in writes), only the layout of the output differs: the eh_proj input [e_n ; h_n[s]] is written as TWO arrays so that the
+// product can be split along K (eh_proj . [e ; h] = W_e . e + W_h . h_s: the embedding half is multiplied once per row, not once per stream):
+//   e array: act32 of e_n = rms(emb) * enorm,                       column r (K = 2048): q at r * 2048, d at r * 256 B, s at r * 512 B
+//   h array: act32 of h_n[s] = (rms(h; all 8192) * hnorm)[s * 2048 ..], column 4 r + s (K = 2048), same layout
+// Row r reads h at h + r * h_stride bytes (f32 [8192]) and the BF16 embedding row at emb + r * emb_stride. Grid: x = rows, one workgroup of 1024 threads per row (the two sums of
+// squares are computed once per row; mtp_in recomputes them in each of its four workgroups).
+layout(local_size_x = 1024) in;
+layout(push_constant, std430) uniform PC {
+    RoF32 h;            // f32 rows of 8192 at h_stride bytes
+    RoU16 emb;          // BF16 rows of 2048 at emb_stride bytes
+    RoF32 hnorm;        // [8192]
+    RoF32 enorm;        // [2048]
+    RwU32 eq;           // int8 [rows][2048]
+    RwF32 ed;           // [rows][64]
+    RwI32 es;           // [rows][128]
+    RwU32 hq;           // int8 [rows * 4][2048]
+    RwF32 hd;           // [rows * 4][64]
+    RwI32 hs;           // [rows * 4][128]
+    uint h_stride;      // bytes between rows of h
+    uint emb_stride;    // bytes between rows of emb
+} pc;
+
+shared float sh_w[64];
+
+float bf16f(uint16_t b) { return uintBitsToFloat(uint(b) << 16u); }
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.x;
+    RoF32 hp = RUE_PTR(RoF32, pc.h, r * pc.h_stride);
+    RoU16 ep = RUE_PTR(RoU16, pc.emb, r * pc.emb_stride);
+    // sums of squares: thread t owns h[t + 1024 k] (k < 8) and e[t + 1024 k] (k < 2); tree: sequential per thread, subgroupAdd, 32 waves in order (as mtp_in)
+    float sh = 0.0, se = 0.0;
+    [[unroll]] for (uint k = 0; k < 8u; ++k) { float v = hp.v[t + 1024u * k]; sh = fma(v, v, sh); }
+    [[unroll]] for (uint k = 0; k < 2u; ++k) { float v = bf16f(ep.v[t + 1024u * k]); se = fma(v, v, se); }
+    sh = subgroupAdd(sh);
+    se = subgroupAdd(se);
+    if (gl_SubgroupInvocationID == 0u) { sh_w[gl_SubgroupID] = sh; sh_w[32u + gl_SubgroupID] = se; }
+    barrier();
+    float th = sh_w[0], te = sh_w[32];
+    [[unroll]] for (uint i = 1; i < 32u; ++i) { th += sh_w[i]; te += sh_w[32u + i]; }
+    const float hscale = 1.0 / sqrt(th * (1.0 / 8192.0) + 9.999999974752427e-07);
+    const float escale = 1.0 / sqrt(te * (1.0 / 2048.0) + 9.999999974752427e-07);
+    const uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    // 64 blocks of e_n + 256 blocks of h_n = 320 blocks of 32 values: wave w takes blocks w, w + 32, ... (10 each)
+    [[unroll]] for (uint b = 0; b < 10u; ++b) {
+        const uint blk = wave + 32u * b;
+        if (blk < 64u) {
+            const uint i = blk * 32u + lane;
+            Act32Out o = act32_block((bf16f(ep.v[i]) * escale) * pc.enorm.v[i]);
+            act32_store(o, uint64_t(pc.eq), uint64_t(pc.ed), uint64_t(pc.es), r * 64u + blk);
+        } else {
+            const uint hb = blk - 64u;                       // 0..255: stream hb / 64, block hb % 64 of the stream
+            const uint i = hb * 32u + lane;                  // = s * 2048 + (hb % 64) * 32 + lane
+            Act32Out o = act32_block((hp.v[i] * hscale) * pc.hnorm.v[i]);
+            act32_store(o, uint64_t(pc.hq), uint64_t(pc.hd), uint64_t(pc.hs), r * 256u + hb);
+        }
+    }
+}

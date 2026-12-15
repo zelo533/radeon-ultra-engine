@@ -1,0 +1,45 @@
+#version 450
+// hc_hop: experiment. Two workgroups ping-pong a flag through global memory `hops` times; the time of one call divided
+// by `hops` is the latency of one producer -> consumer hand-over between two workgroups of the SAME dispatch (data store, release,
+// atomic flag, acquire poll, data load). Used to decide whether a single-dispatch hyper-connection read can beat dependent stages.
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32) in;
+layout(constant_id = 1) const uint PPL = 1;      // data floats per lane
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CoU32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) coherent buffer CoF4 { vec4 v[]; };
+layout(push_constant, std430) uniform PC {
+    CoU32 flag;     // [0] hand-over counter, [1] error count
+    CoF4 data;      // 2 x 4 KB
+    uint hops, base;
+} pc;
+
+void main() {
+    const uint wg = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+    uint errs = 0;
+    for (uint h = 1; h <= pc.hops; ++h) {
+        const bool send = ((h & 1u) == 1u) == (wg == 0u);
+        if (send) {
+            [[unroll]] for (uint e = 0; e < PPL; ++e) pc.data.v[(h & 1u) * 256u + lane * PPL + e] = vec4(float(pc.base + h));
+            memoryBarrierBuffer();
+            if (lane == 0u) atomicExchange(pc.flag.v[0], pc.base + h);
+        } else {
+            uint spin = 0;
+            if (lane == 0u) {
+                while (atomicAdd(pc.flag.v[0], 0u) != pc.base + h && spin < 4000000u) ++spin;
+            }
+            spin = subgroupBroadcastFirst(spin);
+            if (spin >= 4000000u) { errs += 1000u; break; }
+            memoryBarrierBuffer();
+            [[unroll]] for (uint e = 0; e < PPL; ++e) {
+                vec4 v = pc.data.v[(h & 1u) * 256u + lane * PPL + e];
+                if (v.x != float(pc.base + h)) errs += 1u;
+            }
+        }
+    }
+    if (errs != 0u) atomicAdd(pc.flag.v[1], errs);
+}

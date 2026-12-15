@@ -1,0 +1,149 @@
+#version 450
+// pf_moe_down: routed-expert down projection for the pairs of ONE work item per workgroup (docs/DESIGN-prefill.md section 4 item 4).
+// Geometry: grid (32, max_items): x = block of 64 output rows, y = work item. Writes the UNWEIGHTED dot product
+//   out_pair[token * 8 + slot][row] = Wdown[e][row] . hid[p]   (the routing weight and the slot-ordered sum are applied by pf_moe_combine)
+// Shader names: pf_moe_down_f<form>_t<type>_v<variant> (v1: chunks of 4 sub-blocks instead of 2).
+// rue:variant pf_moe_down_f0_t0_v0 PF_MODE=1 PF_FORM=0 IQ_T=0
+// rue:variant pf_moe_down_f0_t0_v1 PF_MODE=1 PF_FORM=0 IQ_T=0 PF_NSB=4
+// rue:variant pf_moe_down_f0_t1_v0 PF_MODE=1 PF_FORM=0 IQ_T=1
+// rue:variant pf_moe_down_f0_t1_v1 PF_MODE=1 PF_FORM=0 IQ_T=1 PF_NSB=4
+// rue:variant pf_moe_down_f0_t2_v0 PF_MODE=1 PF_FORM=0 IQ_T=2
+// rue:variant pf_moe_down_f0_t3_v0 PF_MODE=1 PF_FORM=0 IQ_T=3
+// rue:variant pf_moe_down_f0_t4_v0 PF_MODE=1 PF_FORM=0 IQ_T=4
+// rue:variant pf_moe_down_f0_t5_v0 PF_MODE=1 PF_FORM=0 IQ_T=5
+// rue:variant pf_moe_down_f0_t6_v0 PF_MODE=1 PF_FORM=0 IQ_T=6
+// rue:variant pf_moe_down_f1_t0_v0 PF_MODE=1 PF_FORM=1 IQ_T=0
+// rue:variant pf_moe_down_f1_t0_v1 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_NSB=4
+// rue:variant pf_moe_down_f1_t1_v0 PF_MODE=1 PF_FORM=1 IQ_T=1
+// rue:variant pf_moe_down_f1_t1_v1 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_NSB=4
+// rue:variant pf_moe_down_f1_t2_v0 PF_MODE=1 PF_FORM=1 IQ_T=2
+// rue:variant pf_moe_down_f1_t3_v0 PF_MODE=1 PF_FORM=1 IQ_T=3
+// rue:variant pf_moe_down_f1_t4_v0 PF_MODE=1 PF_FORM=1 IQ_T=4
+// rue:variant pf_moe_down_f1_t5_v0 PF_MODE=1 PF_FORM=1 IQ_T=5
+// rue:variant pf_moe_down_f1_t6_v0 PF_MODE=1 PF_FORM=1 IQ_T=6
+// rue:variant pf_moe_down_f2_t0_v0 PF_MODE=1 PF_FORM=2 IQ_T=0
+// rue:variant pf_moe_down_f2_t0_v1 PF_MODE=1 PF_FORM=2 IQ_T=0 PF_NSB=4
+// rue:variant pf_moe_down_f2_t1_v0 PF_MODE=1 PF_FORM=2 IQ_T=1
+// rue:variant pf_moe_down_f2_t1_v1 PF_MODE=1 PF_FORM=2 IQ_T=1 PF_NSB=4
+// rue:variant pf_moe_down_f2_t2_v0 PF_MODE=1 PF_FORM=2 IQ_T=2
+// rue:variant pf_moe_down_f2_t3_v0 PF_MODE=1 PF_FORM=2 IQ_T=3
+// rue:variant pf_moe_down_f2_t4_v0 PF_MODE=1 PF_FORM=2 IQ_T=4
+// rue:variant pf_moe_down_f2_t5_v0 PF_MODE=1 PF_FORM=2 IQ_T=5
+// rue:variant pf_moe_down_f2_t6_v0 PF_MODE=1 PF_FORM=2 IQ_T=6
+// rue:variant pf_moe_down_f3_t0_v0 PF_MODE=1 PF_FORM=3 IQ_T=0
+// rue:variant pf_moe_down_f3_t0_v1 PF_MODE=1 PF_FORM=3 IQ_T=0 PF_NSB=4
+// rue:variant pf_moe_down_f3_t1_v0 PF_MODE=1 PF_FORM=3 IQ_T=1
+// rue:variant pf_moe_down_f3_t1_v1 PF_MODE=1 PF_FORM=3 IQ_T=1 PF_NSB=4
+// rue:variant pf_moe_down_f3_t2_v0 PF_MODE=1 PF_FORM=3 IQ_T=2
+// rue:variant pf_moe_down_f3_t3_v0 PF_MODE=1 PF_FORM=3 IQ_T=3
+// rue:variant pf_moe_down_f3_t4_v0 PF_MODE=1 PF_FORM=3 IQ_T=4
+// rue:variant pf_moe_down_f3_t5_v0 PF_MODE=1 PF_FORM=3 IQ_T=5
+// rue:variant pf_moe_down_f3_t6_v0 PF_MODE=1 PF_FORM=3 IQ_T=6
+// rue:variant pf_moe_down_f4_t0_v0 PF_MODE=1 PF_FORM=4 IQ_T=0
+// rue:variant pf_moe_down_f4_t0_v1 PF_MODE=1 PF_FORM=4 IQ_T=0 PF_NSB=4
+// rue:variant pf_moe_down_f4_t1_v0 PF_MODE=1 PF_FORM=4 IQ_T=1
+// rue:variant pf_moe_down_f4_t1_v1 PF_MODE=1 PF_FORM=4 IQ_T=1 PF_NSB=4
+// rue:variant pf_moe_down_f4_t2_v0 PF_MODE=1 PF_FORM=4 IQ_T=2
+// rue:variant pf_moe_down_f4_t3_v0 PF_MODE=1 PF_FORM=4 IQ_T=3
+// rue:variant pf_moe_down_f4_t4_v0 PF_MODE=1 PF_FORM=4 IQ_T=4
+// rue:variant pf_moe_down_f4_t5_v0 PF_MODE=1 PF_FORM=4 IQ_T=5
+// rue:variant pf_moe_down_f4_t6_v0 PF_MODE=1 PF_FORM=4 IQ_T=6
+// rue:variant pf_moe_down_f5_t0_v0 PF_MODE=1 PF_FORM=5 IQ_T=0
+// rue:variant pf_moe_down_f5_t1_v0 PF_MODE=1 PF_FORM=5 IQ_T=1
+// rue:variant pf_moe_down_f5_t2_v0 PF_MODE=1 PF_FORM=5 IQ_T=2
+// rue:variant pf_moe_down_f5_t3_v0 PF_MODE=1 PF_FORM=5 IQ_T=3
+// rue:variant pf_moe_down_f5_t4_v0 PF_MODE=1 PF_FORM=5 IQ_T=4
+// rue:variant pf_moe_down_f5_t5_v0 PF_MODE=1 PF_FORM=5 IQ_T=5
+// rue:variant pf_moe_down_f5_t6_v0 PF_MODE=1 PF_FORM=5 IQ_T=6
+// rue:variant pf_moe_down_f6_t0_v0 PF_MODE=1 PF_FORM=6 IQ_T=0
+// rue:variant pf_moe_down_f6_t1_v0 PF_MODE=1 PF_FORM=6 IQ_T=1
+// rue:variant pf_moe_down_f6_t2_v0 PF_MODE=1 PF_FORM=6 IQ_T=2
+// rue:variant pf_moe_down_f6_t3_v0 PF_MODE=1 PF_FORM=6 IQ_T=3
+// rue:variant pf_moe_down_f6_t4_v0 PF_MODE=1 PF_FORM=6 IQ_T=4
+// rue:variant pf_moe_down_f6_t5_v0 PF_MODE=1 PF_FORM=6 IQ_T=5
+// rue:variant pf_moe_down_f6_t6_v0 PF_MODE=1 PF_FORM=6 IQ_T=6
+// rue:variant pf_moe_down_f1_t0_v2 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1
+// rue:variant pf_moe_down_f1_t1_v2 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1
+// rue:variant pf_moe_down_f1_t2_v2 PF_MODE=1 PF_FORM=1 IQ_T=2 PF_V2=1
+// rue:variant pf_moe_down_f1_t3_v2 PF_MODE=1 PF_FORM=1 IQ_T=3 PF_V2=1
+// rue:variant pf_moe_down_f1_t4_v2 PF_MODE=1 PF_FORM=1 IQ_T=4 PF_V2=1
+// rue:variant pf_moe_down_f1_t5_v2 PF_MODE=1 PF_FORM=1 IQ_T=5 PF_V2=1
+// rue:variant pf_moe_down_f1_t0_v10 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=0
+// rue:variant pf_moe_down_f1_t0_v11 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=1
+// rue:variant pf_moe_down_f1_t0_v12 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=2
+// rue:variant pf_moe_down_f1_t0_v13 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=3
+// rue:variant pf_moe_down_f1_t0_v14 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=4
+// rue:variant pf_moe_down_f1_t0_v15 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=5
+// rue:variant pf_moe_down_f1_t0_v16 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=6
+// rue:variant pf_moe_down_f1_t0_v17 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=7
+// rue:variant pf_moe_down_f1_t0_v18 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=8
+// rue:variant pf_moe_down_f1_t0_v19 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=9
+// rue:variant pf_moe_down_f1_t0_v20 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=10
+// rue:variant pf_moe_down_f1_t0_v21 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=11
+// rue:variant pf_moe_down_f1_t0_v22 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=12
+// rue:variant pf_moe_down_f1_t0_v23 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=13
+// rue:variant pf_moe_down_f1_t0_v24 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=14
+// rue:variant pf_moe_down_f1_t0_v25 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=15
+// rue:variant pf_moe_down_f1_t1_v10 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=0
+// rue:variant pf_moe_down_f1_t1_v11 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=1
+// rue:variant pf_moe_down_f1_t1_v12 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=2
+// rue:variant pf_moe_down_f1_t1_v13 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=3
+// rue:variant pf_moe_down_f1_t1_v14 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=4
+// rue:variant pf_moe_down_f1_t1_v15 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=5
+// rue:variant pf_moe_down_f1_t1_v16 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=6
+// rue:variant pf_moe_down_f1_t1_v17 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=7
+// rue:variant pf_moe_down_f1_t1_v18 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=8
+// rue:variant pf_moe_down_f1_t1_v19 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=9
+// rue:variant pf_moe_down_f1_t1_v20 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=10
+// rue:variant pf_moe_down_f1_t1_v21 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=11
+// rue:variant pf_moe_down_f1_t1_v22 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=12
+// rue:variant pf_moe_down_f1_t1_v23 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=13
+// rue:variant pf_moe_down_f1_t1_v24 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=14
+// rue:variant pf_moe_down_f1_t1_v25 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=15
+// rue:variant pf_moe_down_f1_t0_v3 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t1_v3 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t2_v3 PF_MODE=1 PF_FORM=1 IQ_T=2 PF_V2=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t3_v3 PF_MODE=1 PF_FORM=1 IQ_T=3 PF_V2=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t4_v3 PF_MODE=1 PF_FORM=1 IQ_T=4 PF_V2=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t5_v3 PF_MODE=1 PF_FORM=1 IQ_T=5 PF_V2=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t0_v26 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=16
+// rue:variant pf_moe_down_f1_t0_v42 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=32
+// rue:variant pf_moe_down_f1_t0_v58 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=48
+// rue:variant pf_moe_down_f1_t0_v41 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=31
+// rue:variant pf_moe_down_f1_t0_v73 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=63
+// rue:variant pf_moe_down_f1_t1_v26 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=16
+// rue:variant pf_moe_down_f1_t1_v42 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=32
+// rue:variant pf_moe_down_f1_t1_v58 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=48
+// rue:variant pf_moe_down_f1_t1_v41 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=31
+// rue:variant pf_moe_down_f1_t1_v73 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=63
+// rue:variant pf_moe_down_f1_t0_v4 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t1_v4 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t2_v4 PF_MODE=1 PF_FORM=1 IQ_T=2 PF_V2=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t3_v4 PF_MODE=1 PF_FORM=1 IQ_T=3 PF_V2=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t4_v4 PF_MODE=1 PF_FORM=1 IQ_T=4 PF_V2=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t5_v4 PF_MODE=1 PF_FORM=1 IQ_T=5 PF_V2=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t0_v5 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_LAY=1
+// rue:variant pf_moe_down_f1_t1_v5 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_LAY=1
+// rue:variant pf_moe_down_f1_t2_v5 PF_MODE=1 PF_FORM=1 IQ_T=2 PF_V2=1 PF_LAY=1
+// rue:variant pf_moe_down_f1_t3_v5 PF_MODE=1 PF_FORM=1 IQ_T=3 PF_V2=1 PF_LAY=1
+// rue:variant pf_moe_down_f1_t4_v5 PF_MODE=1 PF_FORM=1 IQ_T=4 PF_V2=1 PF_LAY=1
+// rue:variant pf_moe_down_f1_t5_v5 PF_MODE=1 PF_FORM=1 IQ_T=5 PF_V2=1 PF_LAY=1
+// rue:variant pf_moe_down_f1_t0_v6 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_LAY=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t1_v6 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_LAY=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t2_v6 PF_MODE=1 PF_FORM=1 IQ_T=2 PF_V2=1 PF_LAY=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t3_v6 PF_MODE=1 PF_FORM=1 IQ_T=3 PF_V2=1 PF_LAY=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t4_v6 PF_MODE=1 PF_FORM=1 IQ_T=4 PF_V2=1 PF_LAY=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t5_v6 PF_MODE=1 PF_FORM=1 IQ_T=5 PF_V2=1 PF_LAY=1 PF_RBF=2
+// rue:variant pf_moe_down_f1_t0_v7 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_LAY=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t1_v7 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_LAY=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t2_v7 PF_MODE=1 PF_FORM=1 IQ_T=2 PF_V2=1 PF_LAY=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t3_v7 PF_MODE=1 PF_FORM=1 IQ_T=3 PF_V2=1 PF_LAY=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t4_v7 PF_MODE=1 PF_FORM=1 IQ_T=4 PF_V2=1 PF_LAY=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t5_v7 PF_MODE=1 PF_FORM=1 IQ_T=5 PF_V2=1 PF_LAY=1 PF_VST=1
+// rue:variant pf_moe_down_f1_t0_v74 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_CTRL=64
+// rue:variant pf_moe_down_f1_t1_v74 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_CTRL=64
+// rue:variant pf_moe_down_f1_t0_v8 PF_MODE=1 PF_FORM=1 IQ_T=0 PF_V2=1 PF_LAY=1 PF_SBC=1
+// rue:variant pf_moe_down_f1_t1_v8 PF_MODE=1 PF_FORM=1 IQ_T=1 PF_V2=1 PF_LAY=1 PF_SBC=1
+// rue:variant pf_moe_down_f1_t2_v8 PF_MODE=1 PF_FORM=1 IQ_T=2 PF_V2=1 PF_LAY=1 PF_SBC=1
+// rue:variant pf_moe_down_f1_t5_v8 PF_MODE=1 PF_FORM=1 IQ_T=5 PF_V2=1 PF_LAY=1 PF_SBC=1
+#include "pf_moe_core.glsl"

@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#include "common.glsl"
+// 4-bit format: per block of 32 values 16 bytes of nibbles (two 64-bit words), all quants first, then the
+// fp16 scales (2 B per block) after them.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint rows; uint nb; uint matBytes; uint totalBlocks; } pc;
+layout(binding = 0, std430) writeonly buffer O32 { uint o32[]; };
+layout(binding = 0, std430) writeonly buffer O16 { uint16_t o16[]; };
+void main() {
+    uint gb = gl_GlobalInvocationID.x;
+    if (gb >= pc.totalBlocks) return;
+    uint per = pc.rows * pc.nb;
+    uint c = gb / per, local = gb - c * per;
+    uint q = (c * pc.matBytes + local * 16u) >> 2;
+    for (uint j = 0; j < 4; j++) o32[q + j] = hash32(gb * 4u + j + SEED_Q4);
+    o16[(c * pc.matBytes + per * 16u + local * 2u) >> 1] = uint16_t(sane_half(hash32(gb + SEED_SCALE)));
+}

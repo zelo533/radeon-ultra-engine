@@ -1,0 +1,105 @@
+#version 450
+// ple_proj: the two BF16 projections of the n-gram (PLE) module of block 1 (docs/MODEL.md 4.5, DESIGN 5.6), with the n-gram
+// embedding decoded from the raw Q8_0 rows the host put in the step buffer:
+//   emb[c][h*128 + b*32 + e] = float(f16 d) * float(int8 q)     16 rows (h) x 4 blocks of 34 bytes (d, q[32]); exact in f32
+//   key[c][r]   = sum_k ple_key[r][k]   * emb[c][k]    r = 0..8191   (2048 -> 8192, BF16)
+//   value[c][r] = sum_k ple_value[r][k] * emb[c][k]    r = 0..2047
+// (RNDBF = 1 rounds emb to bf16 first, as llama.cpp does for a BF16 matmul.) One dispatch covers both matrices: row r < 8192 is a
+// key row, then the 2048 value rows. Wave per row; the lane's 8 weight chunks (uvec4 = 8 bf16) are loaded before the prologue.
+// Columns come in groups of GC (LDS: GC * 8 KB); weights stay in registers across the groups, so the matrices are read once.
+// The raw rows of column c start at rows_ptr + c * rows_stride bytes (step buffer: 16 x 136 bytes).
+//   spec 0: workgroup size (multiple of 32), spec 1: COLS, spec 2: RNDBF, spec 3: GC (columns per LDS group)
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint RNDBF = 0;
+layout(constant_id = 3) const uint GC = 4;
+layout(constant_id = 5) const uint RR = 1;      // rows per wave: the wave reads the embedding of a column from LDS once for its RR rows (LDS traffic / RR); every row sums in the same order whatever RR is
+layout(constant_id = 4) const uint PRE = 0;     // 1: `rows` points at the embeddings decoded by ple_emb ([COLS][2048] f32, column stride rows_stride bytes) instead of the raw Q8_0 rows
+layout(push_constant, std430) uniform PC {
+    RoV4 wk;        // ple_key   BF16 [8192][2048]
+    RoV4 wv;        // ple_value BF16 [2048][2048]
+    RoU8 rows;      // raw Q8_0 rows (2 bytes aligned)
+    RwF32 key;      // [COLS][8192]
+    RwF32 value;    // [COLS][2048]
+    uint rows_stride;
+    uint pad;
+} pc;
+
+shared vec4 s_e[GC * 512u];   // the decoded embedding of GC columns (read as float4: 2 LDS reads per chunk and column)
+// LDS layout of one column: the float4 g = (32 q + lane) * 2 + half of the embedding (the lane's 8 floats of chunk q, two float4) is stored at q * 64 + half * 32 + lane, so that the lanes of a wave
+// read consecutive 16 bytes (no bank conflicts; the natural order has a 32-byte pitch between lanes)
+uint e_slot(uint g) { return (g >> 6u) * 64u + (g & 1u) * 32u + ((g >> 1u) & 31u); }
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint wvv = gl_LocalInvocationID.x >> 5u;
+    const uint NWv = gl_WorkGroupSize.x / 32u;
+    const uint row0 = (gl_WorkGroupID.x * NWv + wvv) * RR;     // first of the wave's RR rows (RR divides 8192: the rows of a wave are all key rows or all value rows)
+    const bool isk = row0 < 8192u;
+    const bool valid = row0 < 10240u;
+    uvec4 wb[RR * 8u];
+    {
+        [[unroll]] for (uint r = 0; r < RR; ++r) {
+            RoV4 wp = RUE_PTR(RoV4, isk ? pc.wk : pc.wv, ((isk ? row0 : row0 - 8192u) + r) * 4096u + lane * 16u);
+            if (valid) { [[unroll]] for (uint q = 0; q < 8u; ++q) wb[r * 8u + q] = wp.v[32u * q]; }
+            else { [[unroll]] for (uint q = 0; q < 8u; ++q) wb[r * 8u + q] = uvec4(0u); }
+        }
+    }
+    precise float acc[RR * COLS];
+    [[unroll]] for (uint c = 0; c < RR * COLS; ++c) acc[c] = 0.0;
+    [[unroll]] for (uint g = 0; g < (COLS + GC - 1u) / GC; ++g) {
+        const uint g0 = g * GC;
+        // prologue: the embeddings of columns g0 .. g0+GC-1 into LDS (decoded by ple_emb, or decoded here from the raw rows)
+        if (PRE == 1u) {
+            for (uint k4 = gl_LocalInvocationID.x; k4 < GC * 512u; k4 += gl_WorkGroupSize.x) {
+                const uint cl = k4 >> 9u;
+                vec4 v = vec4(0.0);
+                if (g0 + cl < COLS) v = RUE_PTR(RoF4, pc.rows, (g0 + cl) * pc.rows_stride + (k4 & 511u) * 16u).v[0];
+                s_e[(k4 & ~511u) + e_slot(k4 & 511u)] = v;
+            }
+        } else
+        for (uint k = gl_LocalInvocationID.x; k < GC * 2048u; k += gl_WorkGroupSize.x) {
+            const uint cl = k >> 11u, idx = k & 2047u;
+            const uint h = idx >> 7u, b = (idx >> 5u) & 3u, e = idx & 31u;
+            float v = 0.0;
+            if (g0 + cl < COLS) {
+                RoU8 bp = RUE_PTR(RoU8, pc.rows, (g0 + cl) * pc.rows_stride + h * 136u + b * 34u);
+                uint dh = uint(bp.v[0]) | (uint(bp.v[1]) << 8u);
+                float d = unpackHalf2x16(dh).x;
+                v = d * float(int(int8_t(bp.v[2u + e])));
+                if (RNDBF != 0u) v = hc_round_bf16(v);
+            }
+            s_e[(k >> 11u) * 512u + e_slot((k >> 2u) & 511u)][k & 3u] = v;
+        }
+        barrier();
+        [[unroll]] for (uint cl = 0; cl < GC; ++cl) {
+            const uint c = g0 + cl;
+            if (c < COLS) {
+                [[unroll]] for (uint q = 0; q < 8u; ++q) {
+                    const uint eb = cl * 512u + q * 64u + lane;      // float4 index (e_slot layout)
+                    const vec4 ea = s_e[eb], ebv = s_e[eb + 32u];
+                    const float ex[8] = float[8](ea.x, ea.y, ea.z, ea.w, ebv.x, ebv.y, ebv.z, ebv.w);
+                    [[unroll]] for (uint r = 0; r < RR; ++r) {
+                        const uvec4 w = wb[r * 8u + q];
+                        float wf[8] = float[8](hc_bf16(w.x & 0xFFFFu), hc_bf16(w.x >> 16u), hc_bf16(w.y & 0xFFFFu), hc_bf16(w.y >> 16u),
+                                               hc_bf16(w.z & 0xFFFFu), hc_bf16(w.z >> 16u), hc_bf16(w.w & 0xFFFFu), hc_bf16(w.w >> 16u));
+                        [[unroll]] for (uint e = 0; e < 8u; ++e) acc[r * COLS + c] = fma(wf[e], ex[e], acc[r * COLS + c]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint r = 0; r < RR; ++r)
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float t = subgroupAdd(acc[r * COLS + c]);
+            if (lane == 0u && valid) {
+                if (isk) pc.key.v[c * 8192u + row0 + r] = t;
+                else pc.value.v[c * 2048u + row0 - 8192u + r] = t;
+            }
+        }
+}

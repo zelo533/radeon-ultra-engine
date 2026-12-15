@@ -1,0 +1,187 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "rue_bda.glsl"
+// head_ksel: the last stage of the K-list head. One workgroup per column (grid x = column).
+//
+// INPUT   wl[(c * nwg + g) * NC + t] = (id, value bits)   the exact penalised values of the candidates of every workgroup, sorted (head_pre KM)
+//         rl[(c * nwg + p) * KL + t]  the same for the rows gathered in the unsafe pairs p < cnt[c] (head_kfb), values >= Lk, sorted
+//         kthr[c] = {Lk, ...}; counts[id] = how often the token was generated so far in this call; the K-list record (include/head_krec.glsl)
+// STEPS   1. the tokens drafted before this column inside the window (record: nD distinct ids with their multiplicities) have counts that differ from `counts`: their exact
+//            penalised value is computed here (the row of the token, exact logit, penalty with counts[id] + multiplicity) and the entries of the lists with these ids are dropped;
+//         2. every list entry with value >= Lk (and the exact values of those tokens) is collected: Lk <= the Kp-th largest base value of the whole vocabulary, and with at most
+//            nD tokens whose value changed, the K best true values are among them;
+//         3. duplicates (a candidate that was gathered again) are removed, the survivors are ranked by (value desc, id asc), the best 32 are kept: THE exact top list of the column;
+//         4. the rule of the K-list form (head_ksample.hpp, the twin): top_k = K entries, top_p < 1: w_j = rue_exp(v_j - v_0), cum_j sequential, n_keep = first j with
+//            cum_j >= top_p * cum_{K-1}, plus 1; token = argmax over j < n_keep of fma(v_j, inv_t, g(seed, pos, id_j)), ties: lowest id.
+// UNDECIDED (result flags bit 2): the collection overflowed (more than CAP entries >= Lk: a flat distribution) or fewer than K distinct entries exist; the engine then takes the
+// exact slow path (full logits + the twin). Everything else is exact.
+// RESULT (48 words per column): [0] token, [1] its penalised value (bits), [2] flags (bit 1: some pair was gathered, bit 2: undecided), [3] unsafe pairs,
+//         [4] n_keep, [5] index in the list, [6] entries collected, [7] rows gathered by head_kfb, [8..27] the 20 best ids, [28..47] their values.
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 1;     // always 1 (the grid's x is the column)
+layout(constant_id = 2) const uint NC = 16;
+layout(constant_id = 15) const uint KL = 32;
+layout(constant_id = 16) const uint CAP = 1024;
+layout(constant_id = 17) const uint FORCE = 0;     // test hook (RUE_KHEAD_FORCE): every column whose sampled position is a multiple of FORCE is reported undecided (exercises the exact slow path)
+#include "head_q6.glsl"
+#include "head_gumbel.glsl"
+#include "head_pen.glsl"
+#include "head_krec.glsl"
+layout(push_constant, std430) uniform PC {
+    uint64_t pre; uint64_t low; uint64_t xq; uint64_t xd; uint64_t xs; uint64_t counts; uint64_t wl; uint64_t rl; uint64_t kthr; uint64_t cnt;
+    uint64_t result; uint64_t samp; uint64_t rowcnt;
+    uint rows; uint nwg; uint samp_stride; uint pad0;
+} pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CoU32 { uint v[]; };
+
+shared float cv[1024];
+shared uint ci[1024];
+shared uint dupf[1024];
+shared uint ncand, ovf, nuniq;
+shared float sv_[32];
+shared uint si_[32];
+shared float wk[32];
+
+bool in_d(uint id, const KRec kr) {
+    bool r = false;
+    [[unroll]] for (uint i = 0u; i < 7u; i++) if (i < kr.nD && kr.did[i] == id) r = true;
+    return r;
+}
+
+void push(float v, uint id) {
+    uint idx = atomicAdd(ncand, 1u);
+    if (idx < CAP) { cv[idx] = v; ci[idx] = id; }
+    else atomicOr(ovf, 1u);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col = gl_WorkGroupID.x;
+    const uint nwg = pc.nwg;
+    const KRec kr = krec_load(pc.samp, col, pc.samp_stride);
+    const bool pen = (kr.flags & 2u) != 0u;
+    RoF32 ktp = RUE_PTR(RoF32, pc.kthr, col * 16u);
+    const float Lk = ktp.v[0];
+    RoU32 cn = RoU32(pc.cnt);
+    const uint npairs = cn.v[col];
+    if (tid == 0u) { ncand = 0u; ovf = 0u; nuniq = 0u; }
+    if (kr.nD > 0u) head_stage_x(pc.xq, pc.xd, pc.xs, col);
+    barrier();
+    // ---- 1. the tokens drafted inside the window: exact penalised values
+    if (wave < kr.nD) {
+        RoU32 dp = RUE_PTR(RoU32, pc.samp, KREC_OFF + col * pc.samp_stride + (11u + wave) * 4u);
+        RoU32 mp = RUE_PTR(RoU32, pc.samp, KREC_OFF + col * pc.samp_stride + (18u + wave) * 4u);
+        const uint id = dp.v[0], mult = mp.v[0];
+        uvec4 qh, qa, qb; uvec2 scw; uint dw;
+        head_load_pre(pc.pre, min(id, pc.rows - 1u), qh, scw, dw);
+        head_load_low(pc.low, min(id, pc.rows - 1u), qa, qb);
+        const float z = head_wave_sum(head_part_exact(qh, qa, qb, scw, dw, 0u));
+        float v = z;
+        if (pen) {
+            RoU32 cp = RUE_PTR(RoU32, pc.counts, id * 4u);
+            v = rue_pen_exact(z, cp.v[0] + mult, kr.rep, kr.inv_rep, kr.freq, kr.pres);
+        }
+        if (lane == 0u) push(head_canon(v), id);
+    }
+    // ---- 2. the list entries >= Lk
+    {
+        const uint n1 = nwg * NC;
+        for (uint e = tid; e < n1; e += 256u) {
+            RoU32 p = RUE_PTR(RoU32, pc.wl, (uint64_t(col) * n1 + e) * 8u);
+            const uint id = p.v[0];
+            const float v = uintBitsToFloat(p.v[1]);
+            if (id != HEAD_NO_ID && v >= Lk && v != HEAD_NEG_INF && !in_d(id, kr)) push(v, id);
+        }
+        const uint n2 = npairs * KL;
+        for (uint e = tid; e < n2; e += 256u) {
+            RoU32 p = RUE_PTR(RoU32, pc.rl, (uint64_t(col) * nwg * KL + e) * 8u);
+            const uint id = p.v[0];
+            const float v = uintBitsToFloat(p.v[1]);
+            if (id != HEAD_NO_ID && v != HEAD_NEG_INF && !in_d(id, kr)) push(v, id);
+        }
+    }
+    barrier();
+    const uint n = min(ncand, CAP);
+    // ---- 3. duplicates, ranks
+    for (uint e = tid; e < n; e += 256u) {
+        bool d = false;
+        const float ve = cv[e];
+        const uint ie = ci[e];
+        for (uint u = 0u; u < e; u++) if (cv[u] == ve && ci[u] == ie) { d = true; break; }
+        dupf[e] = d ? 1u : 0u;
+    }
+    barrier();
+    for (uint e = tid; e < n; e += 256u) {
+        if (dupf[e] != 0u) continue;
+        const float ve = cv[e];
+        const uint ie = ci[e];
+        uint rank = 0u;
+        for (uint u = 0u; u < n; u++) {
+            if (dupf[u] != 0u) continue;
+            const float vu = cv[u];
+            if (vu > ve || (vu == ve && ci[u] < ie)) rank++;
+        }
+        atomicAdd(nuniq, 1u);
+        if (rank < 32u) { sv_[rank] = ve; si_[rank] = ie; }
+    }
+    barrier();
+    // ---- 4. the rule (wave 0)
+    if (wave != 0u) return;
+    const uint K = max(kr.K, 1u);
+    const uint nu = nuniq;
+    RoU32 sr = RUE_PTR(RoU32, pc.samp, col * pc.samp_stride);
+    const uint pos = sr.v[2];
+    const uvec2 seed = uvec2(sr.v[3], sr.v[4]);
+    const bool undecided = ovf != 0u || nu < K || K > 32u || (kr.flags & 4u) != 0u || (FORCE != 0u && (pos % FORCE) == 0u);
+    uint token = 0u, nkeep = 1u, sidx = 0u;
+    float tv = 0.0;
+    if (!undecided) {
+        // weights in parallel, the cumulative sum sequentially (the rule's order)
+        if (lane < K) { precise float d = sv_[lane] - sv_[0]; wk[lane] = rue_exp(d); }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        nkeep = K;
+        if (kr.top_p < 1.0) {
+            uint nk = K;
+            if (lane == 0u) {
+                float cum[32];
+                precise float acc = 0.0;
+                for (uint j = 0u; j < K; j++) { acc = acc + wk[j]; cum[j] = acc; }
+                precise float thr = kr.top_p * cum[K - 1u];
+                for (uint j = 0u; j < K; j++) if (cum[j] >= thr) { nk = j + 1u; break; }
+            }
+            nkeep = subgroupBroadcastFirst(nk);
+        }
+        float q = HEAD_NEG_INF;
+        uint id = HEAD_NO_ID;
+        if (lane < nkeep) { id = si_[lane]; const float qq = fma(sv_[lane], kr.inv_t, rue_gumbel(seed, pos, id)); q = qq; }
+        const float bq = subgroupMax(q);
+        const uint bid = subgroupMin(q == bq ? id : HEAD_NO_ID);
+        // the index of the winner in the list
+        const uint widx = subgroupMin((lane < nkeep && si_[lane] == bid) ? lane : 32u);
+        token = bid; sidx = widx; tv = sv_[min(widx, 31u)];
+    }
+    if (lane == 0u) {
+        RwU32 rp = RUE_PTR(RwU32, pc.result, col * 192u);
+        CoU32 rc = RUE_PTR(CoU32, pc.rowcnt, col * 4u);
+        const uint rows_g = rc.v[0];
+        rc.v[0] = 0u;
+        rp.v[0] = token; rp.v[1] = floatBitsToUint(tv);
+        rp.v[2] = (undecided ? 4u : 0u) | (npairs > 0u ? 2u : 0u);
+        rp.v[3] = npairs; rp.v[4] = nkeep; rp.v[5] = sidx; rp.v[6] = n; rp.v[7] = rows_g;
+        for (uint j = 0u; j < 20u; j++) {
+            const bool ok = j < nu && j < 32u;
+            rp.v[8u + j] = ok ? si_[j] : HEAD_NO_ID;
+            rp.v[28u + j] = floatBitsToUint(ok ? sv_[j] : HEAD_NEG_INF);
+        }
+    }
+}

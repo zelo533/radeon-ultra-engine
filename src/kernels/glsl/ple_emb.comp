@@ -1,0 +1,29 @@
+#version 450
+// ple_emb: the n-gram embedding of every column, decoded ONCE (ple_proj used to decode the 16 raw Q8_0 rows of every column again in every one of its workgroups):
+//   emb[c][h*128 + b*32 + e] = float(f16 d) * float(int8 q)     16 rows (h) x 4 blocks of 34 bytes (d, q[32]); exact in f32; RNDBF = 1 rounds it to bf16 (as ple_proj did)
+// The raw rows of column c start at rows + c * rows_stride bytes (step buffer: 16 x 136 bytes). Output: emb [COLS][2048] f32.
+// Grid: x = 8 workgroups of 256 (one element per thread), y = column.   spec 1: RNDBF
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x = 256) in;
+layout(constant_id = 2) const uint RNDBF = 0;
+layout(push_constant, std430) uniform PC {
+    RoU8 rows;      // raw Q8_0 rows (2 bytes aligned)
+    RwF32 emb;      // [COLS][2048]
+    uint rows_stride;
+    uint pad;
+} pc;
+
+void main() {
+    const uint c = gl_WorkGroupID.y;
+    const uint idx = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;     // 0..2047
+    const uint h = idx >> 7u, b = (idx >> 5u) & 3u, e = idx & 31u;
+    RoU8 bp = RUE_PTR(RoU8, pc.rows, c * pc.rows_stride + h * 136u + b * 34u);
+    uint dh = uint(bp.v[0]) | (uint(bp.v[1]) << 8u);
+    float d = unpackHalf2x16(dh).x;
+    float v = d * float(int(int8_t(bp.v[2u + e])));
+    if (RNDBF != 0u) v = hc_round_bf16(v);
+    pc.emb.v[c * 2048u + idx] = v;
+}

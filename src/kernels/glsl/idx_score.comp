@@ -1,0 +1,115 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "rue_bda.glsl"
+#include "attn_rope.glsl"
+
+// idx_score: the indexer's block scores for the sparse attention (docs/MODEL.md 4.7, DESIGN.md 5.4 Q3b).
+//   iq_h = RoPE_p( rms(iq_raw_h) * indexer.q_norm )       4 heads x 128, RoPE on dims 0..63, pairs (i, i+32), position p = pos0 + c
+//   score[c][b] = (1/sqrt(128)) * sum_h max(0, iq_h . pooled_b)       for the blocks b < nv = (p+1)/4 of column c
+// Every workgroup first prepares the queries of all columns in LDS (no extra stage, no cross-workgroup data); workgroup 0 also writes
+// them to `iqout` for tests. The pooled key of the block completed by the token itself was written by attn_prep one dispatch earlier
+// (review F6.1). Scoring: 8 lanes per block (16 dims each, two 16-byte loads), a wave takes 4 blocks per round, a workgroup 32 blocks
+// per round and BPW blocks in total. Blocks are visited in increasing order; per block the four head dots are reduced over the 8
+// lanes with a clustered add (fixed tree), so a score never depends on COLS or the workgroup count.
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer RwF4 { vec4 v[]; };
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint BPW = 128;     // blocks per workgroup (multiple of 32)
+
+layout(push_constant, std430) uniform PC {
+    RoF32 iqraw;     // [COLS][4][128]
+    RoF32 qnw;       // indexer.q_norm [128]
+    RoV4 pooled;     // [nblocks][128] f16
+    RwF32 score;     // [COLS][score_stride]
+    RwF32 iqout;     // [COLS][4][128] normalised + roped queries (0 = skip)
+    uint pos0, score_stride, pad0, pad1;
+} pc;
+
+shared vec4 shiq[COLS * 4u * 32u];                // iq of every column and head, 128 floats as 32 vec4
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u, wave = tid >> 5;
+
+    // ---- queries ----
+    for (uint u = wave; u < COLS * 4u; u += 8u) {
+        const uint c = u >> 2, h = u & 3u;
+        const uint p = pc.pos0 + c;
+        vec4 x = RUE_PTR(RoF4, pc.iqraw, (c * 512u + h * 128u + lane * 4u) * 4u).v[0];
+        precise float sq = x.x * x.x;
+        sq = fma(x.y, x.y, sq); sq = fma(x.z, x.z, sq); sq = fma(x.w, x.w, sq);
+        precise float tot = subgroupAdd(sq);
+        precise float sc = 1.0 / sqrt(tot / 128.0 + 1e-6);
+        vec4 w = RUE_PTR(RoF4, pc.qnw, lane * 16u).v[0];
+        vec4 y = vec4(x.x * sc * w.x, x.y * sc * w.y, x.z * sc * w.z, x.w * sc * w.w);
+        // RoPE: lanes 0..7 hold dims 0..31 (x0), lanes 8..15 dims 32..63 (x1): the partner is lane ^ 8
+        vec4 other = vec4(subgroupShuffleXor(y.x, 8u), subgroupShuffleXor(y.y, 8u), subgroupShuffleXor(y.z, 8u), subgroupShuffleXor(y.w, 8u));
+        if (lane < 16u) {
+            vec4 cs, sn;
+            for (uint k = 0; k < 4u; k++) {
+                uint i = (lane & 7u) * 4u + k;
+                float cc, ss;
+                rope_cs(p, i, cc, ss);
+                cs[k] = cc; sn[k] = ss;
+            }
+            vec4 r;
+            for (uint k = 0; k < 4u; k++) {
+                precise float a;
+                if (lane < 8u) { a = y[k] * cs[k]; r[k] = fma(-other[k], sn[k], a); }          // x0 c - x1 s
+                else { a = y[k] * cs[k]; r[k] = fma(other[k], sn[k], a); }                      // x0 s + x1 c with x0 = partner, x1 = own
+            }
+            y = r;
+        }
+        shiq[(c * 4u + h) * 32u + lane] = y;
+        if (gl_WorkGroupID.x == 0u && uint64_t(pc.iqout) != 0ul) RUE_PTR(RwF4, pc.iqout, (c * 512u + h * 128u + lane * 4u) * 4u).v[0] = y;
+    }
+    barrier();
+
+    // ---- scores ----
+    const uint lg = lane & 7u;                  // lane within the block's 8 lanes
+    const uint pmax = pc.pos0 + COLS - 1u;
+    const uint nvmax = (pmax + 1u) >> 2;
+    for (uint r = 0; r < BPW / 32u; r++) {
+        const uint b = gl_WorkGroupID.x * BPW + r * 32u + wave * 4u + (lane >> 3);
+        uvec4 k0 = uvec4(0u), k1 = uvec4(0u);
+        if (b < nvmax) {
+            RoV4 kp = RUE_PTR(RoV4, pc.pooled, b * 256u + lg * 32u);
+            k0 = kp.v[0];
+            k1 = kp.v[1];
+        }
+        float kf[16];
+        {
+            vec2 t;
+            t = unpackHalf2x16(k0.x); kf[0] = t.x; kf[1] = t.y;
+            t = unpackHalf2x16(k0.y); kf[2] = t.x; kf[3] = t.y;
+            t = unpackHalf2x16(k0.z); kf[4] = t.x; kf[5] = t.y;
+            t = unpackHalf2x16(k0.w); kf[6] = t.x; kf[7] = t.y;
+            t = unpackHalf2x16(k1.x); kf[8] = t.x; kf[9] = t.y;
+            t = unpackHalf2x16(k1.y); kf[10] = t.x; kf[11] = t.y;
+            t = unpackHalf2x16(k1.z); kf[12] = t.x; kf[13] = t.y;
+            t = unpackHalf2x16(k1.w); kf[14] = t.x; kf[15] = t.y;
+        }
+        for (uint c = 0; c < COLS; c++) {
+            precise float sum = 0.0;
+            for (uint h = 0; h < 4u; h++) {
+                precise float a = 0.0;
+                for (uint q = 0; q < 4u; q++) {
+                    vec4 qv = shiq[(c * 4u + h) * 32u + lg * 4u + q];
+                    a = fma(qv.x, kf[q * 4u], a);
+                    a = fma(qv.y, kf[q * 4u + 1u], a);
+                    a = fma(qv.z, kf[q * 4u + 2u], a);
+                    a = fma(qv.w, kf[q * 4u + 3u], a);
+                }
+                precise float dot = subgroupClusteredAdd(a, 8);
+                sum += max(dot, 0.0);
+            }
+            precise float sc = sum * 0.08838834764831845;
+            const uint nvc = (pc.pos0 + c + 1u) >> 2;
+            if (lg == 0u && b < nvc) pc.score.v[c * pc.score_stride + b] = sc;
+        }
+    }
+}

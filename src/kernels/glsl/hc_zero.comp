@@ -1,0 +1,14 @@
+#version 450
+// hc_zero: clears n 32-bit words (the synchronisation counters of hc_read at the start of every token). One workgroup of 64 threads.
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+
+layout(local_size_x = 64) in;
+layout(push_constant, std430) uniform PC {
+    RwU32 p;
+    uint n, pad;
+} pc;
+
+void main() {
+    for (uint i = gl_LocalInvocationID.x; i < pc.n && i < 4096u; i += 64u) pc.p.v[i] = 0u;
+}

@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "attn_rope.glsl"
+// diagnostic for attn_rope.glsl: thread = (position index, pair i); writes the reduced angle r and cos, sin
+layout(local_size_x = 64) in;
+layout(push_constant, std430) uniform PC { RoU32 pos; RwF32 out_; uint n; uint pad; } pc;
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.n * 32u) return;
+    uint p = pc.pos.v[t >> 5], i = t & 31u;
+    precise float pf = float(p);
+    precise float fh = ROPE_FHI[i];
+    precise float ph = pf * fh;
+    precise float ca = 4097.0 * pf, cb = 4097.0 * fh;
+    precise float ah = ca - (ca - pf), bh = cb - (cb - fh);
+    precise float al = pf - ah, bl = fh - bh;
+    precise float eh = ah * bh - ph;
+    eh = eh + ah * bl; eh = eh + al * bh; eh = eh + al * bl;
+    precise float low = pf * ROPE_FLO[i] + eh;
+    precise float k = roundEven(ph * ROPE_INV_TP);
+    precise float r = fma(-k, ROPE_TP_HI, ph);
+    r = fma(-k, ROPE_TP_LO, r);
+    r = r + low;
+    precise float r2 = ph - k * ROPE_C1;
+    r2 = r2 - k * ROPE_C2;
+    r2 = r2 - k * ROPE_C3;
+    r2 = r2 - k * ROPE_C4;
+    r2 = r2 + low;
+    float c, s;
+    rope_cs(p, i, c, s);
+    pc.out_.v[t * 4u] = r; pc.out_.v[t * 4u + 1u] = c; pc.out_.v[t * 4u + 2u] = s; pc.out_.v[t * 4u + 3u] = r2;
+}

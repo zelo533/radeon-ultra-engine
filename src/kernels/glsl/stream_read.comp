@@ -1,0 +1,62 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+// Streaming-read roofline kernel: reads a buffer once and xor-reduces it. dst[workgroup] = xor of the workgroup's tile.
+// Each workgroup reduces one contiguous tile of ITERS * UNROLL * WG vectors; UNROLL loads are issued before they are
+// folded (loads in flight per thread). PATTERN 0: consecutive lanes read consecutive vectors in every load;
+// PATTERN 1: every thread reads UNROLL consecutive vectors.
+// Compile-time variants (the load width), one SPIR-V module each: stream_read_vec1 / _vec2 / _vec4.
+// rue:variant stream_read_vec1 VEC=1
+// rue:variant stream_read_vec2 VEC=2
+// rue:variant stream_read_vec4 VEC=4
+#ifndef VEC
+#define VEC 2
+#endif
+#if VEC == 1
+#define VT uint
+#elif VEC == 2
+#define VT uvec2
+#else
+#define VT uvec4
+#endif
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint UNROLL = 1;
+layout(constant_id = 2) const uint ITERS = 2;
+layout(constant_id = 3) const uint PATTERN = 0;
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Src { VT v[]; };
+layout(push_constant, std430) uniform PC { Src src; RwU32 dst; } pc;
+shared uint sx[32];   // one slot per subgroup: at most 1024 / 32
+uint fold(VT v) {
+#if VEC == 1
+    return v;
+#elif VEC == 2
+    return v.x ^ v.y;
+#else
+    return v.x ^ v.y ^ v.z ^ v.w;
+#endif
+}
+void main() {
+    const uint WG = gl_WorkGroupSize.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * (ITERS * UNROLL * WG);
+    VT acc = VT(0);
+    for (uint it = 0; it < ITERS; it++) {
+        VT v[UNROLL];
+        for (uint u = 0; u < UNROLL; u++) {
+            uint ix = (PATTERN == 0) ? (it * UNROLL + u) * WG + lid : (it * WG + lid) * UNROLL + u;
+            v[u] = pc.src.v[base + ix];
+        }
+        for (uint u = 0; u < UNROLL; u++) acc ^= v[u];
+    }
+    uint x = subgroupXor(fold(acc));
+    if (subgroupElect()) sx[gl_SubgroupID] = x;
+    memoryBarrierShared();
+    barrier();
+    if (gl_SubgroupID == 0u) {
+        uint y = gl_SubgroupInvocationID < gl_NumSubgroups ? sx[gl_SubgroupInvocationID] : 0u;
+        y = subgroupXor(y);
+        if (subgroupElect()) pc.dst.v[gl_WorkGroupID.x] = y;
+    }
+}

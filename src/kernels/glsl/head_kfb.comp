@@ -1,0 +1,138 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+// head_kfb: the row-level fallback of the K-list head (head_pre KM). Grid (min(nwg, GP), ncols); returns at once when the
+// column's workgroup of the grid has no unsafe pair.
+//
+// head_pre (KM) left, for every workgroup g of 1,024 rows, the approximate penalised scores sq[c][row] of ALL rows, the bound tau_g of the rows that were NOT taken as candidates
+// (sq <= tau_g), the threshold Lk of the column (the Kp-th largest exact value of the workgroup winners: no row below Lk - error can be among the Kp best) and ||x'||, and listed
+// the UNSAFE workgroups (tau_g + lip kappa_g ||x'|| >= Lk). For an unsafe workgroup (pair p) this kernel gathers the rows with
+//         Lk - lip kappa_g ||x'|| - margin <= sq[row] <= tau_g
+// (every row outside the candidates whose exact value can reach Lk lies in that range), computes their exact logits (head_exact's arithmetic), applies the penalties exactly,
+// keeps those with exact value >= Lk and writes the best KL of them SORTED to rl[(c * nwg + p) * KL + t] = (id, value bits), padded with (0xFFFFFFFF, -inf). The union of these
+// lists and of the candidate lists of head_pre holds the Kp best entries of the column exactly (head_ksel merges). Cost: one 4 KB scan of sq and a few rows per unsafe pair, not the
+// 1,024 rows of the old fallback; with a flat distribution the range grows to the whole workgroup (never wrong, only slower).
+// Statistics: rowcnt[c] += the number of rows gathered (a persistent counter, read and cleared by head_ksel).
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 1;     // always 1 (the grid's y is the column)
+layout(constant_id = 5) const uint RPW = 4;
+layout(constant_id = 13) const uint GP = 1024;   // pairs of a column in flight
+layout(constant_id = 15) const uint KL = 32;
+#include "head_q6.glsl"
+#include "head_pen.glsl"
+#include "head_krec.glsl"
+layout(push_constant, std430) uniform PC {
+    uint64_t pre; uint64_t low; uint64_t xq; uint64_t xd; uint64_t xs; uint64_t sq; uint64_t counts; uint64_t kappa; uint64_t pairs; uint64_t cnt;
+    uint64_t kthr; uint64_t tau; uint64_t rl; uint64_t samp; uint64_t rowcnt;
+    uint rows; uint nwg; uint samp_stride; uint pad0;
+} pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CoU32 { uint v[]; };
+
+shared uint s_row[1024];
+shared uint s_id[1024];
+shared float s_val[1024];
+shared uint n_rows;
+shared uint n_sv;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col = gl_WorkGroupID.y;
+    const uint nwg = pc.nwg;
+    RoU32 cn = RoU32(pc.cnt);
+    const uint n = cn.v[col];
+    if (gl_WorkGroupID.x >= n) return;
+    const KRec kr = krec_load(pc.samp, col, pc.samp_stride);
+    const bool pen = (kr.flags & 2u) != 0u;
+    RoF32 ktp = RUE_PTR(RoF32, pc.kthr, col * 16u);
+    const float Lk = ktp.v[0], xn = ktp.v[1];
+    head_stage_x(pc.xq, pc.xd, pc.xs, col);
+    const uint rows = pc.rows;
+    for (uint pair = gl_WorkGroupID.x; pair < n; pair += GP) {
+        RoU32 pp = RUE_PTR(RoU32, pc.pairs, (col * nwg + pair) * 4u);
+        const uint wg = pp.v[0] & 0xFFFFu;
+        RoF32 tp = RUE_PTR(RoF32, pc.tau, (col * nwg + wg) * 4u);
+        RoF32 kp = RUE_PTR(RoF32, pc.kappa, wg * 4u);
+        const float tau = tp.v[0];
+        precise float ka = kp.v[0] * kr.lip;
+        precise float bnd = ka * xn;
+        precise float th = (Lk - bnd) - 0.004;
+        if (tid == 0u) { n_rows = 0u; n_sv = 0u; }
+        barrier();
+        // ---- gather: rows whose approximate score lies in [th, tau]
+        {
+            const uint r0 = wg * 1024u + tid * 4u;
+            [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                const uint row = r0 + e;
+                if (row < rows) {
+                    RoF32 sp = RUE_PTR(RoF32, pc.sq, (uint64_t(col) * nwg * 1024u + row) * 4u);
+                    const float sv = sp.v[0];
+                    if (sv >= th && sv <= tau) { uint idx = atomicAdd(n_rows, 1u); s_row[idx] = row; }
+                }
+            }
+        }
+        barrier();
+        const uint nr = n_rows;
+        // ---- exact rescoring of the gathered rows
+        for (uint b0 = wave * RPW; b0 < nr; b0 += 8u * RPW) {
+            uvec4 qh[RPW], qa[RPW], qb[RPW];
+            uvec2 scw[RPW];
+            uint dw[RPW], rw[RPW];
+            for (uint i = 0u; i < RPW; i++) {
+                const uint idx = b0 + i;
+                const uint row = idx < nr ? s_row[idx] : s_row[b0];
+                rw[i] = row;
+                head_load_pre(pc.pre, min(row, rows - 1u), qh[i], scw[i], dw[i]);
+                head_load_low(pc.low, min(row, rows - 1u), qa[i], qb[i]);
+            }
+            for (uint i = 0u; i < RPW; i++) {
+                const float z = head_wave_sum(head_part_exact(qh[i], qa[i], qb[i], scw[i], dw[i], 0u));
+                if (b0 + i < nr) {
+                    float v = z;
+                    if (pen) {
+                        RoU32 cp = RUE_PTR(RoU32, pc.counts, rw[i] * 4u);
+                        v = rue_pen_exact(z, cp.v[0], kr.rep, kr.inv_rep, kr.freq, kr.pres);
+                    }
+                    v = head_canon(v);
+                    if (lane == 0u && v >= Lk && v != HEAD_NEG_INF) {
+                        uint si = atomicAdd(n_sv, 1u);
+                        s_id[si] = rw[i];
+                        s_val[si] = v;
+                    }
+                }
+            }
+        }
+        barrier();
+        // ---- the best KL of the survivors, sorted
+        const uint ns = n_sv;
+        for (uint e = tid; e < ns; e += 256u) {
+            const float ve = s_val[e];
+            const uint ie = s_id[e];
+            uint rank = 0u;
+            for (uint u = 0u; u < ns; u++) {
+                const float vu = s_val[u];
+                if (vu > ve || (vu == ve && s_id[u] < ie)) rank++;
+            }
+            if (rank < KL) {
+                RwU32 op = RUE_PTR(RwU32, pc.rl, (uint64_t((col * nwg + pair) * KL + rank)) * 8u);
+                op.v[0] = ie; op.v[1] = floatBitsToUint(ve);
+            }
+        }
+        if (tid < KL && tid >= ns) {
+            RwU32 op = RUE_PTR(RwU32, pc.rl, (uint64_t((col * nwg + pair) * KL + tid)) * 8u);
+            op.v[0] = HEAD_NO_ID; op.v[1] = floatBitsToUint(HEAD_NEG_INF);
+        }
+        if (tid == 0u) {
+            CoU32 rc = RUE_PTR(CoU32, pc.rowcnt, col * 4u);
+            atomicAdd(rc.v[0], nr);
+        }
+        barrier();
+    }
+}

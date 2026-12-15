@@ -1,0 +1,38 @@
+#version 450
+// pf_hc_write: the hyper-connection write for a whole chunk, stand-alone form (the producers fuse the same arithmetic as an epilogue with
+// include/hc_write.glsl):  R'[t][s][i] = R[t][s][i] + y[t][i] * 2 sigmoid(lo[t][256 + s] / 4)     (one fma per element, as hc_write.comp)
+// Memory-optimised for T tokens: one thread owns a float4 of i and all 4 streams (y is read once, R read + written once, the 4 weights come
+// from 4 scalars per token). rin and rout may be the same buffer.
+// Grid: x = ceil(512 / WG) x TPT-token groups ... y = ceil(T / TPT) groups of TPT tokens; each thread loops over the TPT tokens.
+//   spec 0: workgroup size (multiple of 32), spec 1: TPT
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_write.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint TPT = 1;
+layout(push_constant, std430) uniform PC {
+    RoF4 rin;       // [T][4][2048]
+    RoF4 y;         // [T][2048]
+    RoF32 lo;       // [T][lo_stride]
+    RwV4 rout;      // [T][4][2048]
+    uint T, lo_stride;
+} pc;
+
+void main() {
+    const uint i4 = gl_GlobalInvocationID.x;               // 0 .. 511
+    if (i4 >= 512u) return;
+    const uint t0 = gl_WorkGroupID.y * TPT;
+    for (uint k = 0u; k < TPT; ++k) {
+        const uint t = t0 + k;
+        if (t >= pc.T) break;
+        const vec4 yv = pc.y.v[t * 512u + i4];
+        RoF32 lp = RUE_PTR(RoF32, pc.lo, (t * pc.lo_stride + 256u) * 4u);
+        [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+            const float w = hc_inject_weight(lp.v[s]);
+            const vec4 r = pc.rin.v[(t * 4u + s) * 512u + i4];
+            const vec4 o = hc_write_vec4(r, yv, w);
+            pc.rout.v[(t * 4u + s) * 512u + i4] = floatBitsToUint(o);
+        }
+    }
+}

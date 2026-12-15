@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+// mtp_moe_down: routed-expert down projection of the MTP block (blk.40, Q4_K, GGUF layout), 8 selected experts accumulated in slot order:
+//   y[c][row] = sum over slots s = 0..7 (in this order) of  w[c][s] * (Wdown[ids[c][s]] row . hid[c][s])
+// The Q4_K counterpart of moe_down.comp. ids / w come from mtp_moe_gu, hid is its act32 output (COLS * 8 columns of 512); the weights are the down tensor
+// [256 experts][2048 rows][K = 512] (a row = 2 blocks of 144 bytes = 8 units of 64 weights, expert e at e * stride bytes). The residual write
+// (R += y * inject) and the shared expert's sum belong to decode_hc_write2 (as in the trunk plan).
+// Geometry: 8 lanes per row (lane kb owns unit kb of the row), WG / 8 rows per workgroup, grid (2048 / (WG / 8), COLS). A lane loads the 8 slots' units first,
+// then walks the slots in order: c_s = dk_dot_q45(unit, act_s, 0);  acc = fma(w_s, c_s, acc), and the row is finished by an xor butterfly (4, 2, 1) over the 8 lanes.
+// The words of column c never depend on COLS (one workgroup row of the grid per column, the same sequence per column).
+layout(local_size_x_id = 0) in;
+layout(constant_id = 5) const uint DK_LAYOUT = 0;
+#include "dec_k.glsl"
+layout(push_constant, std430) uniform PC {
+    uint64_t down;           // Q4_K array of the down tensor, GGUF layout, expert e at e * stride
+    uint64_t ids, wts;       // u32 [COLS][8], f32 [COLS][8]
+    uint64_t hq, hd, hs;     // act32 of the hidden activations, COLS * 8 columns of 512
+    uint64_t y;              // out: f32 [COLS][2048]
+    uint stride;             // bytes of one expert of the down tensor
+    uint pad;
+} pc;
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint kb = lid & 7u;
+    const uint row = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 8u) + (lid >> 3);
+    const uint c = gl_WorkGroupID.y;
+    DkW4 wq[8];
+    float w[8];
+    [[unroll]] for (uint s = 0u; s < 8u; s++) {
+        const uint e = RUE_PTR(RoU32, pc.ids, (c * 8u + s) * 4u).v[0];
+        wq[s] = dk_load_q4(pc.down + uint64_t(e) * uint64_t(pc.stride) + uint64_t(row) * 288ul, kb);
+        w[s] = RUE_PTR(RoF32, pc.wts, (c * 8u + s) * 4u).v[0];
+    }
+    float acc = 0.0;
+    [[unroll]] for (uint s = 0u; s < 8u; s++) {
+        const uint col = c * 8u + s;
+        DkAct64 a = dk_act64(pc.hq + uint64_t(col) * 512ul, pc.hd + uint64_t(col) * 64ul, pc.hs + uint64_t(col) * 128ul, kb);
+        const float t = dk_dot_q45(dk_prep_q4(wq[s], kb), a, 0.0);
+        acc = fma(w[s], t, acc);
+    }
+    [[unroll]] for (uint o = 4u; o > 0u; o >>= 1) acc += subgroupShuffleXor(acc, o);
+    if (kb == 0u) RUE_PTR(RwF32, pc.y, (c * 2048u + row) * 4u).v[0] = acc;
+}

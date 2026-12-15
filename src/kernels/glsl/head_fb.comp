@@ -1,0 +1,130 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+// head_fb: the fallback and the final merge of the fused two-stage head (head_pre FUSE = 1; greedy and Gumbel-max, K = 1).
+// Grid (min(nwg, GP) * SUBS, ncols). The pairs list of head_pre's last workgroup names the workgroups of 1,024 rows whose preselector bound could not
+// exclude a better row: workgroup (x, y = column) handles pair p = x / SUBS, sub-block s = x % SUBS (128 rows = 8 waves x 16 rows), and returns
+// at once when p >= cnt[y]. For every row it computes the exact logit (the arithmetic of head_exact, lane layout of head_q6.glsl), adds the
+// sampling noise of the column (same rule as head_pre / head_rescore) and keeps the best (value, id); the 8 sub-block results of a pair are
+// separate entries subtop[(y * nwg + p) * SUBS + s] = (id, q bits).
+// The LAST workgroup of the column to finish (counter done[y], reset by it) merges: the best of  wgtop[y][0 .. nwg)  (the candidate winners
+// of every workgroup, from head_pre) and every subtop entry written in this dispatch. The union is exact: an unsafe workgroup's winner is
+// also in wgtop, and its best of all rows is >= its best candidate. Ties: lowest id. Result (48 words per column, same slot as head_final):
+// token, q bits, flags (bit 1: the fallback ran), n unsafe workgroups. With cnt[y] = 0 head_pre already wrote the result and this
+// dispatch does nothing.
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 1;     // always 1 (the grid's y is the column)
+layout(constant_id = 5) const uint RPW = 4;
+layout(constant_id = 9) const uint SUBS = 8;
+layout(constant_id = 13) const uint GP = 1024;   // pairs of a column in flight: the grid is min(nwg, GP) * SUBS and a workgroup walks the pairs p0, p0 + GP, ... (GP >= nwg: one pair each, the old form)
+#include "head_q6.glsl"
+#include "head_gumbel.glsl"
+layout(push_constant, std430) uniform PC {
+    uint64_t pre; uint64_t low; uint64_t xq; uint64_t xd; uint64_t xs; uint64_t wgtop; uint64_t pairs; uint64_t cnt;
+    uint64_t subtop; uint64_t done; uint64_t result; uint64_t samp;
+    uint rows; uint nwg; uint samp_stride; uint pad0;
+} pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CoU32 { uint v[]; };
+
+shared float sw_v[8];
+shared uint sw_i[8];
+shared uint sh_last;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    const uint col = gl_WorkGroupID.y;
+    const uint nwg = pc.nwg;
+    RoU32 cn = RoU32(pc.cnt);
+    const uint n = cn.v[col];
+    const uint pair0 = gl_WorkGroupID.x / SUBS, sub = gl_WorkGroupID.x % SUBS;
+    if (pair0 >= n) return;
+    bool noise = false; float a = 1.0; uint pos = 0u; uvec2 seed = uvec2(0u);
+    if (pc.samp != uint64_t(0)) {
+        RoU32 r = RUE_PTR(RoU32, pc.samp, col * pc.samp_stride);
+        noise = (r.v[0] & 1u) != 0u;
+        if (noise) { a = uintBitsToFloat(r.v[1]); pos = r.v[2]; seed = uvec2(r.v[3], r.v[4]); }
+    }
+    head_stage_x(pc.xq, pc.xd, pc.xs, col);
+    const uint rows = pc.rows;
+    // every (pair, sub-block) item is done exactly once by some workgroup; the workgroup that finishes the n * SUBS-th item merges
+    for (uint pair = pair0; pair < n; pair += GP) {
+        RoU32 pp = RUE_PTR(RoU32, pc.pairs, (col * nwg + pair) * 4u);
+        const uint wg = pp.v[0] & 0xFFFFu;
+        const uint rbase = wg * 1024u + sub * 128u + wave * 16u;
+        float keep = HEAD_NEG_INF;
+        for (uint rr = 0u; rr < 16u; rr += RPW) {
+            uvec4 qh[RPW], qa[RPW], qb[RPW];
+            uvec2 scw[RPW];
+            uint dw[RPW];
+            for (uint i = 0u; i < RPW; i++) {
+                uint row = min(rbase + rr + i, rows - 1u);
+                head_load_pre(pc.pre, row, qh[i], scw[i], dw[i]);
+                head_load_low(pc.low, row, qa[i], qb[i]);
+            }
+            for (uint i = 0u; i < RPW; i++) {
+                float s = head_wave_sum(head_part_exact(qh[i], qa[i], qb[i], scw[i], dw[i], 0u));
+                if (lane == rr + i) keep = s;
+            }
+        }
+        const uint row = rbase + lane;
+        const bool ok = lane < 16u && row < rows;
+        float q = keep;
+        if (noise && ok) q = fma(keep, a, rue_gumbel(seed, pos, row));
+        float v = ok ? head_canon(q) : HEAD_NEG_INF;
+        float gv = subgroupMax(v);
+        uint gid = subgroupMin(v == gv ? row : HEAD_NO_ID);
+        if (gv == HEAD_NEG_INF) gid = HEAD_NO_ID;
+        if (lane == 0u) { sw_v[wave] = gv; sw_i[wave] = gid; }
+        barrier();
+        if (gl_LocalInvocationID.x == 0u) {
+            float bv = sw_v[0]; uint bi = sw_i[0];
+            [[unroll]] for (uint w = 1u; w < 8u; w++) if (sw_v[w] > bv || (sw_v[w] == bv && sw_i[w] < bi)) { bv = sw_v[w]; bi = sw_i[w]; }
+            if (bv == HEAD_NEG_INF) bi = HEAD_NO_ID;
+            CoU32 st = RUE_PTR(CoU32, pc.subtop, (((col * nwg + pair) * SUBS + sub) * 2u) * 4u);
+            st.v[0] = bi; st.v[1] = floatBitsToUint(bv);
+            memoryBarrierBuffer();
+            CoU32 dn = RUE_PTR(CoU32, pc.done, col * 4u);
+            uint old = atomicAdd(dn.v[0], 1u);
+            sh_last = (old + 1u == n * SUBS) ? 1u : 0u;
+        }
+        barrier();
+        if (sh_last == 0u) continue;
+        memoryBarrierBuffer();
+        // ---- the last block of the column merges
+        float bv = HEAD_NEG_INF; uint bi = HEAD_NO_ID;
+        const uint tid = gl_LocalInvocationID.x;
+        for (uint e = tid; e < nwg + n * SUBS; e += 256u) {
+            float ev; uint ei;
+            if (e < nwg) {
+                CoU32 wt = RUE_PTR(CoU32, pc.wgtop, ((col * nwg + e) * 2u) * 4u);
+                ei = wt.v[0]; ev = uintBitsToFloat(wt.v[1]);
+            } else {
+                CoU32 st = RUE_PTR(CoU32, pc.subtop, (((col * nwg) * SUBS) + (e - nwg)) * 8u);
+                ei = st.v[0]; ev = uintBitsToFloat(st.v[1]);
+            }
+            if (ei == HEAD_NO_ID) ev = HEAD_NEG_INF;
+            if (ev > bv || (ev == bv && ei < bi)) { bv = ev; bi = ei; }
+        }
+        float wv = subgroupMax(bv);
+        uint wi = subgroupMin(bv == wv ? bi : HEAD_NO_ID);
+        if (lane == 0u) { sw_v[wave] = wv; sw_i[wave] = wi; }
+        barrier();
+        if (tid == 0u) {
+            float fv = sw_v[0]; uint fi = sw_i[0];
+            [[unroll]] for (uint w = 1u; w < 8u; w++) if (sw_v[w] > fv || (sw_v[w] == fv && sw_i[w] < fi)) { fv = sw_v[w]; fi = sw_i[w]; }
+            if (fv == HEAD_NEG_INF) fi = HEAD_NO_ID;
+            RwU32 rp = RUE_PTR(RwU32, pc.result, col * 192u);
+            rp.v[0] = fi; rp.v[1] = floatBitsToUint(fv); rp.v[2] = 2u; rp.v[3] = n;
+            CoU32 dn = RUE_PTR(CoU32, pc.done, col * 4u);
+            dn.v[0] = 0u;
+        }
+        return;
+    }
+}

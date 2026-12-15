@@ -1,0 +1,241 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+// mv_k: dense mat-vec y = W x for Q8_0 / Q4_K / Q5_K / Q6_K weights against act32 activations, COLS columns, up to 8 matrices
+// of the same type and K per dispatch (they read the same x), output to a plain row array or to a ring slot chosen by the
+// position, per-row epilogue hook (mv_epilogue.glsl). Decoders: include/dec_k.glsl (read its header for the
+// arithmetic). Ideas from Citron compact_dot/tile_matvec and the llama.cpp mmvq shaders (MIT), no code copied; the mapping
+// (LPR lanes per row, unit-strided, butterfly reduction) follows spike/bw and mv_q8.comp.
+//
+// Grid: x = row slabs of WG/LPR rows, concatenated over the matrices of the table (matrix m starts at slab row_begin[m] / (WG/LPR);
+// the host pads every matrix to a whole slab). y = z = 1.
+// spec 0 WG, 1 LPR (lanes per row, a power of two), 2 TYPE (0 Q8_0, 1 Q4_K, 2 Q5_K, 3 Q6_K), 3 COLS, 4 UNR (units in flight per lane),
+//      5 LAYOUT (0 GGUF, 1 LTL-K), 6 NMAT (matrices in the table, 1..8), 7 RED (0 xor butterfly, 2 subgroupAdd when LPR == subgroup size),
+//      9 OUT_A32 (0 float rows through mv_epilogue(); 1 act32 rows through the shared producer of act32.glsl: for a consumer that is another
+//        quantised product. Layout per matrix and slot, from the matrix's y address yb: q at yb, d at yb + align256(rows), s at
+//        d + align256(rows / 8); rows of a matrix must be a multiple of 32. The float value of a row passes through mv_value() first.)
+//      10 EPI (0 float rows through mv_epilogue(); 1 residual write-back: the reduced row value y of row i, column c is applied to the four
+//        hyper-connection streams, R[c][s][i] = fma(y, w[c][s], R[c][s][i]) for s = 0..3, w[c][s] = 2 sigmoid(lo[c][256 + s] / 4): the arithmetic of
+//        include/hc_write.glsl, the same bits as the stand-alone hc_write kernel. y itself is not stored. Needs NMAT <= 6, ring_len = 0, LPR >= 4.
+//        Operands (push constants of the unused table entries 6 and 7, row_begin = 0xFFFFFFFF there): m[7].w = Rin (float [COLS][4][2048]),
+//        m[6].w = Rout (the same address for the in-place update of the engine), m[7].y = lo_raw of column 0 (float, column stride `ystride`
+//        BYTES, stream weights at +256 floats). Lane s (0..3) of the row group handles stream s.)
+//      16 ACTD (COLS > 2 look-ahead of the activation loads), 17 VL (virtual lanes: LPR = 2 VL, a lane owns one unit and the output bits are those of LPR = VL; Q8_0 / Q4_K / Q5_K,
+//        COLS <= 2, at most LPR units per row, i.e. K <= 2048 with LPR 32).
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint LPR = 32;
+layout(constant_id = 2) const uint TYPE = 1;
+layout(constant_id = 3) const uint COLS = 1;
+layout(constant_id = 4) const uint UNR = 1;
+layout(constant_id = 5) const uint DK_LAYOUT = 0;
+layout(constant_id = 6) const uint NMAT = 1;
+layout(constant_id = 7) const uint RED = 0;
+layout(constant_id = 9) const uint OUT_A32 = 0;   // 1: write the output rows as act32 (q, d, s arrays) instead of floats; needs WG/LPR a multiple of 32
+layout(constant_id = 10) const uint EPI = 0;      // 1: residual write-back epilogue (see above); the row values are not stored
+layout(constant_id = 17) const uint VL = 0;       // Q8_0 / Q4_K / Q5_K, COLS <= 2, LPR = 2 VL, at most LPR units per row: VIRTUAL lanes. A lane owns ONE unit (one round of loads); the results are those of LPR = VL
+                                                  // lanes (UNR 1): lane v + VL continues the chain of lane v with the four floats of its own unit, shipped by a lane exchange
+layout(constant_id = 16) const uint ACTD = 0;     // COLS > 2: columns whose activations are requested ahead of the arithmetic of the column being computed (0: each column loads its own just before use)
+#define MV_EPILOGUE_HCW
+#include "dec_k.glsl"
+#include "mv_epilogue.glsl"
+#include "act32.glsl"
+
+struct Mat {
+    RoU32 w;            // weights of this matrix (layout and type as the spec constants say), 256-byte aligned
+    RwF32 y;            // output base (the first row of column/slot 0)
+    uint row_begin;     // first padded global row of this matrix (a multiple of WG/LPR)
+    uint rows;          // real rows
+};
+layout(push_constant, std430) uniform PC {
+    RoU32 xq;           // act32 int8 values of column 0 (K bytes per column)
+    RoU32 xd;           // act32 float scales of column 0 (K/32 floats)
+    RoU32 xs;           // act32 int32 half-block sums of column 0 (K/16 ints)
+    uint nunits;        // units per row: K/64 (Q8_0, Q4_K, Q5_K) or K/128 (Q6_K)
+    uint row_bytes;     // bytes of one row
+    uint pos;           // position of column 0 (only used when ring_len != 0; will come from the step buffer)
+    uint ring_len;      // 0: column c writes at c * ystride; else slot ((pos + c) mod ring_len) * ystride
+    uint ystride;       // bytes between output columns / ring slots
+    uint xq_cs, xd_cs, xs_cs;   // bytes between the act32 arrays of consecutive columns
+    Mat m[8];
+} pc;
+
+shared float sh_out[(OUT_A32 != 0u) ? COLS * (gl_WorkGroupSize.x / LPR) : 1u];
+
+// value hook of the act32 output mode (a place to fuse an activation function); identity by default
+#ifndef MV_VALUE_CUSTOM
+float mv_value(uint mat, uint row, uint col, float v) { return v; }
+#endif
+
+void main() {
+    const uint RPW = gl_WorkGroupSize.x / LPR;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint lane = lid & (LPR - 1u);
+    const uint grp = lid / LPR;
+    const uint slab_row0 = gl_WorkGroupID.x * RPW;
+    const uint grow = slab_row0 + grp;
+
+    // which matrix does this slab belong to (uniform)
+    uint mi = 0u;
+    [[unroll]] for (uint i = 1u; i < NMAT; i++) if (slab_row0 >= pc.m[i].row_begin) mi = i;
+    const uint64_t wbase = uint64_t(pc.m[mi].w);
+    const uint64_t ybase = uint64_t(pc.m[mi].y);
+    const uint row = grow - pc.m[mi].row_begin;
+    const uint rows_m = pc.m[mi].rows;
+    const bool valid = row < rows_m;
+    const uint64_t rowaddr = wbase + uint64_t(row * pc.row_bytes);
+    const uint nunits = min(pc.nunits, 2048u);
+
+    float acc[COLS];
+    [[unroll]] for (uint c = 0; c < COLS; c++) acc[c] = 0.0;
+
+    // EPI = 1: the raw stream weight (lo_raw[256 + s]) and the residual value of this row are LOADED before the weight loop (one or two columns),
+    // so that the write-back after the reduction does not wait for them; the sigmoid is computed after the loop (computing it here would make
+    // the first weight load wait for the lo load); lane s (0..3) of the row group owns stream s
+    float ep_w[COLS], ep_r[COLS];   // unused (and removed by the compiler) unless EPI = 1 and COLS <= 2
+    if (EPI != 0u && COLS <= 2u && lane < 4u && valid) {
+        [[unroll]] for (uint c = 0; c < COLS; c++) {
+            ep_w[c] = mv_hcw_raw(uint64_t(pc.m[7].y) + uint64_t(c) * uint64_t(pc.ystride), lane);
+            ep_r[c] = RwF32(uint64_t(pc.m[7].w) + uint64_t(((c * 4u + lane) * 2048u + row) * 4u)).v[0];
+        }
+    }
+
+    if (VL != 0u) {
+        const uint v = lane & (VL - 1u);
+        vec4 tm[COLS];
+        [[unroll]] for (uint c = 0; c < COLS; c++) tm[c] = vec4(0.0);
+        if (valid && lane < nunits) {
+            DkW8 w8; DkW4 w4; DkW5 w5;
+            if (TYPE == 0u) w8 = dk_load_q8(rowaddr, lane);
+            else if (TYPE == 1u) w4 = dk_load_q4(rowaddr, lane);
+            else w5 = dk_load_q5(rowaddr, lane);
+            DkAct64 pa[COLS];
+            [[unroll]] for (uint c = 0; c < COLS; c++) {
+                uint64_t xq = uint64_t(pc.xq) + uint64_t(c) * uint64_t(pc.xq_cs);
+                uint64_t xd = uint64_t(pc.xd) + uint64_t(c) * uint64_t(pc.xd_cs);
+                uint64_t xs = uint64_t(pc.xs) + uint64_t(c) * uint64_t(pc.xs_cs);
+                pa[c] = dk_act64(xq, xd, xs, lane);
+            }
+            if (TYPE == 0u) {
+                DkP8 p8 = dk_prep_q8(w8);
+                [[unroll]] for (uint c = 0; c < COLS; c++) tm[c] = dk_terms_q8(p8, pa[c]);
+            } else {
+                DkP45 p45;
+                if (TYPE == 1u) p45 = dk_prep_q4(w4, lane); else p45 = dk_prep_q5(w5, lane);
+                [[unroll]] for (uint c = 0; c < COLS; c++) tm[c] = dk_terms_q45(p45, pa[c]);
+            }
+        }
+        [[unroll]] for (uint c = 0; c < COLS; c++) {
+            const vec4 tp = vec4(subgroupShuffleXor(tm[c].x, VL), subgroupShuffleXor(tm[c].y, VL), subgroupShuffleXor(tm[c].z, VL), subgroupShuffleXor(tm[c].w, VL));
+            float a = 0.0;
+            if (v < nunits) { a = fma(tm[c].x, tm[c].y, a); a = fma(tm[c].z, tm[c].w, a); }
+            if (v + VL < nunits) { a = fma(tp.x, tp.y, a); a = fma(tp.z, tp.w, a); }
+            acc[c] = a;
+        }
+    } else
+    for (uint u0 = lane; u0 < nunits; u0 += LPR * UNR) {
+        DkW8 w8[UNR];
+        DkW4 w4[UNR];
+        DkW5 w5[UNR];
+        DkW6 w6[UNR];
+        // all weight loads of this iteration first
+        [[unroll]] for (uint i = 0; i < UNR; i++) {
+            uint u = u0 + i * LPR;
+            if (valid && u < nunits) {
+                if (TYPE == 0u) w8[i] = dk_load_q8(rowaddr, u);
+                else if (TYPE == 1u) w4[i] = dk_load_q4(rowaddr, u);
+                else if (TYPE == 2u) w5[i] = dk_load_q5(rowaddr, u);
+                else w6[i] = dk_load_q6(rowaddr, u);
+            }
+        }
+        [[unroll]] for (uint i = 0; i < UNR; i++) {
+            uint u = u0 + i * LPR;
+            if (valid && u < nunits) {
+                // with one or two columns the activation loads are issued BEFORE the weights are decoded (more loads in flight, measured
+                // +2..4 % on the K-quants); with more columns they are issued per column (registers)
+                // The loads of a column wait for the cache; the arithmetic of several columns takes longer than one load, so the look-ahead requests the
+                // activations of the next ACTD columns while the current one is computed (measured on the 12288 x 2048 products at COLS 8: -20 %).
+                const uint NPRE = (COLS <= 2u) ? COLS : min(ACTD, COLS);
+                DkAct64 pa0[COLS], pa1[COLS];
+                [[unroll]] for (uint c = 0; c < NPRE; c++) {
+                    uint64_t xq = uint64_t(pc.xq) + uint64_t(c) * uint64_t(pc.xq_cs);
+                    uint64_t xd = uint64_t(pc.xd) + uint64_t(c) * uint64_t(pc.xd_cs);
+                    uint64_t xs = uint64_t(pc.xs) + uint64_t(c) * uint64_t(pc.xs_cs);
+                    if (TYPE == 3u) { pa0[c] = dk_act64(xq, xd, xs, 2u * u); pa1[c] = dk_act64(xq, xd, xs, 2u * u + 1u); }
+                    else pa0[c] = dk_act64(xq, xd, xs, u);
+                }
+                DkP8 p8; DkP45 p45; DkP6 p6;
+                if (TYPE == 0u) p8 = dk_prep_q8(w8[i]);                 // decode once, dot per column
+                else if (TYPE == 1u) p45 = dk_prep_q4(w4[i], u);
+                else if (TYPE == 2u) p45 = dk_prep_q5(w5[i], u);
+                else p6 = dk_prep_q6(w6[i]);
+                [[unroll]] for (uint c = 0; c < COLS; c++) {
+                    const uint cn = c + NPRE;       // column requested now: with ACTD = 0 the one computed next, else ACTD columns ahead; COLS <= 2: all were preloaded
+                    if (COLS > 2u && cn < COLS) {
+                        uint64_t xq = uint64_t(pc.xq) + uint64_t(cn) * uint64_t(pc.xq_cs);
+                        uint64_t xd = uint64_t(pc.xd) + uint64_t(cn) * uint64_t(pc.xd_cs);
+                        uint64_t xs = uint64_t(pc.xs) + uint64_t(cn) * uint64_t(pc.xs_cs);
+                        if (TYPE == 3u) { pa0[cn] = dk_act64(xq, xd, xs, 2u * u); pa1[cn] = dk_act64(xq, xd, xs, 2u * u + 1u); }
+                        else pa0[cn] = dk_act64(xq, xd, xs, u);
+                    }
+                    const DkAct64 a0 = pa0[c], a1 = pa1[c];
+                    if (TYPE == 3u) acc[c] = dk_dot_q6(p6, a0, a1, acc[c]);
+                    else if (TYPE == 0u) acc[c] = dk_dot_q8(p8, a0, acc[c]);
+                    else acc[c] = dk_dot_q45(p45, a0, acc[c]);
+                }
+            }
+        }
+    }
+
+    // reduction over the LPR lanes of the row group, fixed order
+    [[unroll]] for (uint c = 0; c < COLS; c++) {
+        float s = acc[c];
+        if (RED == 2u) s = subgroupAdd(s);                                  // only valid when LPR == subgroup size
+        else for (uint o = ((VL != 0u) ? VL : LPR) / 2u; o > 0u; o >>= 1) s += subgroupShuffleXor(s, o);
+        acc[c] = s;
+    }
+    if (OUT_A32 != 0u) {
+        if (lane == 0u) {
+            [[unroll]] for (uint c = 0; c < COLS; c++) sh_out[c * RPW + grp] = valid ? mv_value(mi, row, c, acc[c]) : 0.0;
+        }
+        barrier();
+        const uint bpc = RPW / 32u;                       // act32 blocks per column in this workgroup
+        const uint pi = lid / 32u;                        // one block per 32 threads: (column, block) pair
+        const bool act = pi < COLS * bpc;
+        const uint col = act ? pi / bpc : 0u, blk = pi % bpc;
+        const float v = act ? sh_out[col * RPW + blk * 32u + (lid & 31u)] : 0.0;
+        Act32Out o = act32_block(v);
+        if (act) {
+            const uint slot = (pc.ring_len != 0u) ? ((pc.pos + col) % pc.ring_len) : col;
+            const uint64_t yb = ybase + uint64_t(slot) * uint64_t(pc.ystride);
+            const uint64_t od = yb + uint64_t((rows_m + 255u) & ~255u);
+            const uint64_t os = od + uint64_t(((rows_m >> 3) + 255u) & ~255u);
+            act32_store(o, yb, od, os, ((slab_row0 - pc.m[mi].row_begin) >> 5) + blk);
+        }
+    } else if (EPI != 0u) {
+        if (lane < 4u && valid) {
+            [[unroll]] for (uint c = 0; c < COLS; c++) {
+                float w, r;
+                if (COLS <= 2u) { w = hc_inject_weight(ep_w[c]); r = ep_r[c]; }
+                else {
+                    w = mv_hcw_weight(uint64_t(pc.m[7].y) + uint64_t(c) * uint64_t(pc.ystride), lane);
+                    r = RwF32(uint64_t(pc.m[7].w) + uint64_t(((c * 4u + lane) * 2048u + row) * 4u)).v[0];
+                }
+                RwF32(uint64_t(pc.m[6].w) + uint64_t(((c * 4u + lane) * 2048u + row) * 4u)).v[0] = hc_write_elem(r, acc[c], w);
+            }
+        }
+    } else if (lane == 0u && valid) {
+        // slot of column c = (pos + c) mod ring_len: ONE division for column 0, then +1 with a wrap (the ring is never shorter than COLS; the compiler turns every
+        // 32-bit division by a runtime value into about 20 instructions)
+        const uint slot0 = (pc.ring_len != 0u) ? (pc.pos % pc.ring_len) : 0u;
+        [[unroll]] for (uint c = 0; c < COLS; c++) {
+            uint slot = c;
+            if (pc.ring_len != 0u) { slot = slot0 + c; if (slot >= pc.ring_len) slot -= pc.ring_len; }
+            uint64_t yaddr = ybase + uint64_t(slot) * uint64_t(pc.ystride) + uint64_t(row) * uint64_t(4);
+            mv_epilogue(mi, row, c, acc[c], yaddr);
+        }
+    }
+}

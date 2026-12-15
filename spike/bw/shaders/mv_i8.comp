@@ -1,0 +1,28 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Plain int8 single-column mat-vec (no per-block scale): y[col][row] = sum_k A[row][k] * B[col][k], int32 result.
+// This is the comparator for coop_i8.comp (8 columns in one cooperative-matrix product).
+// A: rows x K int8 row-major, 128-bit loads. B: columns of K int8. Spec: 0 workgroup size, 1 lanes per row.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint LPR = 16;
+layout(push_constant) uniform PC { uint rows; uint K; uint aoff16; uint col; } pc;   // aoff16: matrix offset in 16-byte units
+layout(binding = 0, std430) readonly buffer A { uvec4 a[]; };
+layout(binding = 1, std430) readonly buffer B { uvec4 b[]; };
+layout(binding = 2, std430) writeonly buffer C { int c[]; };
+void main() {
+    const uint GROUPS = gl_WorkGroupSize.x / LPR;
+    uint lid = gl_LocalInvocationID.x, lane = lid % LPR;
+    uint row = gl_WorkGroupID.x * GROUPS + lid / LPR;
+    uint kv = pc.K / 16u;                      // 16-byte vectors per row
+    int acc = 0;
+    if (row < pc.rows)
+        for (uint j = lane; j < kv; j += LPR) {
+            uvec4 w = a[pc.aoff16 + row * kv + j], x = b[pc.col * kv + j];
+            acc = dotPacked4x8AccSatEXT(int(w.x), int(x.x), acc); acc = dotPacked4x8AccSatEXT(int(w.y), int(x.y), acc);
+            acc = dotPacked4x8AccSatEXT(int(w.z), int(x.z), acc); acc = dotPacked4x8AccSatEXT(int(w.w), int(x.w), acc);
+        }
+    for (uint o = LPR / 2u; o > 0u; o >>= 1) acc += subgroupShuffleXor(acc, o);
+    if (lane == 0 && row < pc.rows) c[pc.col * pc.rows + row] = acc;
+}

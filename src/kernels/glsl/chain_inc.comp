@@ -1,0 +1,11 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+// Dependent tiny kernel for the dispatch-chain test: one workgroup, thread 0 writes dst[0] = src[0] + 1. A chain of these
+// with a barrier between every pair counts exactly; its time per link is the cost of one dependent dispatch + barrier
+// (spike/gap: 0.68 us with descriptors, 0.53 us with device addresses on the 7900 XT).
+layout(local_size_x_id = 0) in;
+layout(push_constant, std430) uniform PC { RoU32 src; RwU32 dst; } pc;
+void main() {
+    if (gl_LocalInvocationID.x == 0u) pc.dst.v[0] = pc.src.v[0] + 1u;
+}

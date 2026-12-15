@@ -1,0 +1,61 @@
+#version 460
+// pf_mm_ovl: does VALU work overlap with v_wmma_i32_16x16x16_iu8? (P1 control)
+// Every wave runs ITERS iterations of {16 independent WMMA (operands and accumulators in registers, no memory) ; NV dependent-free
+// FMA ops on 8 float registers (loop carried, so nothing is hoisted)}. NV = 0 is the pure matrix rate; if the time stays flat while NV grows,
+// the VALU work is issued in the shadow of the matrix instructions. Variants: -D OVL_NV=n (rue:variant lines).
+// rue:variant pf_mm_ovl_nv0 OVL_NV=0
+// rue:variant pf_mm_ovl_nv8 OVL_NV=8
+// rue:variant pf_mm_ovl_nv16 OVL_NV=16
+// rue:variant pf_mm_ovl_nv32 OVL_NV=32
+// rue:variant pf_mm_ovl_nv64 OVL_NV=64
+// rue:variant pf_mm_ovl_nv128 OVL_NV=128
+// rue:variant pf_mm_ovlh_nv0 OVL_NV=0 OVL_F16=1
+// rue:variant pf_mm_ovlh_nv16 OVL_NV=16 OVL_F16=1
+// rue:variant pf_mm_ovlh_nv32 OVL_NV=32 OVL_F16=1
+// rue:variant pf_mm_ovlh_nv64 OVL_NV=64 OVL_F16=1
+// rue:variant pf_mm_ovlh_nv128 OVL_NV=128 OVL_F16=1
+// (the ovlh variants run f16 x f16 -> f32 instead of int8 x int8 -> int32)
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+#ifndef OVL_NV
+#define OVL_NV 0
+#endif
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC { RwU32 out_; RoU32 src; uint iters; uint seed; } pc;
+shared uvec4 sh[16 * 5];
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    for (uint i = tid; i < 80u; i += 256u) sh[i] = uvec4(i * 0x01010101u + pc.seed);
+    barrier();
+#ifdef OVL_F16
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[16];
+    [[unroll]] for (uint x = 0u; x < 16u; x++) acc[x] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+#else
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[16];
+    [[unroll]] for (uint x = 0u; x < 16u; x++) acc[x] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+#endif
+    coopMatLoad(ma, sh, 0u, 5u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mb, sh, 0u, 5u, gl_CooperativeMatrixLayoutColumnMajor);
+    float f[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) f[j] = float(tid + j) * 1e-3;
+    for (uint it = 0u; it < pc.iters; it++) {
+        [[unroll]] for (uint x = 0u; x < 16u; x++) acc[x] = coopMatMulAdd(ma, mb, acc[x]);
+        [[unroll]] for (uint v = 0u; v < uint(OVL_NV); v++) f[v & 7u] = fma(f[v & 7u], 0.999f, f[(v + 3u) & 7u]);
+    }
+    int s = 0;
+    [[unroll]] for (uint x = 0u; x < 16u; x++) s += int(acc[x][0]);
+    float t = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) t += f[j];
+    if (s == 0x7fffffff && t == 12345.0) pc.out_.v[0] = uint(s);   // never true: keeps the work alive
+    if (tid == 0u && gl_WorkGroupID.x == 0u) pc.out_.v[1] = uint(s) + floatBitsToUint(t);
+}

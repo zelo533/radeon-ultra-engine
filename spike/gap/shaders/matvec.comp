@@ -1,0 +1,38 @@
+#version 450
+// int8 mat-vec: y[r][o] = SCALE * sum_j W[o][j] * xn[r][j], W = 256 x 2048 int8 (packed 4 per uint), r = 0..3.
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { float xn[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+shared float sh[256];
+const float SCALE = 3.0e-4;
+void main() {
+    uint o = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (uint k = 0u; k < 8u; k++) {
+        uint idx = t + 64u * k;
+        uint u = w[o * 512u + idx];
+        float c0 = float(int(u << 24) >> 24);
+        float c1 = float(int(u << 16) >> 24);
+        float c2 = float(int(u << 8) >> 24);
+        float c3 = float(int(u) >> 24);
+        uint j = idx * 4u;
+        acc0 += c0 * xn[j] + c1 * xn[j + 1u] + c2 * xn[j + 2u] + c3 * xn[j + 3u];
+        acc1 += c0 * xn[2048u + j] + c1 * xn[2048u + j + 1u] + c2 * xn[2048u + j + 2u] + c3 * xn[2048u + j + 3u];
+        acc2 += c0 * xn[4096u + j] + c1 * xn[4096u + j + 1u] + c2 * xn[4096u + j + 2u] + c3 * xn[4096u + j + 3u];
+        acc3 += c0 * xn[6144u + j] + c1 * xn[6144u + j + 1u] + c2 * xn[6144u + j + 2u] + c3 * xn[6144u + j + 3u];
+    }
+    sh[t] = acc0; sh[64u + t] = acc1; sh[128u + t] = acc2; sh[192u + t] = acc3;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (t < s) {
+            sh[t] += sh[t + s];
+            sh[64u + t] += sh[64u + t + s];
+            sh[128u + t] += sh[128u + t + s];
+            sh[192u + t] += sh[192u + t + s];
+        }
+        barrier();
+    }
+    if (t < 4u) y[t * 256u + o] = sh[t * 64u] * SCALE;
+}

@@ -1,0 +1,42 @@
+#version 450
+// In-dispatch scheduler probe: one dispatch, W workgroups, K ordered steps separated by a grid barrier
+// built from a storage-buffer counter with a bounded spin-wait.
+// Step k: workgroup w waits until ctr[k-1] == W (all workgroups finished step k-1),
+// reads dat[k-1][(w+1)%W] (written by ANOTHER workgroup), writes dat[k][w] = that + 1, then bumps ctr[k].
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint K = 100u;
+layout(constant_id = 1) const uint SPIN = 20000u;
+layout(constant_id = 2) const uint DOWAIT = 1u;   // 0 = control run without the wait
+layout(binding = 0) coherent buffer Ctl { uint ctr[]; };   // ctr[0..K-1] step counters, ctr[K] = fail flag, ctr[K+1] = max spins
+layout(binding = 1) coherent buffer Dat { uint dat[]; };
+shared uint abort_flag;
+void main() {
+    uint W = gl_NumWorkGroups.x;
+    uint w = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    for (uint k = 0u; k < K; k++) {
+        if (t == 0u) {
+            uint bad = 0u;
+            if (k > 0u && DOWAIT != 0u) {
+                uint n = 0u;
+                bad = 1u;
+                for (uint i = 0u; i < SPIN; i++) {
+                    if (atomicAdd(ctr[k - 1u], 0u) >= W) { bad = 0u; n = i; break; }
+                    if (atomicAdd(ctr[K], 0u) != 0u) { break; }
+                }
+                atomicMax(ctr[K + 1u], n);
+                if (bad != 0u) atomicAdd(ctr[K], 1u);
+            }
+            abort_flag = bad;
+        }
+        barrier();
+        if (abort_flag != 0u) return;
+        barrier();
+        if (t == 0u) {
+            uint val = (k == 0u) ? w : dat[(k - 1u) * W + ((w + 1u) % W)];
+            dat[k * W + w] = val + 1u;
+            memoryBarrierBuffer();
+            atomicAdd(ctr[k], 1u);
+        }
+    }
+}

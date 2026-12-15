@@ -1,0 +1,15 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// MODE 0: out[i] = hash32(i + SEED_STREAM)      (roofline buffer)
+// MODE 1: out[i] = two sane fp16 values          (fp16 weights)
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint MODE = 0;
+layout(push_constant) uniform PC { uint n; } pc;
+layout(binding = 0, std430) writeonly buffer O { uint o[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    if (MODE == 0) o[i] = hash32(i + SEED_STREAM);
+    else o[i] = sane_half(hash32(i + SEED_F16_LO)) | (sane_half(hash32(i + SEED_F16_HI)) << 16);
+}

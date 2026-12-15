@@ -1,0 +1,84 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+// head_guard: the guard of the two-stage head (docs/DESIGN.md 6.1 with the per-workgroup fallback of review F7), one workgroup per column.
+//   L* = the k_guard-th best exact logit among ALL candidate lists of the column (merge of the 243 lists written by head_rescore);
+//   xn = ||x'||_2 of the act32 activation (sqrt(sum_b d_b^2 * sum q^2), tree sum over the 64 blocks);
+//   workgroup wg is UNSAFE iff tau_wg is finite and tau_wg + kappa[wg] * xn >= L*, where tau_wg = cand_sc[(c * nwg + wg) * NC + NC - 1] (the
+//   NC-th best approximate score; -inf when the workgroup has fewer than NC rows: then every row was a candidate and the workgroup is safe).
+//   kappa[wg] is the (already inflated, x 1.5) per-workgroup error bound table of the preselector; a table of equal values gives the
+//   global guard of DESIGN 6.1.
+// Output: uflag[c * nwg + wg] (0 / 1), ucount[c] (number of unsafe workgroups of the column), lstar_out[c] (L*, for diagnostics).
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint NC = 16;
+#include "head_merge.glsl"
+layout(push_constant, std430) uniform PC {
+    uint64_t lst_id; uint64_t lst_val; uint64_t cand_sc; uint64_t xq; uint64_t xd; uint64_t kappa; uint64_t uflag; uint64_t ucount; uint64_t lstar_out;
+    uint nwg; uint k_guard;
+} pc;
+
+shared float sh_blk[64];
+shared uint sh_cnt[8];
+shared float sh_L;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col = gl_WorkGroupID.x;
+    const uint nwg = pc.nwg;
+    // ---- ||x'||
+    if (tid < 64u) {
+        RoU32 qp = RUE_PTR(RoU32, pc.xq, col * 2048u + tid * 32u);
+        RoF32 dp = RUE_PTR(RoF32, pc.xd, col * 256u + tid * 4u);
+        int sq = 0;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) { uint w = qp.v[i]; sq = dotPacked4x8AccSatEXT(int(w), int(w), sq); }
+        float d = dp.v[0];
+        precise float t = float(sq) * d;
+        precise float t2 = t * d;
+        sh_blk[tid] = t2;
+    }
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (tid < s) { precise float a = sh_blk[tid] + sh_blk[tid + s]; sh_blk[tid] = a; }
+        barrier();
+    }
+    precise float xn = sqrt(sh_blk[0]);
+    // ---- merge the candidate lists: the k_guard-th best
+    float mv[MG_PER]; uint mi[MG_PER];
+    RoU32 ids = RUE_PTR(RoU32, pc.lst_id, col * nwg * 20u * 4u);
+    RoF32 vals = RUE_PTR(RoF32, pc.lst_val, col * nwg * 20u * 4u);
+    [[unroll]] for (uint m = 0u; m < MG_PER; m++) {
+        uint e = tid + 256u * m;
+        if (e < nwg * 20u) { mv[m] = vals.v[e]; mi[m] = ids.v[e]; } else { mv[m] = MG_NEG_INF; mi[m] = MG_NO_ID; }
+        mv[m] = mg_canon(mv[m]);
+    }
+    head_merge_topk(mv, mi, pc.k_guard, nwg * 20u);
+    float L = mt_v[pc.k_guard - 1u];
+    // ---- unsafe workgroups
+    uint unsafe_n = 0u;
+    if (tid < nwg) {
+        RoF32 tp = RUE_PTR(RoF32, pc.cand_sc, ((col * nwg + tid) * NC + (NC - 1u)) * 4u);
+        RoF32 kp = RUE_PTR(RoF32, pc.kappa, tid * 4u);
+        float tau = tp.v[0];
+        precise float th = fma(kp.v[0], xn, tau);          // tau + kappa * xn, one rounding
+        bool unsafe = !isinf(tau) && !isnan(tau) && (th >= L);
+        RwU32 uf = RUE_PTR(RwU32, pc.uflag, (col * nwg + tid) * 4u);
+        uf.v[0] = unsafe ? 1u : 0u;
+        unsafe_n = unsafe ? 1u : 0u;
+    }
+    uint wsum = subgroupAdd(unsafe_n);
+    if (gl_SubgroupInvocationID == 0u) sh_cnt[gl_SubgroupID] = wsum;
+    barrier();
+    if (tid == 0u) {
+        uint tot = 0u;
+        for (uint w = 0u; w < 8u; w++) tot += sh_cnt[w];
+        RwU32 uc = RUE_PTR(RwU32, pc.ucount, col * 4u);
+        uc.v[0] = tot;
+        RwF32 lo = RUE_PTR(RwF32, pc.lstar_out, col * 4u);
+        lo.v[0] = L;
+    }
+}

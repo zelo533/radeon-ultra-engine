@@ -1,0 +1,104 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+// dfl_head: logits of a SHORTLIST of rows of the target's Q6_K output head for COLS (<= 8) activation columns (the rows 1..7 of the drafter block),
+// weights streamed once for all columns. Wave64, lane b = act32 block b (32 weights) of the 2048-wide row: the activation of the lane (8 q words, d, 2 half
+// sums per column) stays in registers for the whole kernel, so the per-row work is the weight decode + COLS x (8 dot4 + a few integer / float ops) and no LDS.
+//
+// Row layout ("lane layout", 1680 bytes = the size of a Q6_K row; built at load by DrafterGpu from the GGUF rows):
+//   ql  [64 blocks][16 B]: block weight t (0..31): byte t & 15, nibble (t >> 4)          (low 4 bits)
+//   qh  [64 blocks][ 8 B]: byte t & 7, bits 2 (t >> 3) .. +1                              (high 2 bits)
+//   sc  [64 blocks][ 2 x int8]: the scales of the two 16-weight halves (= the GGUF sc[16] of each super-block, in order)
+//   d   [8 super-blocks][f16]
+// weight (q6 - 32) * sc * d; act32 dot as the trunk's head: v = sc0 * (isum0 - 32 s0) + sc1 * (isum1 - 32 s1) (exact int), part = (d * dx) * float(v).
+// The row sum over the 64 lanes is a subgroupAdd per column (tree order, not the trunk's butterfly: logits equal to the trunk's head up to float rounding).
+// Output logits[c * rows + row] (float). A strip of `strip` consecutive rows per wave; grid x = workgroups of 4 waves.
+// spec 0: nothing (local size 256 fixed), 1: COLS, 2: RPW rows in flight per wave (divides the strip).
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 7;
+layout(constant_id = 2) const uint RPW = 2;
+layout(push_constant, std430) uniform PC {
+    uint64_t w;       // rows in lane layout
+    uint64_t xq;      // act32 of the COLS columns (column 0 = first drafter row used): q [c][2048], d [c][64], s [c][128]
+    uint64_t xd;
+    uint64_t xs;
+    RwF32 logits;     // [COLS][rows]
+    RoU32 ctl;        // word 11 = number of valid rows (static shortlist + the filled part of the recent ring); rows beyond it are not read and get -inf (0 = all valid)
+    uint rows;
+    uint strip;       // rows per wave
+} pc;
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;           // 0..63 (wave64)
+    const uint wave = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    uvec4 xw0[COLS], xw1[COLS];
+    float dx[COLS];
+    int sa[COLS], sb[COLS];
+    [[unroll]] for (uint c = 0u; c < COLS; c++) {
+        RoV4 qp = RUE_PTR(RoV4, pc.xq, c * 2048u + lane * 32u);
+        xw0[c] = qp.v[0];
+        xw1[c] = qp.v[1];
+        dx[c] = RUE_PTR(RoF32, pc.xd, c * 256u + lane * 4u).v[0];
+        RoI32 sp = RUE_PTR(RoI32, pc.xs, c * 512u + lane * 8u);
+        sa[c] = sp.v[0];
+        sb[c] = sp.v[1];
+    }
+    const uint r0 = wave * pc.strip;
+    const uint limit = (uint64_t(pc.ctl) != uint64_t(0)) ? min(pc.ctl.v[11], pc.rows) : pc.rows;
+    for (uint it = 0u; it < pc.strip; it += RPW) {
+        if (r0 + it >= limit) {   // wave-uniform: the rows of this group are beyond the valid part
+            [[unroll]] for (uint i = 0u; i < RPW; i++) {
+                const uint row = r0 + it + i;
+                if (lane < COLS && row < pc.rows) pc.logits.v[lane * pc.rows + row] = uintBitsToFloat(0xFF800000u);
+            }
+            continue;
+        }
+        uvec4 qlv[RPW];
+        uvec2 qhv[RPW];
+        uint scv[RPW], dwv[RPW];
+        [[unroll]] for (uint i = 0u; i < RPW; i++) {
+            const uint row = min(r0 + it + i, pc.rows - 1u);
+            const uint64_t rb = pc.w + uint64_t(row) * uint64_t(1680);
+            qlv[i] = RUE_PTR(RoV4, rb, lane * 16u).v[0];
+            qhv[i] = RUE_PTR(RoU32x2, rb, 1024u + lane * 8u).v[0];
+            scv[i] = uint(RUE_PTR(RoU16, rb, 1536u + lane * 2u).v[0]);
+            dwv[i] = uint(RUE_PTR(RoU16, rb, 1664u + (lane >> 3) * 2u).v[0]);
+        }
+        [[unroll]] for (uint i = 0u; i < RPW; i++) {
+            const uvec4 ql = qlv[i];
+            const uvec2 qh = qhv[i];
+            uint q6[8];
+            q6[0] = (ql.x & 0x0F0F0F0Fu) | (((qh.x) & 0x03030303u) << 4);
+            q6[1] = (ql.y & 0x0F0F0F0Fu) | (((qh.y) & 0x03030303u) << 4);
+            q6[2] = (ql.z & 0x0F0F0F0Fu) | (((qh.x >> 2) & 0x03030303u) << 4);
+            q6[3] = (ql.w & 0x0F0F0F0Fu) | (((qh.y >> 2) & 0x03030303u) << 4);
+            q6[4] = ((ql.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> 4) & 0x03030303u) << 4);
+            q6[5] = ((ql.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> 4) & 0x03030303u) << 4);
+            q6[6] = ((ql.z >> 4) & 0x0F0F0F0Fu) | (((qh.x >> 6) & 0x03030303u) << 4);
+            q6[7] = ((ql.w >> 4) & 0x0F0F0F0Fu) | (((qh.y >> 6) & 0x03030303u) << 4);
+            const int sc0 = bitfieldExtract(int(scv[i]), 0, 8), sc1 = bitfieldExtract(int(scv[i]), 8, 8);
+            const float dsb = unpackHalf2x16(dwv[i]).x;
+            float res = 0.0;
+            [[unroll]] for (uint c = 0u; c < COLS; c++) {
+                int i0 = dotPacked4x8AccSatEXT(int(q6[0]), int(xw0[c].x), 0);
+                i0 = dotPacked4x8AccSatEXT(int(q6[1]), int(xw0[c].y), i0);
+                i0 = dotPacked4x8AccSatEXT(int(q6[2]), int(xw0[c].z), i0);
+                i0 = dotPacked4x8AccSatEXT(int(q6[3]), int(xw0[c].w), i0);
+                int i1 = dotPacked4x8AccSatEXT(int(q6[4]), int(xw1[c].x), 0);
+                i1 = dotPacked4x8AccSatEXT(int(q6[5]), int(xw1[c].y), i1);
+                i1 = dotPacked4x8AccSatEXT(int(q6[6]), int(xw1[c].z), i1);
+                i1 = dotPacked4x8AccSatEXT(int(q6[7]), int(xw1[c].w), i1);
+                const int v = sc0 * (i0 - 32 * sa[c]) + sc1 * (i1 - 32 * sb[c]);
+                const float part = float(v) * (dsb * dx[c]);
+                const float tot = subgroupAdd(part);
+                if (lane == c) res = tot;
+            }
+            const uint row = r0 + it + i;
+            if (lane < COLS && row < pc.rows) pc.logits.v[lane * pc.rows + row] = (row < limit) ? res : uintBitsToFloat(0xFF800000u);
+        }
+    }
+}

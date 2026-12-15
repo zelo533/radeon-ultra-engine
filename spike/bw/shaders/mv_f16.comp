@@ -1,0 +1,61 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Single-column mat-vec with fp16 weights (row-major, 8 halves per 128-bit load) and an fp32 activation vector,
+// plain fp32 multiply-add after unpackHalf2x16. RPT: rows per lane group (macro).
+#ifndef RPT
+#define RPT 1
+#endif
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint LPR = 8;
+layout(constant_id = 3) const uint RED = 0;
+layout(push_constant) uniform PC { uint rows; uint nb; uint matDw; uint slot0; uint yoff; } pc;   // nb = K / 8 chunks
+layout(binding = 0, std430) readonly buffer W128 { uvec4 w128[]; };
+layout(binding = 1, std430) readonly buffer XF { vec4 xf[]; };
+layout(binding = 3, std430) readonly buffer IDX { uint idx[]; };
+layout(binding = 4, std430) writeonly buffer Y { float y[]; };
+shared float sh[gl_WorkGroupSize.x * RPT];
+float dot8h(uvec4 w, vec4 xa, vec4 xb) {
+    vec2 a = unpackHalf2x16(w.x), b = unpackHalf2x16(w.y), c = unpackHalf2x16(w.z), d = unpackHalf2x16(w.w);
+    return a.x * xa.x + a.y * xa.y + b.x * xa.z + b.y * xa.w + c.x * xb.x + c.y * xb.y + d.x * xb.z + d.y * xb.w;
+}
+void main() {
+    const uint WG = gl_WorkGroupSize.x;
+    const uint GROUPS = WG / LPR;
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid % LPR, grp = lid / LPR;
+    uint row0 = (gl_WorkGroupID.x * GROUPS + grp) * RPT;
+    uint mat128 = (idx[pc.slot0 + gl_WorkGroupID.y] * pc.matDw) >> 2;
+    uint nb = pc.nb, rows = pc.rows;
+    float acc[RPT];
+    for (uint r = 0; r < RPT; r++) acc[r] = 0.0;
+    for (uint c = lane; c < nb; c += LPR) {
+        vec4 xa = xf[2u * c], xb = xf[2u * c + 1u];
+        for (uint r = 0; r < RPT; r++) {
+            uint row = row0 + r;
+            if (row < rows) acc[r] += dot8h(w128[mat128 + row * nb + c], xa, xb);
+        }
+    }
+    if (RED != 1) {
+        for (uint r = 0; r < RPT; r++) {
+            float s = acc[r];
+            if (RED == 2) s = subgroupAdd(s);                       // only valid when LPR == subgroup size
+            else for (uint o = LPR / 2u; o > 0u; o >>= 1) s += subgroupShuffleXor(s, o);   // butterfly inside the row group
+            uint row = row0 + r;
+            if (lane == 0 && row < rows) y[pc.yoff + gl_WorkGroupID.y * rows + row] = s;
+        }
+    } else {
+        for (uint r = 0; r < RPT; r++) sh[lid * RPT + r] = acc[r];
+        barrier();
+        for (uint s = LPR / 2u; s > 0u; s >>= 1) {
+            if (lane < s) for (uint r = 0; r < RPT; r++) sh[lid * RPT + r] += sh[(lid + s) * RPT + r];
+            barrier();
+        }
+        if (lane == 0) for (uint r = 0; r < RPT; r++) {
+            uint row = row0 + r;
+            if (row < rows) y[pc.yoff + gl_WorkGroupID.y * rows + row] = sh[lid * RPT + r];
+        }
+    }
+}

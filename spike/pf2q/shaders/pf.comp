@@ -1,0 +1,110 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Read-only prefetch stream. A persistent dispatch: workgroup w takes chunks w, w+W, ... of the stream. Before touching the chunk that
+// ends at stream position e it waits until the consumer's published position is at least e - lead (bounded polling, give-ups are
+// counted; lead 0 = free running). GRAN = bytes between two touches (16 = every byte is read with 16-byte loads).
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint GRAN = 128;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WV { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WU { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32C { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32R { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) coherent buffer U64C { uint64_t v[]; };
+layout(push_constant) uniform PC {
+    uint64_t base;     // start of the stream's weights (position 0 of a token)
+    uint64_t prog;     // consumer's published position (u64 at +0)
+    uint64_t tab;      // optional table of (chunk byte offset in a token, trigger offset) pairs (a selective stream); 0 = the whole token in order
+    uint64_t sink;     // [0] unused, [1] give-ups, [3] polls, [4] waits entered, [5] give-ups at the poll limit, [8 + ...] checksums
+    uint chunk;        // bytes per chunk
+    uint nchunks;      // chunks in the whole stream (all tokens)
+    uint tokbytes;     // bytes of one token's stream; chunks wrap
+    uint lead;         // bytes ahead of the consumer, 0 = free running
+    uint maxpoll;      // polls before a chunk gives up waiting
+    uint zero;         // 0 at run time
+    uint ntab;         // entries of the table
+    uint skip;         // 0 = off; else a chunk is skipped when the consumer's position + (skip - 1) bytes has already reached the chunk (the stream is behind)
+} pc;
+shared uint s_z;
+shared uint s_skip;
+void main() {
+    const uint wg = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, nwg = gl_NumWorkGroups.x;
+    U32C sk = U32C(pc.sink);
+    U64C pg = U64C(pc.prog);
+    uint acc = 0u;
+    for (uint c = wg; c < pc.nchunks; c += nwg) {
+        uint z = 0u, skp = 0u;
+        uint64_t tokoff, spos; int64_t trig = 0;
+        if (pc.ntab != 0u) {
+            uint k = c % pc.ntab;
+            tokoff = uint64_t(U32R(pc.tab).v[2u * k]);
+            spos = uint64_t(c / pc.ntab) * uint64_t(pc.tokbytes) + tokoff;
+            trig = int64_t(c / pc.ntab) * int64_t(pc.tokbytes) + int64_t(int(U32R(pc.tab).v[2u * k + 1u]));
+        } else {
+            spos = uint64_t(c) * uint64_t(pc.chunk);
+            tokoff = spos % uint64_t(pc.tokbytes);
+        }
+        if (pc.lead != 0u) {
+            uint64_t endpos = spos + uint64_t(pc.chunk);
+            // with a table the entry names the consumer position at which the chunk may be fetched; without, `lead` bytes ahead of the consumer
+            int64_t needs = pc.ntab != 0u ? trig : int64_t(endpos) - int64_t(pc.lead);
+            if (needs > 0l) {          // uniform over the workgroup
+                uint64_t need = uint64_t(needs);
+                if (tid == 0u) {
+                    uint polls = 0u;
+                    uint64_t p = pg.v[0];
+                    if (p < need) atomicAdd(sk.v[4], 1u);                // waits entered
+                    while (p < need) {
+                        if (++polls >= pc.maxpoll || sk.v[1] > 64u) { atomicAdd(sk.v[1], 1u); if (polls >= pc.maxpoll) atomicAdd(sk.v[5], 1u); break; }
+                        for (uint k = 0u; k < 24u; k++) acc = acc * 1664525u + 1013904223u;   // back-off
+                        p = pg.v[0];
+                    }
+                    if (polls != 0u) atomicAdd(sk.v[3], polls);          // total polls
+                    s_z = uint(p & uint64_t(pc.zero));
+                    s_skip = (pc.skip != 0u && p + uint64_t(pc.skip - 1u) >= spos) ? 1u : 0u;
+                }
+                barrier();
+                z = s_z;      // the loads below depend on the polled value, so they cannot be hoisted above the poll
+                skp = s_skip;
+            }
+        }
+        uint64_t a = pc.base + tokoff;
+        if (skp != 0u) {
+            if (tid == 0u) atomicAdd(sk.v[6], 1u);          // chunks skipped
+        } else if (GRAN == 16u) {
+            WV V = WV(a);
+            uint nv = pc.chunk / 16u;
+            for (uint i = tid + z; i < nv; i += 2048u) {
+                uvec4 v0 = V.v[i];
+                uvec4 v1 = i + 256u < nv ? V.v[i + 256u] : uvec4(0);
+                uvec4 v2 = i + 512u < nv ? V.v[i + 512u] : uvec4(0);
+                uvec4 v3 = i + 768u < nv ? V.v[i + 768u] : uvec4(0);
+                uvec4 v4 = i + 1024u < nv ? V.v[i + 1024u] : uvec4(0);
+                uvec4 v5 = i + 1280u < nv ? V.v[i + 1280u] : uvec4(0);
+                uvec4 v6 = i + 1536u < nv ? V.v[i + 1536u] : uvec4(0);
+                uvec4 v7 = i + 1792u < nv ? V.v[i + 1792u] : uvec4(0);
+                uvec4 t = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
+                acc += t.x ^ t.y ^ t.z ^ t.w;
+            }
+        } else {
+            WU U = WU(a);
+            uint n = pc.chunk / GRAN;
+            const uint step = GRAN / 4u;
+            for (uint i = tid + z; i < n; i += 2048u) {
+                uint u0 = U.v[i * step];
+                uint u1 = i + 256u < n ? U.v[(i + 256u) * step] : 0u;
+                uint u2 = i + 512u < n ? U.v[(i + 512u) * step] : 0u;
+                uint u3 = i + 768u < n ? U.v[(i + 768u) * step] : 0u;
+                uint u4 = i + 1024u < n ? U.v[(i + 1024u) * step] : 0u;
+                uint u5 = i + 1280u < n ? U.v[(i + 1280u) * step] : 0u;
+                uint u6 = i + 1536u < n ? U.v[(i + 1536u) * step] : 0u;
+                uint u7 = i + 1792u < n ? U.v[(i + 1792u) * step] : 0u;
+                acc += u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ u5 ^ u6 ^ u7;
+            }
+        }
+        barrier();
+    }
+    if (acc == 0x7fffffffu) sk.v[0] = acc;       // keeps the loads alive without a store per chunk
+    sk.v[8u + wg * 256u + tid] = acc;
+}

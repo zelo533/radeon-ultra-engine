@@ -1,0 +1,60 @@
+#version 450
+// hc_norm: the per-stream RMS normalisation of a hyper-connection read as a stand-alone kernel (docs/DESIGN.md M3 "separate
+// norm dispatch", and the float-activation front of the final mixer). One wave per (stream, half, column): grid (8, COLS) (stream = x >> 1, half = x & 1).
+//   rinv[c][s]  = 1 / sqrt(mean(R[c][s]^2) + eps)
+//   xn          = (R * rinv) * gamma              (same code as the prologue of hc_down => identical words)
+// Outputs (selected by specialisation constants):
+//   OUT_ACT = 1: act32 of xn: xq int8 [COLS][8192], xd float [COLS][256], xs int32 [COLS][512] (half-block sums)
+//   OUT_XN  = 1: xn as float [COLS][8192], rounded to bf16 when RNDBF = 1 (what llama.cpp feeds a BF16 mat-vec)
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x = 32) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint OUT_ACT = 1;
+layout(constant_id = 3) const uint OUT_XN = 0;
+layout(constant_id = 4) const uint RNDBF = 0;
+layout(push_constant, std430) uniform PC {
+    RoF4 R;         // [COLS][4][2048]
+    RoF4 gamma;     // [8192]
+    RwF32 rinv;     // [COLS][4]
+    RwV4 xq;        // int8 [COLS][8192]   (OUT_ACT)
+    RwF32 xd;       // [COLS][256]         (OUT_ACT)
+    RwI32 xs;       // [COLS][512]         (OUT_ACT)
+    RwF32 xn;       // [COLS][8192]        (OUT_XN)
+    uint pad;
+} pc;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint s = gl_WorkGroupID.x >> 1u, hh = gl_WorkGroupID.x & 1u, c = gl_WorkGroupID.y;
+    const uint blk = hh * 32u + lane;                       // the lane's block inside the stream
+    vec4 xo[8], xt[8], go[8], xn[8];
+    float scale;
+    hc_half_load(RUE_PTR(RoF4, pc.R, ((c * 4u + s) * 2048u + blk * 32u) * 4u), RUE_PTR(RoF4, pc.R, ((c * 4u + s) * 2048u + ((1u - hh) * 32u + lane) * 32u) * 4u),
+                 RUE_PTR(RoF4, pc.gamma, (s * 2048u + blk * 32u) * 4u), xo, xt, go);
+    hc_half_norm(xo, xt, go, hh, xn, scale);
+    if (lane == 0u && hh == 0u) pc.rinv.v[c * 4u + s] = scale;
+    const uint gb = (c * 4u + s) * 64u + blk;               // flat act32 block index
+    if (OUT_ACT != 0u) {
+        uvec4 qw[2];
+        float d;
+        ivec2 sums;
+        hc_block_quantise(xn, qw, d, sums);
+        RwV4 qo = RUE_PTR(RwV4, pc.xq, gb * 32u);
+        qo.v[0] = qw[0];
+        qo.v[1] = qw[1];
+        pc.xd.v[gb] = d;
+        RwI32 so = RUE_PTR(RwI32, pc.xs, gb * 8u);
+        so.v[0] = sums.x; so.v[1] = sums.y;
+    }
+    if (OUT_XN != 0u) {
+        RwF32 xo2 = RUE_PTR(RwF32, pc.xn, gb * 128u);
+        [[unroll]] for (uint j = 0; j < 8u; ++j) {
+            vec4 v = xn[j];
+            if (RNDBF != 0u) v = vec4(hc_round_bf16(v.x), hc_round_bf16(v.y), hc_round_bf16(v.z), hc_round_bf16(v.w));
+            xo2.v[4u * j + 0u] = v.x; xo2.v[4u * j + 1u] = v.y; xo2.v[4u * j + 2u] = v.z; xo2.v[4u * j + 3u] = v.w;
+        }
+    }
+}

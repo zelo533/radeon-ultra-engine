@@ -1,0 +1,37 @@
+#version 460
+// pf_mm_hcfin: finisher of the split-K hc_down GEMM (pf_mm, OUT 0, rows 260, K = 8192 split into nsplit slices).
+//   lo_raw[t][j] = (((P0 + P1) + P2) + P3 ...)  fixed order over the nsplit partial sums (push constant, at most 16) P_z[t][j]     (j = 0..259; rows 256..259 = inject)
+//   lo[t][k]     = silu(lo_raw[t][k] / 4), k = 0..255, as act32 (q [T][256], d [T][8], s [T][16]): the K = 256 activation of the hc_up GEMM
+// Grid: one workgroup (one wave, required subgroup size 32 or 64) per token.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+layout(local_size_x_id = 0) in;               // = the subgroup size
+layout(push_constant, std430) uniform PC {
+    uint64_t part;    // float [nsplit][T][ldp]
+    uint64_t lo_raw;  // float [T][ldr]
+    uint64_t oq, od, os;
+    uint T, ldp, ldr, nsplit;     // nsplit <= 16
+} pc;
+float sum_split(uint t, uint j) {
+    float s = RUE_PTR(RoF32, pc.part, (t * pc.ldp + j) * 4u).v[0];
+    for (uint z = 1u; z < min(pc.nsplit, 16u); z++) s += RUE_PTR(RoF32, pc.part, ((z * pc.T + t) * pc.ldp + j) * 4u).v[0];
+    return s;
+}
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint WV = gl_WorkGroupSize.x;
+    for (uint j = lane; j < 260u; j += WV) RUE_PTR(RwF32, pc.lo_raw, (t * pc.ldr + j) * 4u).v[0] = sum_split(t, j);
+    const uint NB = WV / 32u;
+    for (uint c = 0u; c < 8u / NB; c++) {
+        const uint blk = c * NB + (lane >> 5);
+        const uint j = blk * 32u + (lane & 31u);
+        float s = sum_split(t, j) * 0.25;
+        float v = s / (1.0 + exp(-s));
+        Act32Out o = act32_block(v);
+        act32_store(o, pc.oq, pc.od, pc.os, t * 8u + blk);
+    }
+}

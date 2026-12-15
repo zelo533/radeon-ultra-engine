@@ -1,0 +1,153 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+#include "attn_rope.glsl"
+
+// attn_prep: the per-token preparation of one attention (QSA) layer for COLS consecutive tokens (docs/MODEL.md 4.7, DESIGN.md 5.3
+// Q4 prologue + review F6.2, DESIGN-windows 0.1):
+//   q head h:   qn = RoPE( rms(q_h) * attn_q_norm )       (rms: x * 1/sqrt(mean(x^2) + 1e-6); RoPE on dims 0..63, pairs (i, i+32),
+//                                                        base 1e7, angle p * 1e7^(-i/32), position p = pos0 + c)
+//   kv head g:  K cell = RoPE( rms(k_g) * attn_k_norm ) as f16 at cache row p;  V cell = f16(v_g)
+//   index key:  ring[p mod 37] = f16(raw key);  when p mod 4 == 3 the block b = p/4 is complete: its pooled key
+//               = RoPE_{4b}( rms( mean_{j<4} ring[4b+j] ) * indexer.k_norm ) as f16 in pooled[b]   (the mean of the F16-rounded raw keys)
+// The K/V cells and the pooled key are written HERE, one dispatch before attn_part / idx_score read them: no workgroup of the
+// attention dispatches reads something another workgroup of the same dispatch wrote (F6.1, F6.2). The ring is indexed by absolute
+// position (37 = history 4 + 33 window rows), never shifted. Workgroup x: 0..15 q heads, 16..17 kv heads, 18 the index-key work
+// (all columns, in one workgroup, because pooling a block needs the keys of the previous columns); y = column (unused for x = 18).
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 1;
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer CoU16 { uint16_t v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RoF32 qraw;      // [COLS][16][512]  per head: q (256) then gate (256)
+    RoF32 kraw;      // [COLS][512]
+    RoF32 vraw;      // [COLS][512]
+    RoF32 ikraw;     // [COLS][128]
+    RoF32 qnw;       // attn_q_norm [256]
+    RoF32 knw;       // attn_k_norm [256]
+    RoF32 iknw;      // indexer.k_norm [128]
+    RwF32 qn;        // out [COLS][16][256]
+    CoU16 kc;        // K cache  f16 [pos][2][256]
+    CoU16 vc;        // V cache
+    CoU16 ikring;    // [37][128] f16
+    CoU16 pooled;    // [nblocks][128] f16
+    RwF32 qdbg;      // [COLS][16][256] normalised, before RoPE (0 = skip)
+    RwF32 kdbg;      // [COLS][2][256]
+    RwF32 pdbg;      // [COLS][128] pooled key (float) of the block completed by column c (0 = skip)
+    uint pos0;
+    uint pad0;
+} pc;
+
+shared float sh_y[256];
+shared float sh_w[8];
+
+uint16_t f16bits(float x) { return float16BitsToUint16(float16_t(x)); }
+float f16val(uint16_t b) { return float(uint16BitsToFloat16(b)); }
+
+// rms-normalise 256 values held one per thread; every thread returns its normalised value times gamma
+float rms256(float v, float gamma) {
+    const uint tid = gl_LocalInvocationID.x;
+    precise float sq = subgroupAdd(v * v);
+    if ((tid & 31u) == 0u) sh_w[tid >> 5] = sq;
+    barrier();
+    precise float tot = sh_w[0];
+    for (uint i = 1; i < 8u; i++) tot += sh_w[i];
+    precise float mean = tot / 256.0;
+    precise float sc = 1.0 / sqrt(mean + 1e-6);
+    barrier();
+    return v * sc * gamma;
+}
+
+// RoPE of one head of 256 values (first 64 dims rotate), thread t holds dim t; returns the rotated value of dim t
+float rope256(float y, uint p) {
+    const uint t = gl_LocalInvocationID.x;
+    sh_y[t] = y;
+    barrier();
+    float o = y;
+    if (t < 64u) {
+        uint i = t & 31u;
+        float c, s;
+        rope_cs(p, i, c, s);
+        float x0 = sh_y[i], x1 = sh_y[i + 32u];
+        precise float a = x0 * c;
+        precise float b = x1 * c;
+        o = t < 32u ? fma(-x1, s, a) : fma(x0, s, b);
+    }
+    barrier();
+    return o;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint item = gl_WorkGroupID.x;
+    if (item < 18u) {
+        const uint c = gl_WorkGroupID.y;
+        const uint p = pc.pos0 + c;
+        if (item < 16u) {
+            const uint h = item;
+            float x = pc.qraw.v[(c * 16u + h) * 512u + t];
+            float y = rms256(x, pc.qnw.v[t]);
+            if (uint64_t(pc.qdbg) != 0ul) pc.qdbg.v[(c * 16u + h) * 256u + t] = y;
+            float o = rope256(y, p);
+            pc.qn.v[(c * 16u + h) * 256u + t] = o;
+        } else {
+            const uint g = item - 16u;
+            float x = pc.kraw.v[c * 512u + g * 256u + t];
+            float y = rms256(x, pc.knw.v[t]);
+            if (uint64_t(pc.kdbg) != 0ul) pc.kdbg.v[(c * 2u + g) * 256u + t] = y;
+            float o = rope256(y, p);
+            pc.kc.v[p * 512u + g * 256u + t] = f16bits(o);
+            pc.vc.v[p * 512u + g * 256u + t] = f16bits(pc.vraw.v[c * 512u + g * 256u + t]);
+        }
+        return;
+    }
+    if (gl_WorkGroupID.y != 0u) return;
+    // ---- index keys: ring writes of all columns, then pooling of the blocks they complete ----
+    if (t < 128u) {
+        for (uint c = 0; c < COLS; c++) pc.ikring.v[((pc.pos0 + c) % 37u) * 128u + t] = f16bits(pc.ikraw.v[c * 128u + t]);
+    }
+    memoryBarrierBuffer();
+    barrier();
+    for (uint c = 0; c < COLS; c++) {
+        const uint p = pc.pos0 + c;
+        if ((p & 3u) != 3u) continue;                      // uniform
+        const uint b = p >> 2;
+        float mean = 0.0;
+        if (t < 128u) {
+            precise float x0 = f16val(pc.ikring.v[((4u * b) % 37u) * 128u + t]);
+            precise float x1 = f16val(pc.ikring.v[((4u * b + 1u) % 37u) * 128u + t]);
+            precise float x2 = f16val(pc.ikring.v[((4u * b + 2u) % 37u) * 128u + t]);
+            precise float x3 = f16val(pc.ikring.v[((4u * b + 3u) % 37u) * 128u + t]);
+            mean = ((x0 + x1) + x2) + x3;
+            mean = mean * 0.25;
+        }
+        precise float sq = subgroupAdd(mean * mean);
+        if ((t & 31u) == 0u) sh_w[t >> 5] = sq;
+        barrier();
+        precise float tot = ((sh_w[0] + sh_w[1]) + sh_w[2]) + sh_w[3];     // threads 128..255 add 0
+        precise float sc = 1.0 / sqrt(tot / 128.0 + 1e-6);
+        barrier();
+        float y = mean * sc * (t < 128u ? pc.iknw.v[t] : 0.0);
+        sh_y[t] = y;
+        barrier();
+        if (t < 128u) {
+            float o = y;
+            if (t < 64u) {
+                uint i = t & 31u;
+                float cs, sn;
+                rope_cs(4u * b, i, cs, sn);
+                float x0 = sh_y[i], x1 = sh_y[i + 32u];
+                precise float a = x0 * cs;
+                precise float bb = x1 * cs;
+                o = t < 32u ? fma(-x1, sn, a) : fma(x0, sn, bb);
+            }
+            pc.pooled.v[b * 128u + t] = f16bits(o);
+            if (uint64_t(pc.pdbg) != 0ul) pc.pdbg.v[c * 128u + t] = o;
+        }
+        barrier();
+    }
+}

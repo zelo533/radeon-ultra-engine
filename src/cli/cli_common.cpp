@@ -1,0 +1,109 @@
+#include "cli/cli_common.hpp"
+
+#include <sys/stat.h>
+
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+
+namespace rue::cli {
+
+const char* const kEngineHelp =
+    "  --backend ref|gpu      the engine (required); ref = CPU reference, 5-11 tokens/s\n"
+    "  --model FILE           weights GGUF (default $RUE_MODEL)\n"
+    "  --ngram FILE           n-gram table GGUF (default $RUE_NGRAM)\n"
+    "  --ctx N                context window in tokens (default 65536)\n"
+    "  --threads N            host threads (ref: default $RUE_REF_THREADS or 16)\n"
+    "  --ref-mode ggml|float  arithmetic of the CPU reference (default ggml)\n"
+    "  --draft MODE           drafting of the GPU engine: none (default), mtp, dflash2, copy, auto (auto = MTP in thinking text, DFlash2 in the answer, copy on long\n"
+    "                         matches; it drafts only with a verification window)\n"
+    "  --drafter FILE         the DFlash2 drafter GGUF (default $RUE_DRAFTER, else $RUE_DRAFTER_DIR/Qwen4-35B-A3B-DFlash2-Q8_0.gguf; auto works without it, with MTP only)\n";
+
+Args::Args(int argc, char** argv, int from, const std::set<std::string>& value_opts, const std::set<std::string>& flag_opts) {
+  for (int i = from; i < argc; ++i) {
+    std::string s = argv[i];
+    if (s.size() > 1 && s[0] == '-' && !(s.size() > 1 && (std::isdigit(static_cast<unsigned char>(s[1])) || s[1] == '.'))) {
+      std::string key = s.size() > 2 && s[1] == '-' ? s.substr(2) : s.substr(1);
+      std::string val;
+      bool inline_val = false;
+      size_t eq = key.find('=');
+      if (eq != std::string::npos && s[1] == '-') {
+        val = key.substr(eq + 1);
+        key = key.substr(0, eq);
+        inline_val = true;
+      }
+      if (flag_opts.count(key)) {
+        if (inline_val) throw UsageError(strf("option --%s takes no value", key.c_str()));
+        opt_[key] = "1";
+      } else if (value_opts.count(key)) {
+        if (!inline_val) {
+          if (i + 1 >= argc) throw UsageError(strf("option %s needs a value", s.c_str()));
+          val = argv[++i];
+        }
+        opt_[key] = val;
+      } else {
+        throw UsageError(strf("unknown option %s (try: rue help)", s.c_str()));
+      }
+    } else {
+      pos_.push_back(s);
+    }
+  }
+}
+
+std::string Args::str(const std::string& k, const std::string& d) const {
+  auto it = opt_.find(k);
+  return it == opt_.end() ? d : it->second;
+}
+long Args::integer(const std::string& k, long d) const {
+  auto it = opt_.find(k);
+  if (it == opt_.end()) return d;
+  char* end = nullptr;
+  errno = 0;
+  long v = std::strtol(it->second.c_str(), &end, 10);
+  if (errno || end == it->second.c_str() || *end) throw UsageError(strf("option --%s: '%s' is not an integer", k.c_str(), it->second.c_str()));
+  return v;
+}
+double Args::real(const std::string& k, double d) const {
+  auto it = opt_.find(k);
+  if (it == opt_.end()) return d;
+  char* end = nullptr;
+  double v = std::strtod(it->second.c_str(), &end);
+  if (end == it->second.c_str() || *end) throw UsageError(strf("option --%s: '%s' is not a number", k.c_str(), it->second.c_str()));
+  return v;
+}
+
+static void need_file(const std::string& path, const char* what) {
+  struct stat st {};
+  if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) throw UsageError(strf("%s '%s' does not exist or is not a file", what, path.c_str()));
+}
+
+EngineSetup engine_setup(const Args& a) {
+  EngineSetup s;
+  s.backend = a.str("backend");
+  if (s.backend.empty()) throw UsageError("--backend ref|gpu is required");
+  if (s.backend != "ref" && s.backend != "gpu") throw UsageError(strf("unknown backend '%s' (ref or gpu)", s.backend.c_str()));
+  engine::EngineOptions& o = s.options;
+  o.model = a.str("model", env_str("RUE_MODEL"));
+  o.ngram = a.str("ngram", env_str("RUE_NGRAM"));
+  if (o.model.empty()) throw UsageError("no model file: give --model or set RUE_MODEL");
+  if (o.ngram.empty()) throw UsageError("no n-gram file: give --ngram or set RUE_NGRAM");
+  need_file(o.model, "model file");
+  need_file(o.ngram, "n-gram file");
+  long ctx = a.integer("ctx", o.context);
+  if (ctx < 16 || ctx > (1l << 24)) throw UsageError("--ctx must be between 16 and 16777216");
+  o.context = static_cast<int>(ctx);
+  long th = a.integer("threads", 0);
+  if (th < 0 || th > 1024) throw UsageError("--threads out of range");
+  o.threads = static_cast<int>(th);
+  o.ref_mode = a.str("ref-mode", "ggml");
+  if (o.ref_mode != "ggml" && o.ref_mode != "float") throw UsageError("--ref-mode must be ggml or float");
+  o.draft = a.str("draft", "none");
+  o.drafter = a.str("drafter", env_str("RUE_DRAFTER"));
+  return s;
+}
+
+std::unique_ptr<engine::Engine> make_engine(const EngineSetup& s) {
+  return s.backend == "ref" ? engine::make_ref_engine(s.options) : engine::make_gpu_engine(s.options);
+}
+
+}  // namespace rue::cli

@@ -1,0 +1,42 @@
+# tools/box.conf.example: settings of tools/box, the remote build and test helper.
+#
+# Copy this file to tools/box.conf (ignored by git) and edit it. tools/box reads, in this order, the first file that exists:
+#   $BOX_CONF, tools/box.conf, ~/.config/rue/box.conf
+# The file is sourced by bash. "The box" is the machine with the graphics card; you reach it over ssh and it needs bash, tar,
+# and a way to run commands in an environment with the build tools (cmake, ninja, gcc, glslc, Vulkan headers) and access to the
+# card (a container, or the host itself).
+#
+# Paths on the box are relative to the remote home directory, or absolute when they start with a slash.
+
+# --- required ---------------------------------------------------------------------------------------------------------
+# Command that runs its last argument as a shell command on the box (word-split, so options are allowed).
+BOX_SSH='ssh -o ServerAliveInterval=15 user@build-host'
+# Lab directory on the box. Each developer KEY gets <lab>/dev/KEY/{src,build,runs}.
+BOX_LAB='rue-lab'
+# The model: the weights shard (first of two) and the n-gram table shard (second), as GGUF files on the box.
+# They are only read, never written. Public sources and licences: README.md.
+BOX_MODEL='models/<weights shard>-00001-of-00002.gguf'
+BOX_NGRAM='models/<n-gram table shard>-00002-of-00002.gguf'
+
+# --- optional (the values shown are the defaults) -------------------------------------------------------------------------
+# A built llama.cpp tree (build/ inside it), used as the read-only reference and oracle (RUE_LLAMACPP). Relative to the lab.
+#BOX_LLAMACPP='llamacpp/src'
+# Directory with the DFlash2 drafter GGUF files (RUE_DRAFTER_DIR). Relative to the lab.
+#BOX_DRAFTER_DIR='drafter'
+# Directory with oracle fixtures and tools (RUE_ORACLE, tools/oracle/README.md). Relative to the lab.
+#BOX_ORACLE='oracle'
+# Script (relative to the lab) that runs its arguments in the build environment: `<wrapper> env VAR=value command ...`.
+# A container launcher with the graphics card passed through, or a one-line `exec "$@"` when the host itself has the tools.
+#BOX_ENV_WRAPPER='bin/rue-env'
+# sysfs directory of the card, sampled once per second during `tools/box gpu` jobs (clocks, power, temperature, memory).
+#BOX_CARD_SYSFS='/sys/class/drm/card0/device'
+
+# --- optional: a job queue in front of the card ----------------------------------------------------------------------------
+# If several people share the card, put a queue in front of it. `tools/box gpu` runs
+#   $BOX_GPU_SUBMIT --name NAME --dir DIR -- bash SCRIPT
+# on the box and expects the queue to run SCRIPT when the card is free. Unset: gpu jobs start at once, like `tools/box run`.
+#BOX_GPU_SUBMIT='/path/on/box/queue-tool submit --gpu'
+# Remote command whose first line and the lines with "queued" or "running" are printed while a gpu job waits.
+#BOX_QUEUE_STATUS='/path/on/box/queue-tool status'
+# Remote command printed by `tools/box status` (default: uptime and memory).
+#BOX_STATUS_CMD='uptime; free -g | sed -n 2p'

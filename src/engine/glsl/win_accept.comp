@@ -1,0 +1,52 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "rue_bda.glsl"
+// win_accept: the accept walk of a verification window (docs/DESIGN-windows.md 5.1, src/engine/round.hpp), the last stage of the window plan. One workgroup.
+//   token_r = the model's own (greedy or keyed-sampled) token after row r, word 0 of column r of the head's result (48 words per column);
+//   draft_r = the token of row r of the step buffer slot (row 0 is the anchor), r = 1 .. W-1.
+//   n_acc   = the largest n <= W - 1 with token_r == draft_{r+1} for every r < n;   m = n_acc + 1 rows are committed.
+//   A row whose head could not decide its token (result flags bit 2, the K-list head) ends the walk BEFORE it: m = the index u of the first such row,
+//   which is 0 when row 0 itself is undecided (the verifier then takes the exact slow path for that row); the rows 0 .. u - 1 are exactly what they would have been.
+// Record written to `out` (host-visible, the verifier reads it after the fence; the draft block of the MTP plan can read it on the card):
+//   out[0] = m,  out[1] = flags (bit 0: some column of the head produced no candidate, bit 1: some column ran the guard's fallback),
+//   out[2 + r] = token_r for r = 0 .. W - 1 (every row, also the rejected ones: they are the model's tokens given the drafts and useful for statistics),
+//   out[2 + W] .. : the logit bits of the rows (word 1 of the head's result), r = 0 .. W - 1.
+layout(local_size_x = 32) in;
+layout(constant_id = 1) const uint W = 1;
+layout(push_constant, std430) uniform PC {
+    RoU32 result;      // head result, 48 words per column
+    RoU32 step;        // step buffer slot (rows of `row_stride` bytes, token at +token_off)
+    RwU32 out_;
+    uint row_stride, token_off, pad0, pad1;
+} pc;
+
+// The W rows are read by W lanes at once (one round trip of memory latency instead of W): lane r holds token_r, draft_{r+1}, the logit bits and the flags of row r;
+// the first mismatch is the lowest set bit of the ballot of the lanes whose token differs from the next draft (W <= 8 <= 32 lanes).
+void main() {
+    const uint r = gl_LocalInvocationID.x;
+    const bool live = r < W;
+    uint tok = 0u, lg = 0u, f = 0u, draft = 0u;
+    if (live) {
+        tok = pc.result.v[r * 48u];
+        lg = pc.result.v[r * 48u + 1u];
+        f = pc.result.v[r * 48u + 2u];
+        if (r + 1u < W) draft = RUE_PTR(RoU32, pc.step, (r + 1u) * pc.row_stride + pc.token_off).v[0];
+    }
+    const bool undec = live && (f & 4u) != 0u;
+    const bool miss = live && !undec && (r + 1u < W) && tok != draft;
+    const uint missb = subgroupBallot(miss).x;
+    const uint undb = subgroupBallot(undec).x;
+    const uint m_miss = missb == 0u ? W : uint(findLSB(missb)) + 1u;     // rows accepted + 1
+    const uint m = undb == 0u ? m_miss : min(m_miss, uint(findLSB(undb)));
+    const uint f1 = subgroupBallot(live && (f & 1u) != 0u).x, f2 = subgroupBallot(live && (f & 2u) != 0u).x;
+    if (live) {
+        pc.out_.v[2u + r] = tok;
+        pc.out_.v[2u + W + r] = lg;
+    }
+    if (r == 0u) {
+        pc.out_.v[0] = m;
+        pc.out_.v[1] = (f1 != 0u ? 1u : 0u) | (f2 != 0u ? 2u : 0u) | (undb != 0u ? 4u : 0u);
+    }
+}

@@ -1,0 +1,199 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+#include "dfl_common.glsl"
+// dfl_attn: block attention of the DFlash2 drafter, partial softmax per chunk of the K/V ring + the 8 provisional rows of the block.
+//
+// One kv head g (grid y) serves 8 query heads x 8 block rows = 64 queries (qi = row * 8 + head % 8). Workgroup x < NRC = 2048 / (32 * NSUB): a chunk of
+// 32 * NSUB ring slots (sub-chunks of 32 keys, running online softmax in registers); x == NRC: the block's own keys (rows 0..7, causal: row r sees keys j <= r).
+// The prologue (every workgroup) prepares its own queries: rms_128 norm * q_norm, RoPE at pos + row (wave w = row w); the block workgroup also K of the 8 rows
+// (norm * k_norm, RoPE, f16 rounding) and V (f16 rounding): no separate prep stage. K and V of the ring are f16 (what dfl_kvwrite and llama.cpp's cache hold).
+// Window: a query at position pos + r sees positions p with pos + r - p < 2048 (p >= 0); ring slot s holds the newest position p <= pos - 1 with p mod 2048 == s.
+// Output: partials [g][chunk][qi][132] floats = o[128] (unnormalised), m, l, 2 pad; an empty chunk writes m = -inf, l = 0 only. dfl_attn_merge combines them.
+// pos is word 9 of the control block. Scores = dot(q f32, k f16->f32) * 1/sqrt(128) (ggml's order: dot, then scale). LDS rows are 33 vec4 (132 floats) so that
+// the b128 reads of 8 lanes with consecutive queries hit all 32 banks.
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint NSUB = 2;
+layout(push_constant, std430) uniform PC {
+    RoF32 qraw;      // [8 rows][qstride] (16 heads x 128)
+    RoF32 kraw;      // [8 rows][kvstride] (2 heads x 128)
+    RoF32 vraw;
+    RoF32 qnw;       // [128]
+    RoF32 knw;       // [128]
+    RoU16 kring;     // this layer's ring [2048][2][128] f16
+    RoU16 vring;
+    RwF32 part;
+    RoU32 ctl;
+    uint qstride;
+    uint kvstride;
+    uint pad0, pad1;
+} pc;
+const uint CH = 32u;
+const uint RING = 2048u;
+const float KQS = 0.08838834764831845;
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+const uint NRC = RING / (CH * NSUB);
+
+shared vec4 qs4[64u * 33u];   // queries [64][132]
+shared vec4 ks4[CH * 33u];    // keys, later the values, of the sub-chunk [32][132]
+shared float sc[64u * 33u];   // scores [64][33]
+
+float f16r(float x) { return float(float16_t(x)); }
+
+void store_cells(uvec4 w0, uvec4 w1, uint tid) {
+    const uint kk = tid >> 3, pp = tid & 7u;
+    const uint o = kk * 33u + pp * 4u;
+    ks4[o] = vec4(unpackHalf2x16(w0.x), unpackHalf2x16(w0.y));
+    ks4[o + 1u] = vec4(unpackHalf2x16(w0.z), unpackHalf2x16(w0.w));
+    ks4[o + 2u] = vec4(unpackHalf2x16(w1.x), unpackHalf2x16(w1.y));
+    ks4[o + 3u] = vec4(unpackHalf2x16(w1.z), unpackHalf2x16(w1.w));
+}
+
+void main() {
+    const uint g = gl_WorkGroupID.y, c = gl_WorkGroupID.x;
+    const bool blockwg = (c == NRC);
+    const uint pos = pc.ctl.v[9];
+    const uint tid = gl_LocalInvocationID.x, lane = tid & 31u, wave = tid >> 5;
+    const uint qi = tid & 63u, kg = tid >> 6;
+    const uint pbase = (((g * (NRC + 1u) + c) * 64u) + qi) * 132u;
+    if (!blockwg && (pos == 0u || (pos < RING && c * CH * NSUB >= pos))) {
+        if (tid < 64u) {
+            pc.part.v[pbase + 128u] = NEG_INF;
+            pc.part.v[pbase + 129u] = 0.0;
+        }
+        return;
+    }
+    // ---- prologue: queries (and the block's keys) -------------------------------------------------------------------------
+    float c0, s0, c1, s1;
+    dfl_rope_cs(pos + wave, lane, c0, s0);
+    dfl_rope_cs(pos + wave, lane + 32u, c1, s1);
+    // every global load of the prologue is issued before the first use (the loop over the 8 heads would otherwise pay one load latency per head)
+    float qx[8][4], gq[4], kx[4], gk[4], vb[16];
+    [[unroll]] for (uint hq = 0u; hq < 8u; hq++)
+        [[unroll]] for (uint m = 0u; m < 4u; m++) qx[hq][m] = pc.qraw.v[wave * pc.qstride + (g * 8u + hq) * 128u + lane + 32u * m];
+    [[unroll]] for (uint m = 0u; m < 4u; m++) {
+        gq[m] = pc.qnw.v[lane + 32u * m];
+        if (blockwg) { kx[m] = pc.kraw.v[wave * pc.kvstride + g * 128u + lane + 32u * m]; gk[m] = pc.knw.v[lane + 32u * m]; }
+    }
+    uvec4 kw0 = uvec4(0u), kw1 = uvec4(0u), vw0 = uvec4(0u), vw1 = uvec4(0u);
+    const uint lk = tid >> 3, lpp = tid & 7u;
+    if (blockwg) {
+        [[unroll]] for (uint i = 0u; i < 16u; i++) vb[i] = (lk < 8u) ? pc.vraw.v[lk * pc.kvstride + g * 128u + lpp * 16u + i] : 0.0;
+    } else if (!(pos < RING && c * CH * NSUB >= pos)) {
+        RoV4 kp = RUE_PTR(RoV4, pc.kring, ((c * CH * NSUB + lk) * 2u + g) * 256u + lpp * 32u);
+        RoV4 vp = RUE_PTR(RoV4, pc.vring, ((c * CH * NSUB + lk) * 2u + g) * 256u + lpp * 32u);
+        kw0 = kp.v[0]; kw1 = kp.v[1]; vw0 = vp.v[0]; vw1 = vp.v[1];
+    }
+    [[unroll]] for (uint hq = 0u; hq < 8u; hq++) {
+        float ss = 0.0;
+        [[unroll]] for (uint m = 0u; m < 4u; m++) ss = fma(qx[hq][m], qx[hq][m], ss);
+        ss = subgroupAdd(ss);
+        const float scale = 1.0 / sqrt(ss * (1.0 / 128.0) + 1e-6);
+        float e[4];
+        [[unroll]] for (uint m = 0u; m < 4u; m++) e[m] = (qx[hq][m] * scale) * gq[m];
+        const uint q2 = (wave * 8u + hq) * 33u;
+        qs4[q2 + (lane >> 2)][lane & 3u] = e[0] * c0 - e[2] * s0;
+        qs4[q2 + 8u + (lane >> 2)][lane & 3u] = e[1] * c1 - e[3] * s1;
+        qs4[q2 + 16u + (lane >> 2)][lane & 3u] = e[0] * s0 + e[2] * c0;
+        qs4[q2 + 24u + (lane >> 2)][lane & 3u] = e[1] * s1 + e[3] * c1;
+    }
+    if (blockwg) {
+        float ss = 0.0;
+        [[unroll]] for (uint m = 0u; m < 4u; m++) ss = fma(kx[m], kx[m], ss);
+        ss = subgroupAdd(ss);
+        const float scale = 1.0 / sqrt(ss * (1.0 / 128.0) + 1e-6);
+        float e[4];
+        [[unroll]] for (uint m = 0u; m < 4u; m++) e[m] = (kx[m] * scale) * gk[m];
+        const uint k2 = wave * 33u;
+        ks4[k2 + (lane >> 2)][lane & 3u] = f16r(e[0] * c0 - e[2] * s0);
+        ks4[k2 + 8u + (lane >> 2)][lane & 3u] = f16r(e[1] * c1 - e[3] * s1);
+        ks4[k2 + 16u + (lane >> 2)][lane & 3u] = f16r(e[0] * s0 + e[2] * c0);
+        ks4[k2 + 24u + (lane >> 2)][lane & 3u] = f16r(e[1] * s1 + e[3] * c1);
+    }
+    barrier();
+
+    float m_run = NEG_INF, l_run = 0.0;
+    float acc[32];
+    [[unroll]] for (uint i = 0u; i < 32u; i++) acc[i] = 0.0;
+    const uint nsub = blockwg ? 1u : NSUB;
+    for (uint s = 0u; s < nsub; s++) {
+        const uint slot0 = c * (CH * NSUB) + s * CH;
+        if (!blockwg) {
+            if (pos < RING && slot0 >= pos) break;
+            if (s > 0u) {   // sub-chunk 0 was prefetched in the prologue
+                RoV4 kp = RUE_PTR(RoV4, pc.kring, ((slot0 + lk) * 2u + g) * 256u + lpp * 32u);
+                RoV4 vp = RUE_PTR(RoV4, pc.vring, ((slot0 + lk) * 2u + g) * 256u + lpp * 32u);
+                kw0 = kp.v[0]; kw1 = kp.v[1]; vw0 = vp.v[0]; vw1 = vp.v[1];
+            }
+            store_cells(kw0, kw1, tid);
+            barrier();
+        }
+        // ---- scores: thread (query qi, keys kg*8 .. kg*8+7) ----
+        float sco[8];
+        [[unroll]] for (uint i = 0u; i < 8u; i++) sco[i] = 0.0;
+        for (uint d4 = 0u; d4 < 32u; d4++) {
+            const vec4 qv = qs4[qi * 33u + d4];
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                const vec4 kv = ks4[(kg * 8u + i) * 33u + d4];
+                float a = sco[i];
+                a = fma(qv.x, kv.x, a);
+                a = fma(qv.y, kv.y, a);
+                a = fma(qv.z, kv.z, a);
+                a = fma(qv.w, kv.w, a);
+                sco[i] = a;
+            }
+        }
+        const uint r = qi >> 3;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            const uint kk = kg * 8u + i;
+            bool valid;
+            if (blockwg) {
+                valid = kk <= r;
+            } else {
+                const uint slot = slot0 + kk;
+                const int last = int(pos) - 1;
+                const int dlt = (last - int(slot) + 2048) & 2047;      // (last - slot) mod 2048, non-negative (last - slot > -2048)
+                const int p = last - dlt;
+                valid = (p >= 0) && (p >= int(pos) + int(r) - 2047);
+            }
+            sc[qi * 33u + kk] = valid ? sco[i] * KQS : NEG_INF;
+        }
+        barrier();
+        float msub = NEG_INF;
+        for (uint k = 0u; k < CH; k++) msub = max(msub, sc[qi * 33u + k]);
+        const float mnew = max(m_run, msub);
+        const float alpha = (m_run == NEG_INF) ? 0.0 : exp(m_run - mnew);
+        [[unroll]] for (uint i = 0u; i < 32u; i++) acc[i] *= alpha;
+        l_run *= alpha;
+        // ---- V of the sub-chunk into the same LDS region ----
+        if (blockwg) {
+            [[unroll]] for (uint i = 0u; i < 16u; i++) ks4[lk * 33u + lpp * 4u + (i >> 2)][i & 3u] = f16r(vb[i]);
+        } else {
+            store_cells(vw0, vw1, tid);
+        }
+        barrier();
+        for (uint k = 0u; k < CH; k++) {
+            const float p = (mnew == NEG_INF) ? 0.0 : exp(sc[qi * 33u + k] - mnew);
+            l_run += p;
+            [[unroll]] for (uint i4 = 0u; i4 < 8u; i4++) {
+                const vec4 vv = ks4[k * 33u + kg * 8u + i4];
+                acc[4u * i4] = fma(p, vv.x, acc[4u * i4]);
+                acc[4u * i4 + 1u] = fma(p, vv.y, acc[4u * i4 + 1u]);
+                acc[4u * i4 + 2u] = fma(p, vv.z, acc[4u * i4 + 2u]);
+                acc[4u * i4 + 3u] = fma(p, vv.w, acc[4u * i4 + 3u]);
+            }
+        }
+        m_run = mnew;
+        barrier();
+    }
+    RwV4 po = RUE_PTR(RwV4, pc.part, (pbase + kg * 32u) * 4u);   // 16-byte aligned: 132-float rows, 32-float slices
+    [[unroll]] for (uint i4 = 0u; i4 < 8u; i4++) po.v[i4] = floatBitsToUint(vec4(acc[4u * i4], acc[4u * i4 + 1u], acc[4u * i4 + 2u], acc[4u * i4 + 3u]));
+    if (kg == 0u) {
+        pc.part.v[pbase + 128u] = m_run;
+        pc.part.v[pbase + 129u] = l_run;
+    }
+}

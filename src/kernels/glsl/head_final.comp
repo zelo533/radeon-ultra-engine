@@ -1,0 +1,242 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+#include "head_gumbel.glsl"
+// head_final: merge of the exact lists of one column and the sampler. One workgroup per column (grid x = column).
+//
+// INPUT  lst_id / lst_val [(c * nwg + wg) * 20 + t]  per-workgroup exact lists (head_rescore, or head_exact mode 0 for the full head);
+//        full_id / full_val [p * 20 + t] the exact lists of the fallback pairs (head_exact mode 1) and pair_of[c * nwg + wg] = p or 0xFFFFFFFF
+//        (pair_of == 0: no fallback stage, every list is used as it is). A list of an unsafe workgroup REPLACES its candidate list.
+// The merge returns the exact top-kmerge entries of the column (largest value first, ties: lowest id), kmerge <= 20.
+//
+// THE SAMPLER RULE (the CPU reference sample_ref() in defs/head_common.hpp does exactly these operations; every step is IEEE single, no
+// contraction, expf replaced by rue_exp below, so GPU and CPU agree bit for bit):
+//   candidates = the merged list (n entries; entries with id 0xFFFFFFFF do not exist). NaN logits never enter a list (they count as -inf).
+//   1. penalties (llama.cpp order and meaning, on the candidates only): for a candidate with count[id] > 0:
+//        l = (l <= 0) ? l * rep : l * inv_rep;  (inv_rep is provided by the host = 1 / rep, so no division)
+//        l = l - (float(count) * freq + pres)
+//      The distribution is defined on the 20 best EXACT logits of the step: a token outside the unpenalised top-20 cannot enter
+//      after penalties (llama.cpp would let it in when the penalties push several of the top-20 below it).
+//   2. order by the penalised value (descending, ties: lowest id; insertion sort, stable).
+//   3. greedy (flags bit 0 clear, or inv_temp == 0): token = first. Otherwise
+//   4. k = min(top_k, n);  s_j = l_j * inv_temp;  w_j = rue_exp(s_j - s_0);  cum_j = w_0 + ... + w_j (sequential, j < k).
+//   5. top-p (top_p < 1): n_keep = (index of the first j with cum_j >= top_p * cum_{k-1}) + 1, else n_keep = k.
+//   6. u = float(rand >> 8) * 2^-24 (exact);  thr = u * cum_{n_keep-1};  token = the first j < n_keep with cum_j > thr (else n_keep - 1).
+//   7. result: token, its UNPENALISED exact logit, the exact top-20 list (before penalties), flags, number of unsafe workgroups.
+// rue_exp(x), x <= 0: 0 for x < -87; else n = floor(fma(x, log2e, 0.5)), r = fma(-n, ln2_lo, fma(-n, ln2_hi, x)),
+//   p = degree-7 Taylor polynomial of exp(r) by Horner with fma, result p * 2^n (exponent bits); all constants are float.
+//
+// THE GUMBEL RULE (truncated sampling on the card; the CPU reference gumbel_final_ref() in defs/head_common.hpp): when pc.samp != 0 and
+// bit 1 of word 0 of the column's sampling record (step buffer layout, state.hpp step::kSamp; column c at samp + c * samp_stride) is set, the
+// merged list (the exact top-kmerge LOGITS z, largest first, ties lowest id; no penalties) is sampled by keyed Gumbel-max:
+//   k = min(max(top_k, 1), n) (record word 5; 0 = n);   top_p < 1 (word 6, float): nucleus of the k kept entries on softmax(z) at temperature 1:
+//   w_j = rue_exp(z_j - z_0), cum_j sequential, n_keep = (first j with cum_j >= top_p * cum_{k-1}) + 1;
+//   token = argmax over j < n_keep of  q_j = fma(z_j, inv_t, g(seed, pos, id_j))  (record words 7 / 3,4 / 2), ties: lowest id.
+// TOP-P OVER THE WHOLE VOCABULARY (bit 2 of word 0, needs pc.lse = the (M, S) pairs of head_exact LSE = 1 for every workgroup of the column): the softmax
+// denominator at temperature 1 is  Z = sum over workgroups of S_wg * rue_exp(M_wg - z_0)  (z_0 = the best logit, tree sum over the workgroups, fixed order); the nucleus is
+// the shortest prefix of the list with cum_j >= top_p * Z. When the 20 entries do not reach top_p * Z the nucleus is wider than the list: result flags bit 2 = "the
+// engine must sample this token on the CPU from the logits" (token = the best entry). Otherwise the draw is the Gumbel draw over the nucleus as above.
+// Result as below, with [1] = z of the token, [4] n_keep, [5] its index in the list. The penalty / random-word rule is NOT applied in this mode.
+//
+// PARAMS (16 words per column): [0] flags (bit0 sample, bit1 increment count[token] after the draw), [1] top_k, [2] inv_temp, [3] top_p,
+//   [4] rep, [5] inv_rep, [6] freq, [7] pres, [8] rand (32-bit word from the host), [9..15] reserved.
+// RESULT (48 words per column): [0] token, [1] logit (float), [2] flags (bit0: no candidate at all, bit1: fallback workgroups used),
+//   [3] number of unsafe workgroups, [4] n_keep, [5] sampled index in the penalty-ordered list, [6..7] 0, [8..27] top-20 ids, [28..47] top-20 logits.
+layout(local_size_x = 256) in;
+#include "head_merge.glsl"
+layout(push_constant, std430) uniform PC {
+    uint64_t lst_id; uint64_t lst_val; uint64_t full_id; uint64_t full_val; uint64_t pair_of; uint64_t ucount;
+    uint64_t counts; uint64_t params; uint64_t result; uint64_t samp; uint64_t lse;
+    uint nwg; uint kmerge; uint samp_stride; uint pad0;
+} pc;
+
+shared float zpart[256];
+shared float lt_v[20];
+shared uint lt_i[20];
+shared uint lt_c[20];
+
+const float HEAD_NEG_INF_F = uintBitsToFloat(0xFF800000u);
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col = gl_WorkGroupID.x;
+    const uint nwg = pc.nwg;
+    // ---- merge
+    float mv[MG_PER]; uint mi[MG_PER];
+    RoU32 po = RoU32(pc.pair_of);
+    [[unroll]] for (uint m = 0u; m < MG_PER; m++) {
+        uint e = tid + 256u * m;
+        mv[m] = MG_NEG_INF; mi[m] = MG_NO_ID;
+        if (e < nwg * 20u) {
+            uint wg = e / 20u, t = e % 20u;
+            uint p = pc.pair_of != uint64_t(0) ? po.v[col * nwg + wg] : MG_NO_ID;
+            if (p != MG_NO_ID) {
+                RoU32 fi = RUE_PTR(RoU32, pc.full_id, (p * 20u + t) * 4u);
+                RoF32 fv = RUE_PTR(RoF32, pc.full_val, (p * 20u + t) * 4u);
+                mv[m] = fv.v[0]; mi[m] = fi.v[0];
+            } else {
+                RoU32 li = RUE_PTR(RoU32, pc.lst_id, ((col * nwg + wg) * 20u + t) * 4u);
+                RoF32 lv = RUE_PTR(RoF32, pc.lst_val, ((col * nwg + wg) * 20u + t) * 4u);
+                mv[m] = lv.v[0]; mi[m] = li.v[0];
+            }
+            mv[m] = mg_canon(mv[m]);
+            if (mv[m] == MG_NEG_INF) mi[m] = MG_NO_ID;
+        }
+    }
+    head_merge_topk(mv, mi, pc.kmerge, nwg * 20u);
+    if (tid < 20u) {
+        lt_v[tid] = mt_v[tid]; lt_i[tid] = mt_i[tid];
+        uint cn = 0u;
+        if (pc.counts != uint64_t(0) && mt_i[tid] != MG_NO_ID) { RoU16 cp = RUE_PTR(RoU16, pc.counts, mt_i[tid] * 2u); cn = uint(cp.v[0]); }
+        lt_c[tid] = cn;
+    }
+    barrier();
+    float Ztot = 0.0;
+    if (pc.samp != uint64_t(0) && pc.lse != uint64_t(0)) {
+        RoU32 sr0 = RUE_PTR(RoU32, pc.samp, col * pc.samp_stride);
+        if ((sr0.v[0] & 4u) != 0u) {
+            float z0 = lt_v[0];
+            float e = 0.0;
+            if (tid < nwg) {
+                RoF32 lp = RUE_PTR(RoF32, pc.lse, ((col * nwg + tid) * 2u) * 4u);
+                float M = lp.v[0], S = lp.v[1];
+                if (lt_i[0] != MG_NO_ID && M != HEAD_NEG_INF_F) { precise float t = S * rue_exp(M - z0); e = t; }
+            }
+            zpart[tid] = e;
+            barrier();
+            for (uint st = 128u; st > 0u; st >>= 1) {
+                if (tid < st) { precise float a = zpart[tid] + zpart[tid + st]; zpart[tid] = a; }
+                barrier();
+            }
+            Ztot = zpart[0];
+        }
+    }
+    if (tid != 0u) return;
+    // ---- sampler (one thread)
+    RoU32 pp = RUE_PTR(RoU32, pc.params, col * 64u);
+    const uint flags = pp.v[0], top_k = pp.v[1], rnd = pp.v[8];
+    const float inv_temp = uintBitsToFloat(pp.v[2]), top_p = uintBitsToFloat(pp.v[3]);
+    const float rep = uintBitsToFloat(pp.v[4]), inv_rep = uintBitsToFloat(pp.v[5]);
+    const float freq = uintBitsToFloat(pp.v[6]), pres = uintBitsToFloat(pp.v[7]);
+    uint n = 0u;
+    while (n < 20u && lt_i[n] != MG_NO_ID) n++;
+    if (pc.samp != uint64_t(0)) {
+        RoU32 sr = RUE_PTR(RoU32, pc.samp, col * pc.samp_stride);
+        if ((sr.v[0] & 6u) != 0u) {
+            uint token = 0u, nkeep = 0u, sidx = 0u;
+            float logit = 0.0;
+            uint rflags = 0u;
+            if (n == 0u) {
+                rflags |= 1u;
+            } else {
+                uint k = sr.v[5] == 0u ? n : min(max(sr.v[5], 1u), n);
+                float top_p = uintBitsToFloat(sr.v[6]);
+                float inv_t = uintBitsToFloat(sr.v[7]);
+                uvec2 seed = uvec2(sr.v[3], sr.v[4]);
+                uint pos = sr.v[2];
+                nkeep = k;
+                if ((sr.v[0] & 4u) != 0u) {
+                    // whole-vocabulary top-p: the denominator is Ztot; the nucleus must lie inside the list
+                    float cum[20];
+                    precise float acc = 0.0;
+                    for (uint j = 0u; j < k; j++) {
+                        precise float d = lt_v[j] - lt_v[0];
+                        acc = acc + rue_exp(d);
+                        cum[j] = acc;
+                    }
+                    precise float thr_p = top_p * Ztot;
+                    nkeep = 0u;
+                    for (uint j = 0u; j < k; j++) if (cum[j] >= thr_p) { nkeep = j + 1u; break; }
+                    if (nkeep == 0u) { rflags |= 4u; nkeep = 1u; }
+                } else if (top_p < 1.0) {
+                    float cum[20];
+                    precise float acc = 0.0;
+                    for (uint j = 0u; j < k; j++) {
+                        precise float d = lt_v[j] - lt_v[0];
+                        acc = acc + rue_exp(d);
+                        cum[j] = acc;
+                    }
+                    precise float thr_p = top_p * cum[k - 1u];
+                    for (uint j = 0u; j < k; j++) if (cum[j] >= thr_p) { nkeep = j + 1u; break; }
+                }
+                float bq = HEAD_NEG_INF_F; uint bj = 0u;
+                for (uint j = 0u; j < nkeep; j++) {
+                    precise float q = fma(lt_v[j], inv_t, rue_gumbel(seed, pos, lt_i[j]));
+                    if (q > bq || (q == bq && lt_i[j] < lt_i[bj])) { bq = q; bj = j; }
+                }
+                token = lt_i[bj]; logit = lt_v[bj]; sidx = bj;
+            }
+            uint nun = pc.ucount != uint64_t(0) ? RoU32(pc.ucount + uint64_t(col) * uint64_t(4)).v[0] : 0u;
+            if (nun > 0u) rflags |= 2u;
+            RwU32 rp = RUE_PTR(RwU32, pc.result, col * 192u);
+            rp.v[0] = token; rp.v[1] = floatBitsToUint(logit); rp.v[2] = rflags; rp.v[3] = nun; rp.v[4] = nkeep; rp.v[5] = sidx; rp.v[6] = 0u; rp.v[7] = 0u;
+            for (uint j = 0u; j < 20u; j++) { rp.v[8u + j] = lt_i[j]; rp.v[28u + j] = floatBitsToUint(lt_v[j]); }
+            return;
+        }
+    }
+    float sv[20]; uint si[20]; uint so[20];
+    for (uint j = 0u; j < n; j++) {
+        float l = lt_v[j];
+        {
+            uint cnt = lt_c[j];
+            if (cnt > 0u) {
+                precise float lr = (l <= 0.0) ? l * rep : l * inv_rep;
+                precise float t = float(cnt) * freq;
+                t = t + pres;
+                precise float lp = lr - t;
+                l = lp;
+            }
+        }
+        // stable insertion by (value desc, id asc)
+        uint pos = j;
+        while (pos > 0u && (sv[pos - 1u] < l || (sv[pos - 1u] == l && si[pos - 1u] > lt_i[j]))) {
+            sv[pos] = sv[pos - 1u]; si[pos] = si[pos - 1u]; so[pos] = so[pos - 1u];
+            pos--;
+        }
+        sv[pos] = l; si[pos] = lt_i[j]; so[pos] = j;
+    }
+    uint token = 0u, nkeep = 0u, sidx = 0u;
+    float logit = 0.0;
+    uint rflags = 0u;
+    if (n == 0u) {
+        rflags |= 1u;
+    } else if ((flags & 1u) == 0u || inv_temp == 0.0) {
+        token = si[0]; logit = lt_v[so[0]]; nkeep = 1u;
+    } else {
+        uint k = min(max(top_k, 1u), n);
+        float cum[20];
+        precise float acc = 0.0;
+        for (uint j = 0u; j < k; j++) {
+            precise float sj = sv[j] * inv_temp;
+            precise float s0 = sv[0] * inv_temp;
+            precise float d = sj - s0;
+            float w = rue_exp(d);
+            acc = acc + w;
+            cum[j] = acc;
+        }
+        nkeep = k;
+        if (top_p < 1.0) {
+            precise float thr_p = top_p * cum[k - 1u];
+            for (uint j = 0u; j < k; j++) if (cum[j] >= thr_p) { nkeep = j + 1u; break; }
+        }
+        precise float u = float(rnd >> 8) * uintBitsToFloat(0x33800000u);
+        precise float thr = u * cum[nkeep - 1u];
+        sidx = nkeep - 1u;
+        for (uint j = 0u; j < nkeep; j++) if (cum[j] > thr) { sidx = j; break; }
+        token = si[sidx]; logit = lt_v[so[sidx]];
+    }
+    if (n > 0u && (flags & 2u) != 0u && pc.counts != uint64_t(0)) {
+        RwU16 cw = RUE_PTR(RwU16, pc.counts, token * 2u);
+        uint c = uint(cw.v[0]);
+        cw.v[0] = uint16_t(min(c + 1u, 65535u));
+    }
+    uint nun = pc.ucount != uint64_t(0) ? RoU32(pc.ucount + uint64_t(col) * uint64_t(4)).v[0] : 0u;
+    if (nun > 0u) rflags |= 2u;
+    RwU32 rp = RUE_PTR(RwU32, pc.result, col * 192u);
+    rp.v[0] = token; rp.v[1] = floatBitsToUint(logit); rp.v[2] = rflags; rp.v[3] = nun; rp.v[4] = nkeep; rp.v[5] = sidx; rp.v[6] = 0u; rp.v[7] = 0u;
+    for (uint j = 0u; j < 20u; j++) { rp.v[8u + j] = lt_i[j]; rp.v[28u + j] = floatBitsToUint(lt_v[j]); }
+}

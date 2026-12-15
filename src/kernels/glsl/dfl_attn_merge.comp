@@ -1,0 +1,61 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+// dfl_attn_merge: combines the chunk partials of dfl_attn per (row, head) and writes the attention output as act32 for the output projection.
+// grid (16 heads, 8 rows), 128 threads (thread = dim d; wave w = act32 block w of the head). Flat act32 block index = row * 64 + head * 4 + wave.
+// Latency-shaped: wave 0 reads the (m, l) of every chunk in parallel (one lane per chunk) and forms the weights exp(m_c - M) l_c-normalised in registers, while every
+// thread issues the loads of its own o values of all chunks at once; the weighted sum is one pass over registers. Empty chunks (l = 0) never contribute (their o
+// words are not written: a select, not a multiplication by zero).
+layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint NPART = 17;
+layout(push_constant, std430) uniform PC {
+    RoF32 part;   // [2][NPART][64][132]
+    RwU32 oq;
+    RwF32 od;
+    RwI32 os;
+    RwF32 ofl;    // optional float output [8][2048] (0 = none)
+} pc;
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+shared float s_w[96];
+shared float s_L;
+void main() {
+    const uint h = gl_WorkGroupID.x, r = gl_WorkGroupID.y, d = gl_LocalInvocationID.x;
+    const uint g = h >> 3, qi = r * 8u + (h & 7u);
+    const uint b0 = ((g * NPART) * 64u + qi) * 132u, cstride = 64u * 132u;
+    float ov[NPART];
+    for (uint c = 0u; c < NPART; c++) ov[c] = pc.part.v[b0 + c * cstride + d];
+    if (gl_SubgroupID == 0u) {
+        const uint lane = gl_SubgroupInvocationID;
+        float mc[3], lc[3];
+        float mloc = NEG_INF;
+        [[unroll]] for (uint k = 0u; k < 3u; k++) {
+            const uint c = lane + 32u * k;
+            mc[k] = (c < NPART) ? pc.part.v[b0 + c * cstride + 128u] : NEG_INF;
+            lc[k] = (c < NPART) ? pc.part.v[b0 + c * cstride + 129u] : 0.0;
+            if (lc[k] > 0.0) mloc = max(mloc, mc[k]);
+        }
+        const float M = subgroupMax(mloc);
+        float lsum = 0.0;
+        [[unroll]] for (uint k = 0u; k < 3u; k++) {
+            const float w = (lc[k] > 0.0) ? exp(mc[k] - M) : 0.0;
+            s_w[lane + 32u * k] = w;
+            lsum = fma(lc[k] > 0.0 ? lc[k] : 0.0, w, lsum);
+        }
+        lsum = subgroupAdd(lsum);
+        if (lane == 0u) s_L = lsum;
+    }
+    barrier();
+    float o = 0.0;
+    for (uint c = 0u; c < NPART; c++) {
+        const float w = s_w[c];
+        if (w > 0.0) o = fma(ov[c], w, o);
+    }
+    const float v = o / s_L;
+    if (uint64_t(pc.ofl) != uint64_t(0)) pc.ofl.v[r * 2048u + h * 128u + d] = v;
+    Act32Out a = act32_block(v);
+    act32_store(a, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), r * 64u + h * 4u + gl_SubgroupID);
+}

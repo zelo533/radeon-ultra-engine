@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+// act32_pack: float vector(s) [COLS][N] -> act32 (q, d, s arrays, column-major layout of act32.glsl section 0), built on
+// act32_block(). Thread t quantises element t of the flat concatenation (a block is 32 consecutive elements), so the columns need
+// no special handling: COLS only sets the total length COLS * N. N must be a multiple of 32.
+//   spec 0: workgroup size, spec 1: COLS (1..8), spec 2: PATH (0 = value straight from the load, 1 = values go through shared
+//   memory first and a wave finalises its block after barrier(): the ACT32_BLOCK_FROM_SHARED path).
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint PATH = 0;
+layout(push_constant, std430) uniform PC {
+    RoF32 x;     // [COLS][N] floats
+    RwU32 oq;    // int8 q[COLS*N]
+    RwF32 od;    // float d[COLS*N/32]
+    RwI32 os;    // int s[COLS*N/16]
+    uint n;
+} pc;
+shared float shv[PATH == 1 ? gl_WorkGroupSize.x : 1];
+
+void main() {
+    const uint total = COLS * pc.n;
+    const uint gid = gl_GlobalInvocationID.x;
+    float v = (gid < total) ? pc.x.v[gid] : 0.0;
+    Act32Out o;
+    if (PATH == 0) {
+        o = act32_block(v);
+    } else {
+        shv[gl_LocalInvocationID.x] = v;
+        barrier();
+        o = ACT32_BLOCK_FROM_SHARED(shv, gl_LocalInvocationID.x >> 5);
+    }
+    const uint fb = gid >> 5;
+    if (fb < (total >> 5)) act32_store(o, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), fb);
+}

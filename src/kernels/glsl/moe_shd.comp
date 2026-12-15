@@ -1,0 +1,123 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+// moe_shd: the shared expert of the FFN, second half: SwiGLU of its gate/up products with the shared expert's scalar gate, act32 quantisation of the
+// hidden vector (done in the prologue of EVERY workgroup into shared memory), and the Q8_0 down projection against it.
+// It replaces the engine-side decode_swiglu kernel + the mv_k Q8_0 down projection of the shared expert (one stage less per layer, the
+// SwiGLU/quantiser latency hides beside the routed gate/up in the same stage).
+//
+//   h[c][i]   = sigmoid(sg[c]) * silu(g[c][i]) * u[c][i]                    i = 0..511   (the arithmetic of decode_swiglu, in the same order)
+//   hq,hd,hs  = act32(h[c])                                                  by act32_block(): bit-identical to the global-memory version
+//   y[c][row] = dot(Wdown_row, act32 hidden) with the arithmetic of mv_k.comp TYPE 0 (Q8_0), K = 512: LPR = 8 lanes per row, one 64-weight unit per lane,
+//               acc = fma(d_w * dx, float(I), acc) per 32-weight block, then the butterfly (xor 4, 2, 1) over the 8 lanes.
+// g, u: f32 [COLS][512] (the mv_k products of ffn_gate_shexp / ffn_up_shexp), sg: f32, column c at c * SGS (pre-sigmoid scalar gate logit), w: Q8_0 rows of 17 * 32
+// 2048 rows x 544 bytes (GGUF layout), y: f32 [COLS][2048]. DBG = 1: workgroup 0 also writes its act32 (q words, d, s: COLS * (128 + 16 + 32) words) to dbg.
+// Grid: 2048 / (WG / 8) workgroups. COLS columns: the quantiser and the dot of column c use only column c's data (row-exact); WG / 32 waves share the 16 * COLS
+// quantiser blocks.   spec 0 WG (128), 1 COLS (1), 2 DBG (0), 3 SYNC (0), 4 SGS (1)
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint DBG = 0;
+layout(constant_id = 3) const uint SYNC = 0;   // 1: signal completion (counter 2) to moe_down in the same stage; 2: also the router and the shared gate/up run in the same stage: poll g, u, sg for the sentinel (include/moe_sync.glsl)
+layout(constant_id = 4) const uint SGS = 1;    // floats between the gate logits of consecutive columns (the engine's router stage writes them with the stride of its logits: 256)
+layout(constant_id = 5) const uint NOP = 0;    // timing experiment only: return at once (wrong numbers)
+layout(constant_id = 6) const uint BATCH = 1;  // blocks of the prologue whose inputs a wave loads before it quantises the first (latency hiding at COLS > 1)
+const uint DK_LAYOUT = 0u;
+#include "dec_k.glsl"
+#include "act32.glsl"
+#include "moe_sync.glsl"
+
+layout(push_constant, std430) uniform PC {
+    RoF32 g;          // [COLS][512]
+    RoF32 u;          // [COLS][512]
+    RoF32 sg;         // [COLS]
+    RoU32 w;          // Q8_0 down rows, 544 bytes each
+    RwF32 y;          // [COLS][2048]
+    RwU32 dbg;        // DBG = 1
+    RwU32 ctr;        // SYNC = 1: counters u32 [16]
+} pc;
+
+shared uint shq[COLS * 128u];
+shared float shd[COLS * 16u];
+shared int shs[COLS * 32u];
+
+void main() {
+    if (NOP != 0u) return;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint lane = lid & 31u;
+    const uint NW = gl_WorkGroupSize.x / 32u;
+    // window plans: the weights of this lane's unit do not depend on the prologue, request them first (their latency hides behind the 16 * COLS quantiser blocks)
+    const uint RPW = gl_WorkGroupSize.x / 8u;
+    const uint row = gl_WorkGroupID.x * RPW + (lid >> 3);
+    const uint ul = lid & 7u;
+    DkW8 w8;
+    if (COLS > 1u) w8 = dk_load_q8(uint64_t(pc.w) + uint64_t(row * 544u), ul);
+    // ---- prologue: the shared expert's hidden vector -> act32 in shared memory ----------------------------------------------------
+    if (BATCH <= 1u || SYNC != 0u) {
+        for (uint blk = lid >> 5; blk < 16u * COLS; blk += NW) {
+            const uint c = blk >> 4, i = (blk & 15u) * 32u + lane;
+            float gv, uv, sgv;
+            if (SYNC >= 2u) moe_poll3(uint64_t(pc.g) + uint64_t((c * 512u + i) * 4u), uint64_t(pc.u) + uint64_t((c * 512u + i) * 4u), uint64_t(pc.sg) + uint64_t(c * SGS * 4u), gv, uv, sgv);
+            else { gv = pc.g.v[c * 512u + i]; uv = pc.u.v[c * 512u + i]; sgv = pc.sg.v[c * SGS]; }
+            const float silu = gv / (1.0 + exp(-gv));
+            const float sgate = 1.0 / (1.0 + exp(-sgv));
+            const float v = sgate * silu * uv;
+            Act32Out o = act32_block(v);
+            ACT32_STORE_SHARED(o, shq, shd, shs, blk);
+        }
+    } else {   // the same arithmetic per block; BATCH blocks' inputs are loaded first
+        for (uint b0 = lid >> 5; b0 < 16u * COLS; b0 += NW * BATCH) {
+            float gv[BATCH], uv[BATCH], sgv[BATCH];
+            [[unroll]] for (uint j = 0u; j < BATCH; j++) {
+                const uint blk = b0 + j * NW;
+                if (blk < 16u * COLS) {
+                    const uint c = blk >> 4, i = (blk & 15u) * 32u + lane;
+                    gv[j] = pc.g.v[c * 512u + i]; uv[j] = pc.u.v[c * 512u + i]; sgv[j] = pc.sg.v[c * SGS];
+                }
+            }
+            [[unroll]] for (uint j = 0u; j < BATCH; j++) {
+                const uint blk = b0 + j * NW;
+                if (blk < 16u * COLS) {
+                    const float silu = gv[j] / (1.0 + exp(-gv[j]));
+                    const float sgate = 1.0 / (1.0 + exp(-sgv[j]));
+                    const float v = sgate * silu * uv[j];
+                    Act32Out o = act32_block(v);
+                    ACT32_STORE_SHARED(o, shq, shd, shs, blk);
+                }
+            }
+        }
+    }
+
+    // ---- the weights of this lane's unit (independent of the prologue) ---------------------------------------------------------
+    if (COLS == 1u) w8 = dk_load_q8(uint64_t(pc.w) + uint64_t(row * 544u), ul);
+    DkP8 p8 = dk_prep_q8(w8);
+    barrier();
+    if (DBG != 0u && gl_WorkGroupID.x == 0u) {
+        for (uint i = lid; i < COLS * 176u; i += gl_WorkGroupSize.x) {
+            uint v;
+            if (i < COLS * 128u) v = shq[i];
+            else if (i < COLS * 144u) v = floatBitsToUint(shd[i - COLS * 128u]);
+            else v = uint(shs[i - COLS * 144u]);
+            pc.dbg.v[i] = v;
+        }
+    }
+
+    [[unroll]] for (uint c = 0u; c < COLS; c++) {
+        const uint b0 = c * 16u + 2u * ul;
+        DkAct64 a;
+        a.q0 = uvec4(shq[b0 * 8u + 0u], shq[b0 * 8u + 1u], shq[b0 * 8u + 2u], shq[b0 * 8u + 3u]);
+        a.q1 = uvec4(shq[b0 * 8u + 4u], shq[b0 * 8u + 5u], shq[b0 * 8u + 6u], shq[b0 * 8u + 7u]);
+        a.q2 = uvec4(shq[b0 * 8u + 8u], shq[b0 * 8u + 9u], shq[b0 * 8u + 10u], shq[b0 * 8u + 11u]);
+        a.q3 = uvec4(shq[b0 * 8u + 12u], shq[b0 * 8u + 13u], shq[b0 * 8u + 14u], shq[b0 * 8u + 15u]);
+        a.d = vec2(shd[b0], shd[b0 + 1u]);
+        a.s = ivec4(shs[b0 * 2u], shs[b0 * 2u + 1u], shs[b0 * 2u + 2u], shs[b0 * 2u + 3u]);
+        float acc = dk_dot_q8(p8, a, 0.0);
+        for (uint o = 4u; o > 0u; o >>= 1) acc += subgroupShuffleXor(acc, o);
+        if (ul == 0u) pc.y.v[c * 2048u + row] = acc;
+    }
+    if (SYNC != 0u) moe_signal(pc.ctr, 2u);
+}

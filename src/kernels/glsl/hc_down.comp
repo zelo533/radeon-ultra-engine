@@ -1,0 +1,168 @@
+#version 450
+// hc_down: hyper-connection read, first half (docs/DESIGN.md 5.1 H1, MODEL.md 4.3).
+//   lo_raw[c][r] = sum_k Wdi[r][k] * xn[c][k],  r = 0..259 (rows 0..255 low-rank code, 256..259 the four inject scalars),
+//   xn[c][s*2048 + i] = rms(R[c][s]; 1e-6)[i] * gamma[s*2048 + i]   (R: residual [COLS][4][2048] f32)
+// lo_raw is NOT scaled by 1/4 (hc_up / hc_write apply it). Weights: GGUF Q8_0 layout, 260 x 8192 (8704 B per row), 34-byte
+// blocks read as 68-byte pairs like mv_q8 (the unaligned GGUF layout costs nothing for Q8_0).
+//
+// Lane l of a wave multiplies the block pair p = 32 i + l of stream i = (blocks 2l, 2l+1 of stream i) of every row of the wave.
+// Activations are quantised to act32 in the PROLOGUE of every workgroup (ACT = 0): wave w normalises (column, stream) pairs
+// straight from R (L2); the lane that will use block pair l of the stream is the lane that quantises it, and the result goes to
+// LDS (int8 + float scale per 32, no half sums: private to this kernel). The loads of R and gamma are issued BEFORE the weight
+// loads (loads complete in order: waiting for R must not wait for the weights), and the weights of the wave's rows are in
+// flight in registers during the prologue. ACT = 1 reads act32 from buffers written by hc_norm (the "separate norm kernel"
+// form of experiment M3); both use the same code (hc_common.glsl). ACT = 2: FLOAT activations: the normalised stream goes to LDS
+// as floats and is multiplied with the int8 weights converted to float (no quantisation; more arithmetic; LDS 8 KB per stream,
+// so COLS <= 4, staged in COLS phases).
+// Columns: COLS 1..8; one code path, weights read once. For COLS > 4 the activations are staged in two phases of two streams
+// (LDS limit); the accumulation order per column (pair i = 0..3, block 0 then 1) does not depend on COLS or PHASES.
+//   spec 0: workgroup size (multiple of 32), spec 1: COLS, spec 2: ACT, spec 3: RPW (rows per wave)
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "rue_q8.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint ACT = 0;
+layout(constant_id = 3) const uint RPW = 1;
+layout(push_constant, std430) uniform PC {
+    RoU32 w;        // Q8_0 [rows][8192]
+    RoF4 R;         // [COLS][4][2048] f32
+    RoF4 gamma;     // [8192] f32 (1 + gamma already folded in the file)
+    RwF32 lo;       // [COLS][rows] f32 out
+    RwF32 rinv;     // [COLS][4] f32 out (workgroup 0): the stream scales, for hc_up
+    RoV4 xq;        // ACT 1: int8 [COLS][8192]
+    RoF32 xd;       // ACT 1: float [COLS][256]
+    uint rows;      // 260
+} pc;
+
+const uint NW = gl_WorkGroupSize.x / 32u;
+const uint PHASES = ACT == 2u ? COLS : (COLS > 4u ? 2u : 1u);
+const uint SPP = 4u / PHASES;            // streams per phase
+shared uvec4 s_xq[ACT == 0u ? COLS * SPP * 128u : 1u];   // int8 activations: 512 words per (column, stream)
+shared float s_xd[ACT == 0u ? COLS * SPP * 64u : 1u];
+shared vec4 s_xf[ACT == 2u ? COLS * SPP * 512u : 1u];    // float activations (ACT 2)
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint wv = gl_LocalInvocationID.x >> 5u;
+
+    // 1. the first prologue pair of this wave: loads first (they sit at the head of the in-order load queue)
+    vec4 xo[8], xt[8], go[8];
+    if (ACT != 1u && wv < COLS * SPP * 2u) {
+        const uint u = wv, hh = u & 1u, pp = u >> 1u, c = pp / SPP, s = pp % SPP;
+        hc_half_load(RUE_PTR(RoF4, pc.R, ((c * 4u + s) * 2048u + (hh * 32u + lane) * 32u) * 4u), RUE_PTR(RoF4, pc.R, ((c * 4u + s) * 2048u + ((1u - hh) * 32u + lane) * 32u) * 4u),
+                     RUE_PTR(RoF4, pc.gamma, (s * 2048u + (hh * 32u + lane) * 32u) * 4u), xo, xt, go);
+    }
+    // 2. weights of this wave's rows: 4 pairs per lane (pair i*32 + lane = blocks 2p, 2p+1; stream i)
+    uint wl[RPW][4][17];
+    [[unroll]] for (uint r = 0; r < RPW; ++r) {
+        uint row = (gl_WorkGroupID.x * NW + wv) * RPW + r;
+        [[unroll]] for (uint i = 0; i < 4u; ++i) {
+            if (row < pc.rows) {
+                RoU32 wp = RUE_PTR(RoU32, pc.w, (row * 128u + i * 32u + lane) * 68u);
+                [[unroll]] for (uint j = 0; j < 17u; ++j) wl[r][i][j] = wp.v[j];
+            } else {
+                [[unroll]] for (uint j = 0; j < 17u; ++j) wl[r][i][j] = 0u;
+            }
+        }
+    }
+    precise float acc[RPW][COLS];
+    [[unroll]] for (uint r = 0; r < RPW; ++r)
+        [[unroll]] for (uint c = 0; c < COLS; ++c) acc[r][c] = 0.0;
+
+    [[unroll]] for (uint ph = 0; ph < PHASES; ++ph) {
+        if (ACT != 1u) {
+            // 3. prologue: units (column, stream, half) of this phase, one unit per wave and round
+            for (uint u = wv; u < COLS * SPP * 2u; u += NW) {
+                const uint hh = u & 1u, pr = u >> 1u, c = pr / SPP, sl = pr % SPP, s = ph * SPP + sl;
+                if (!(ph == 0u && u == wv))   // the first unit of the wave was loaded before the weights
+                    hc_half_load(RUE_PTR(RoF4, pc.R, ((c * 4u + s) * 2048u + (hh * 32u + lane) * 32u) * 4u), RUE_PTR(RoF4, pc.R, ((c * 4u + s) * 2048u + ((1u - hh) * 32u + lane) * 32u) * 4u),
+                                 RUE_PTR(RoF4, pc.gamma, (s * 2048u + (hh * 32u + lane) * 32u) * 4u), xo, xt, go);
+                vec4 xn[8];
+                float scale;
+                hc_half_norm(xo, xt, go, hh, xn, scale);
+                if (gl_WorkGroupID.x == 0u && lane == 0u && hh == 0u) pc.rinv.v[c * 4u + s] = scale;
+                const uint blk = hh * 32u + lane;
+                if (ACT == 2u) {
+                    [[unroll]] for (uint j = 0; j < 8u; ++j) s_xf[pr * 512u + blk * 8u + j] = xn[j];
+                } else {
+                    uvec4 qw[2];
+                    float d;
+                    ivec2 sums;
+                    hc_block_quantise(xn, qw, d, sums);
+                    s_xq[pr * 128u + blk * 2u] = qw[0];
+                    s_xq[pr * 128u + blk * 2u + 1u] = qw[1];
+                    s_xd[pr * 64u + blk] = d;
+                }
+            }
+            barrier();
+        }
+        // 4. dot products of the streams of this phase
+        [[unroll]] for (uint ii = 0; ii < SPP; ++ii) {
+            const uint i = ph * SPP + ii;
+            [[unroll]] for (uint c = 0; c < COLS; ++c) {
+                if (ACT == 2u) {
+                    [[unroll]] for (uint r = 0; r < RPW; ++r) {
+                        float sb0 = 0.0, sb1 = 0.0;
+                        [[unroll]] for (uint j = 0; j < 8u; ++j) {
+                            const uint wq0 = (wl[r][i][j] >> 16u) | (wl[r][i][j + 1u] << 16u);   // block 0: weights 4j .. 4j+3
+                            const uint wq1 = wl[r][i][9u + j];
+                            vec4 xa = s_xf[(c * SPP + ii) * 512u + lane * 16u + j];              // floats of block 0
+                            vec4 xb = s_xf[(c * SPP + ii) * 512u + lane * 16u + 8u + j];         // floats of block 1
+                            sb0 = fma(float(bitfieldExtract(int(wq0), 0, 8)), xa.x, sb0);
+                            sb0 = fma(float(bitfieldExtract(int(wq0), 8, 8)), xa.y, sb0);
+                            sb0 = fma(float(bitfieldExtract(int(wq0), 16, 8)), xa.z, sb0);
+                            sb0 = fma(float(bitfieldExtract(int(wq0), 24, 8)), xa.w, sb0);
+                            sb1 = fma(float(bitfieldExtract(int(wq1), 0, 8)), xb.x, sb1);
+                            sb1 = fma(float(bitfieldExtract(int(wq1), 8, 8)), xb.y, sb1);
+                            sb1 = fma(float(bitfieldExtract(int(wq1), 16, 8)), xb.z, sb1);
+                            sb1 = fma(float(bitfieldExtract(int(wq1), 24, 8)), xb.w, sb1);
+                        }
+                        acc[r][c] = fma(unpackHalf2x16(wl[r][i][0]).x, sb0, acc[r][c]);
+                        acc[r][c] = fma(unpackHalf2x16(wl[r][i][8]).y, sb1, acc[r][c]);
+                    }
+                    continue;
+                }
+                uint x[16];
+                float dx0, dx1;
+                if (ACT == 0u) {
+                    [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                        uvec4 t = s_xq[(c * SPP + ii) * 128u + lane * 4u + j];
+                        x[4u * j] = t.x; x[4u * j + 1u] = t.y; x[4u * j + 2u] = t.z; x[4u * j + 3u] = t.w;
+                    }
+                    dx0 = s_xd[(c * SPP + ii) * 64u + 2u * lane];
+                    dx1 = s_xd[(c * SPP + ii) * 64u + 2u * lane + 1u];
+                } else {
+                    RoV4 xp = RUE_PTR(RoV4, pc.xq, c * 8192u + (i * 32u + lane) * 64u);
+                    [[unroll]] for (uint j = 0; j < 4u; ++j) {
+                        uvec4 t = xp.v[j];
+                        x[4u * j] = t.x; x[4u * j + 1u] = t.y; x[4u * j + 2u] = t.z; x[4u * j + 3u] = t.w;
+                    }
+                    RoF32 dp = RUE_PTR(RoF32, pc.xd, c * 1024u + (i * 32u + lane) * 8u);
+                    dx0 = dp.v[0]; dx1 = dp.v[1];
+                }
+                [[unroll]] for (uint r = 0; r < RPW; ++r) {
+                    int a0 = 0, a1 = 0;
+                    [[unroll]] for (uint j = 0; j < 8u; ++j) {
+                        a0 = dot8((wl[r][i][j] >> 16u) | (wl[r][i][j + 1u] << 16u), x[j], a0);   // block 0 quants start at byte 2
+                        a1 = dot8(wl[r][i][9u + j], x[8u + j], a1);                              // block 1 quants are dword aligned
+                    }
+                    precise float s0 = unpackHalf2x16(wl[r][i][0]).x * dx0;
+                    precise float s1 = unpackHalf2x16(wl[r][i][8]).y * dx1;
+                    acc[r][c] = fma(s0, float(a0), acc[r][c]);
+                    acc[r][c] = fma(s1, float(a1), acc[r][c]);
+                }
+            }
+        }
+        if (ACT != 1u && PHASES > 1u) barrier();
+    }
+    [[unroll]] for (uint r = 0; r < RPW; ++r) {
+        uint row = (gl_WorkGroupID.x * NW + wv) * RPW + r;
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            float t = subgroupAdd(acc[r][c]);
+            if (lane == 0u && row < pc.rows) pc.lo.v[c * pc.rows + row] = t;
+        }
+    }
+}

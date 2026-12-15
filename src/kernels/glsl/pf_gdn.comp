@@ -1,0 +1,549 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+
+// pf_gdn: the Gated DeltaNet layer of a PREFILL CHUNK (T tokens, absolute positions pos0 .. pos0+T-1), three phases in one shader
+// (push constant `phase`; spec constant 0 = workgroup size of the pipeline, a different one per phase is fine):
+//
+//   phase 0 prep : causal conv (k = 4) + SiLU of the q and k channels (and, with VMODE 0, of the v channels), L2 normalisation of q and k per K head,
+//                  k.q dot, gates beta / e = exp(g), and the running products of the decay inside every group of TB tokens (A_i = e_1 ... e_i,
+//                  IA_i = 1 / A_i; the scan's lazy scaling, see below).  grid (16 K heads, ceil(T / TPT)), TPT a multiple of TB.
+//                  Writes qh, kh [T][2048], (VMODE 0: vh [T][4096]), gate [T][32][4] = (beta, A, IA, kq) (kq = khat . qhat of the K head), eg [T][32] = e.
+//   phase 1 scan : the delta rule over the T tokens, SEQUENTIAL in t (the f32 recurrence of docs/MODEL.md 4.6 is the definition; no chunked
+//                  approximation). Workgroup b = CPG = WG / LPC * CC consecutive global state columns (see "SCAN" below); LPC lanes own one column
+//                  (128 / LPC floats of the state row in registers); per token only two LPC-lane sums (S.khat and S.qhat). The v channels are
+//                  convolved in the batch prologue (VMODE 1). Writes the raw output o [T][4096] f32.
+//   phase 2 fin  : the gated RMS norm of o (decode's arithmetic: rs, * ssm_norm, * sigmoid(z)) and its act32 (one wave per (token, head), four
+//                  blocks), and the conv ring of the last min(T,36) positions.   grid ceil(T*32 / NW) + ceil(ring_rows * 2048 / WG).
+//
+// Per token and value head h (K head kh = h mod 16), column j:  (state S[h][j][i], i = key index, fastest)
+//   S_d = e S;  kv = S_d . khat;  d = (v_j - kv) beta;  S' = S_d + khat d;  o_j = (S' . qhat) / sqrt(128)
+// computed as   kv = e (S.khat),  o = (e (S.qhat) + d (khat.qhat)) / sqrt(128),  S' = e S + khat d   (the old state is read once for both dots).
+//
+// LAZY SCALING (LAZY = 1, the default): in a batch of TB tokens the register state is kept as Sh = S / A (A the running product of e since the
+// batch start, so Sh = S at the batch start): token i needs S_d = A_i Sh (a scalar times the stored state), and the update
+//   S' = e S + khat d  =  A_i (Sh + khat (d / A_i))     i.e.   Sh' = Sh + khat (d IA_i)
+// is ONE fma per element instead of two (no multiplication by e). At the end of the batch S = A_last Sh (one multiplication per element per
+// batch). The same maths in exact arithmetic; the rounding differs from the sequential form by a few ulps of the scalar factors. A batch whose
+// A_last is below 2^-80 (strong decay: e very small; also e = 0) runs the plain sequential body (the scale would leave the f32 range).
+// Chunk invariance is bit exact when the chunk starts are multiples of TB (the batches are chunk relative), otherwise equal to float rounding.
+//
+// State and ring: the state is read and written IN PLACE by its own workgroup (S layout [h][j][i] as decode). The conv ring
+// [36][ring_stride] (f32, slot = position mod 36, first 8192 floats of a slot = q|k|v raw) supplies the history of the first
+// three tokens of the chunk (positions < 0 read 0) and is rewritten by phase 2 with the raw rows of the last min(T, 36) positions,
+// exactly what gdn_delta leaves.  z is read from the raw rows (raw + 8192, the merged [T][12288] layout).
+//
+// Layout of the push block, specialisation constants and grids: the source of defs/pf_gdn.cpp and engine/prefill_plan.cpp.
+// rue:base
+// rue:variant pf_gdn_p0 PHASEMASK=1
+// rue:variant pf_gdn_p1 PHASEMASK=2
+// rue:variant pf_gdn_p2 PHASEMASK=4
+layout(local_size_x_id = 0) in;
+layout(constant_id = 2) const uint LPC = 8;      // lanes per column: 2, 4, 8, 16 (128 / LPC floats of state per lane)
+layout(constant_id = 3) const uint TB = 16;      // tokens per LDS batch of the scan (and per group of the running decay products)
+layout(constant_id = 4) const uint TPT = 16;     // tokens per workgroup of the prep phase (multiple of TB and of GT)
+layout(constant_id = 6) const uint LAZY = 1;     // 1: lazy scaling (fast body), 0: always the sequential body
+layout(constant_id = 9) const uint UNR = 1;      // scan: token body unrolled UNR times (measured: no gain)
+layout(constant_id = 8) const uint VMODE = 1;    // 0: prep writes the v conv outputs (vh), 1: the scan computes them in its batch prologue (raw taps + silu)
+layout(constant_id = 7) const uint CC = 1;       // state columns per lane group (1, 2, 4): a lane holds CC state rows of 128 / LPC keys; the k / q operands read from LDS serve all of them
+
+layout(push_constant, std430) uniform PC {
+    RoF32 raw;       // [T][raw_stride] f32: merged projection, q|k|v 8192 channels then z 4096 at +8192
+    RwF32 ring;      // [36][ring_stride] f32
+    RoF32 ba;        // [T][64] beta_raw[0..31], alpha[32..63]
+    RoF32 convw;     // [8192][4] ssm_conv1d, tap 0 = oldest
+    RoF32 ssm_a;     // [32]
+    RoF32 dtb;       // [32]
+    RoF32 nrm;       // [128] ssm_norm
+    RwF32 state;     // [32][128][128] in / out (in place)
+    RwF32 qh;        // [T][2048]  scratch: normalised q
+    RwF32 kh;        // [T][2048]  scratch: normalised k
+    RwF32 vh;        // [T][4096]  scratch: conv + silu of the v channels
+    RwF32 gate;      // [T][32][4] scratch: beta, A, IA, kq
+    RwF32 eg;        // [T][32]    scratch: e
+    RwF32 of;        // [T][4096]  scratch: raw scan output o
+    uint64_t oq;     // act32 q [T][4096] bytes
+    uint64_t od;     // act32 d [T][128]
+    uint64_t os_;    // act32 s [T][256]
+    uint64_t pad_;
+    uint T, pos0, raw_stride, ring_stride;
+    uint phase, ring_rows, flags, pad0;
+} pc;
+
+const uint WG = gl_WorkGroupSize.x;
+const uint NW = WG / 32u;
+const uint RING = 36u;
+const uint GT = 8u;                       // prep: tokens per reduction group
+const uint ACT = WG < 128u ? WG : 128u;   // prep: lanes that own channels
+const uint CPL = 128u / ACT;              // prep: channels per lane (1 for wg >= 128, 4 for wg = 32)
+const uint CPG = WG / LPC * CC;           // scan: state columns per workgroup (a multiple of 4; need not divide 128)
+const uint NV = 32u / LPC;                // scan: vec4 of state per lane
+const float EPS = 1e-6;
+const float OSCALE = 0.08838834764831845;
+const float AMIN = 8.2718061255302767e-25;   // 2^-80: below this the lazy scale is not used for the batch
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer RwF4s { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RoF4s { vec4 v[]; };
+
+#ifndef PHASEMASK
+#define PHASEMASK 7          // bit 0 prep, bit 1 scan, bit 2 fin: the engine uses one shader per phase (only that phase's LDS is allocated)
+#endif
+const uint HS = (128u % CPG == 0u) ? 1u : 2u;   // head slots of the scan's LDS operands: a workgroup of CPG columns spans at most 2 value heads when CPG does not divide 128
+#if (PHASEMASK & 1) != 0
+shared float sh_red[2u * GT * 3u * 16u];     // prep: [buf][g][3][wave] (up to 16 waves)
+shared float sh_pe[TPT * 2u];                // prep: e of (token, head pair)
+shared float sh_pb[TPT * 2u];                // prep: beta
+shared float sh_pk[TPT];                     // prep: kq
+#endif
+#if (PHASEMASK & 2) != 0
+shared vec4 sh_k[HS * TB * 32u];             // scan: khat [slot][tb][128]
+shared vec4 sh_q[HS * TB * 32u];             // scan: qhat
+shared vec4 sh_g[HS * TB];                   // scan: beta, A, IA, kq
+shared float sh_e[HS * TB];                  // scan: e
+shared float sh_v[TB * CPG];                 // scan: v conv outputs
+shared float sh_o[TB * CPG];                 // scan: o
+#endif
+
+float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+// raw q|k|v channel `ch` of chunk token tt (tt < 0: the conv ring; positions < 0 read 0)
+float hist(int tt, uint ch) {
+    if (tt >= 0) return RUE_PTR(RoF32, pc.raw, (uint(tt) * pc.raw_stride + ch) * 4u).v[0];
+    int p = int(pc.pos0) + tt;
+    return p < 0 ? 0.0 : RUE_PTR(RoF32, pc.ring, ((uint(p) % RING) * pc.ring_stride + ch) * 4u).v[0];
+}
+
+// silu(sum_k w[k] x[k]) with the instruction sequence of gdn_delta (bit-identical conv values)
+float conv_silu(vec4 w, float x0, float x1, float x2, float x3) {
+    precise float acc = w.x * x0;
+    acc = fma(w.y, x1, acc);
+    acc = fma(w.z, x2, acc);
+    acc = fma(w.w, x3, acc);
+    precise float sv = acc / (1.0 + exp(-acc));
+    return sv;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------
+#if (PHASEMASK & 1) != 0
+void phase_prep() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u, wave = tid >> 5;
+    const uint kh = gl_WorkGroupID.x;
+    const uint t0 = gl_WorkGroupID.y * TPT;
+    const bool act = tid < ACT;
+    vec4 wq[CPL], wk[CPL], wv0[CPL], wv1[CPL];
+    float qh0[CPL], qh1[CPL], qh2[CPL], kh0[CPL], kh1[CPL], kh2[CPL];
+    float va0[CPL], va1[CPL], va2[CPL], vb0[CPL], vb1[CPL], vb2[CPL];
+    [[unroll]] for (uint c = 0u; c < CPL; ++c) {
+        const uint i = tid + c * ACT;
+        const uint chq = kh * 128u + i, chk = 2048u + kh * 128u + i, chv0 = 4096u + kh * 128u + i, chv1 = 4096u + (kh + 16u) * 128u + i;
+        wq[c] = act ? RUE_PTR(RoF4s, pc.convw, chq * 16u).v[0] : vec4(0.0);
+        wk[c] = act ? RUE_PTR(RoF4s, pc.convw, chk * 16u).v[0] : vec4(0.0);
+        wv0[c] = (VMODE == 0u && act) ? RUE_PTR(RoF4s, pc.convw, chv0 * 16u).v[0] : vec4(0.0);
+        wv1[c] = (VMODE == 0u && act) ? RUE_PTR(RoF4s, pc.convw, chv1 * 16u).v[0] : vec4(0.0);
+        qh0[c] = qh1[c] = qh2[c] = kh0[c] = kh1[c] = kh2[c] = 0.0;
+        va0[c] = va1[c] = va2[c] = vb0[c] = vb1[c] = vb2[c] = 0.0;
+        if (act) {
+            qh0[c] = hist(int(t0) - 3, chq); qh1[c] = hist(int(t0) - 2, chq); qh2[c] = hist(int(t0) - 1, chq);
+            kh0[c] = hist(int(t0) - 3, chk); kh1[c] = hist(int(t0) - 2, chk); kh2[c] = hist(int(t0) - 1, chk);
+            if (VMODE == 0u) {
+                va0[c] = hist(int(t0) - 3, chv0); va1[c] = hist(int(t0) - 2, chv0); va2[c] = hist(int(t0) - 1, chv0);
+                vb0[c] = hist(int(t0) - 3, chv1); vb1[c] = hist(int(t0) - 2, chv1); vb2[c] = hist(int(t0) - 1, chv1);
+            }
+        }
+    }
+    uint buf = 0u;
+    for (uint g0 = 0u; g0 < TPT; g0 += GT) {
+        float sq[GT][CPL], sk[GT][CPL];
+        [[unroll]] for (uint g = 0u; g < GT; ++g) {
+            const uint t = t0 + g0 + g;
+            [[unroll]] for (uint c = 0u; c < CPL; ++c) {
+                const uint i = tid + c * ACT;
+                const uint chq = kh * 128u + i, chk = 2048u + kh * 128u + i, chv0 = 4096u + kh * 128u + i, chv1 = 4096u + (kh + 16u) * 128u + i;
+                float xq = 0.0, xk = 0.0, xa = 0.0, xb = 0.0;
+                if (act && t < pc.T) {
+                    xq = RUE_PTR(RoF32, pc.raw, (t * pc.raw_stride + chq) * 4u).v[0];
+                    xk = RUE_PTR(RoF32, pc.raw, (t * pc.raw_stride + chk) * 4u).v[0];
+                    if (VMODE == 0u) {
+                        xa = RUE_PTR(RoF32, pc.raw, (t * pc.raw_stride + chv0) * 4u).v[0];
+                        xb = RUE_PTR(RoF32, pc.raw, (t * pc.raw_stride + chv1) * 4u).v[0];
+                    }
+                }
+                sq[g][c] = act ? conv_silu(wq[c], qh0[c], qh1[c], qh2[c], xq) : 0.0;
+                sk[g][c] = act ? conv_silu(wk[c], kh0[c], kh1[c], kh2[c], xk) : 0.0;
+                if (VMODE == 0u && act && t < pc.T) {
+                    pc.vh.v[t * 4096u + chv0 - 4096u] = conv_silu(wv0[c], va0[c], va1[c], va2[c], xa);
+                    pc.vh.v[t * 4096u + chv1 - 4096u] = conv_silu(wv1[c], vb0[c], vb1[c], vb2[c], xb);
+                }
+                qh0[c] = qh1[c]; qh1[c] = qh2[c]; qh2[c] = xq;
+                kh0[c] = kh1[c]; kh1[c] = kh2[c]; kh2[c] = xk;
+                va0[c] = va1[c]; va1[c] = va2[c]; va2[c] = xa;
+                vb0[c] = vb1[c]; vb1[c] = vb2[c]; vb2[c] = xb;
+            }
+        }
+        [[unroll]] for (uint g = 0u; g < GT; ++g) {
+            float pa = 0.0, pb = 0.0, pc3 = 0.0;
+            [[unroll]] for (uint c = 0u; c < CPL; ++c) { pa += sq[g][c] * sq[g][c]; pb += sk[g][c] * sk[g][c]; pc3 += sq[g][c] * sk[g][c]; }
+            float a = subgroupAdd(pa);
+            float b = subgroupAdd(pb);
+            float cc = subgroupAdd(pc3);
+            if (lane == 0u) {
+                sh_red[((buf * GT + g) * 3u + 0u) * 16u + wave] = a;
+                sh_red[((buf * GT + g) * 3u + 1u) * 16u + wave] = b;
+                sh_red[((buf * GT + g) * 3u + 2u) * 16u + wave] = cc;
+            }
+        }
+        barrier();
+        [[unroll]] for (uint g = 0u; g < GT; ++g) {
+            const uint t = t0 + g0 + g;
+            float a = 0.0, b = 0.0, c = 0.0;
+            for (uint w = 0u; w < NW; ++w) {
+                a += sh_red[((buf * GT + g) * 3u + 0u) * 16u + w];
+                b += sh_red[((buf * GT + g) * 3u + 1u) * 16u + w];
+                c += sh_red[((buf * GT + g) * 3u + 2u) * 16u + w];
+            }
+            const float rq = inversesqrt(a + EPS), rk = inversesqrt(b + EPS);
+            if (act && t < pc.T) {
+                [[unroll]] for (uint cI = 0u; cI < CPL; ++cI) {
+                    const uint i = tid + cI * ACT;
+                    RUE_PTR(RwF32, pc.qh, (t * 2048u + kh * 128u + i) * 4u).v[0] = sq[g][cI] * rq;
+                    RUE_PTR(RwF32, pc.kh, (t * 2048u + kh * 128u + i) * 4u).v[0] = sk[g][cI] * rk;
+                }
+            }
+            if (tid == 0u) sh_pk[g0 + g] = (c * rq) * rk;
+            // gates of the two value heads kh and kh + 16 (lanes 2g, 2g+1)
+            if (tid == 2u * g || tid == 2u * g + 1u) {
+                const uint hh = tid & 1u;
+                const uint h = kh + 16u * hh;
+                float bv = 0.0, ev = 1.0;
+                if (t < pc.T) {
+                    precise float braw = pc.ba.v[t * 64u + h];
+                    precise float a2 = pc.ba.v[t * 64u + 32u + h] + pc.dtb.v[h];
+                    precise float tt = exp(a2);
+                    precise float sp = a2 > 20.0 ? a2 : (tt < 2.44140625e-4 ? tt * fma(-0.5, tt, 1.0) : log(1.0 + tt));
+                    precise float gg = sp * pc.ssm_a.v[h];
+                    bv = sigmoidf(braw);
+                    ev = exp(gg);
+                    pc.eg.v[t * 32u + h] = ev;
+                }
+                sh_pb[(g0 + g) * 2u + hh] = bv;
+                sh_pe[(g0 + g) * 2u + hh] = ev;
+            }
+        }
+        buf ^= 1u;
+    }
+    barrier();
+    // running products of e inside each group of TB tokens, one lane per value head of the pair (sequential: TB steps)
+    if (tid < 2u) {
+        float A = 1.0;
+        for (uint i = 0u; i < TPT; ++i) {
+            const uint t = t0 + i;
+            if (t >= pc.T) break;
+            if ((i % TB) == 0u) A = 1.0;
+            A = A * sh_pe[i * 2u + tid];
+            const float IA = 1.0 / A;
+            const uint h = kh + 16u * tid;
+            RUE_PTR(RwF4s, pc.gate, (t * 32u + h) * 16u).v[0] = vec4(sh_pb[i * 2u + tid], A, IA, sh_pk[i]);
+        }
+    }
+}
+
+#endif
+
+#if (PHASEMASK & 2) != 0
+// ---------------------------------------------------------------------------------------------------------------------------
+// SCAN. Workgroup b owns the CPG consecutive global columns gc = b * CPG + 0 .. CPG - 1 of the 4096 (value head h = gc / 128, column j = gc % 128; the
+// state row of a column is state[gc * 128 ..], the o value of token t is of[t * 4096 + gc], the v channel is 4096 + gc): CPG need not divide 128 (the
+// workgroup may span two value heads, "head slots" 0 / 1 of its LDS operands) and the last workgroup may be partial. A wave owns 32 / LPC * CC
+// consecutive columns (a multiple of 4, so never across a head boundary).
+//
+// Registers that carry the operands of one batch from global memory to LDS: the loads of batch n + 1 are issued before the tokens of batch n
+// compute, so their latency overlaps with the recurrence.
+const uint PI = (HS * TB * 32u + WG - 1u) / WG;  // khat / qhat float4 per lane
+const uint PV = (TB * CPG + WG - 1u) / WG;       // v items per lane
+struct Pre {
+    vec4 k[PI], q[PI];
+    vec4 g;
+    float e;
+    float v[PV];
+    vec4 cw[PV];          // VMODE 1: conv taps and the four raw inputs of each v item
+    float x[PV][4];
+};
+
+void load_batch(uint tb0, uint tid, uint hb, uint gc0, inout Pre p) {
+    const uint nb = min(TB, pc.T - tb0);
+    [[unroll]] for (uint i = 0u; i < PI; ++i) {
+        const uint u = tid + i * WG;
+        const uint hsl = u / (TB * 32u), rem = u % (TB * 32u);
+        const uint tb = rem >> 5, vi = rem & 31u;
+        const uint khd = (hb + hsl) & 15u;
+        p.k[i] = vec4(0.0); p.q[i] = vec4(0.0);
+        if (u < HS * TB * 32u && tb < nb && hb + hsl < 32u) {
+            const uint t = tb0 + tb;
+            p.k[i] = RUE_PTR(RoF4s, pc.kh, (t * 2048u + khd * 128u + vi * 4u) * 4u).v[0];
+            p.q[i] = RUE_PTR(RoF4s, pc.qh, (t * 2048u + khd * 128u + vi * 4u) * 4u).v[0];
+        }
+    }
+    p.g = vec4(0.0, 1.0, 1.0, 0.0);
+    p.e = 1.0;
+    if (tid < HS * TB) {
+        const uint hsl = tid / TB, tb = tid % TB;
+        if (tb < nb && hb + hsl < 32u) {
+            const uint t = tb0 + tb, h = hb + hsl;
+            p.g = RUE_PTR(RoF4s, pc.gate, (t * 32u + h) * 16u).v[0];
+            p.e = pc.eg.v[t * 32u + h];
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < PV; ++i) {
+        const uint u = tid + i * WG;
+        const uint tb = u / CPG, c = u % CPG;
+        p.v[i] = 0.0;
+        p.cw[i] = vec4(0.0);
+        p.x[i][0] = 0.0; p.x[i][1] = 0.0; p.x[i][2] = 0.0; p.x[i][3] = 0.0;
+        if (tb < nb && gc0 + c < 4096u) {
+            if (VMODE == 0u) {
+                p.v[i] = RUE_PTR(RoF32, pc.vh, ((tb0 + tb) * 4096u + gc0 + c) * 4u).v[0];
+            } else {
+                const int t = int(tb0 + tb);
+                const uint ch = 4096u + gc0 + c;
+                p.cw[i] = RUE_PTR(RoF4s, pc.convw, ch * 16u).v[0];
+                p.x[i][0] = hist(t - 3, ch); p.x[i][1] = hist(t - 2, ch); p.x[i][2] = hist(t - 1, ch); p.x[i][3] = hist(t, ch);
+            }
+        }
+    }
+}
+
+void store_batch(uint tid, in Pre p) {
+    [[unroll]] for (uint i = 0u; i < PI; ++i) {
+        const uint u = tid + i * WG;
+        if (u < HS * TB * 32u) { sh_k[u] = p.k[i]; sh_q[u] = p.q[i]; }
+    }
+    if (tid < HS * TB) { sh_g[tid] = p.g; sh_e[tid] = p.e; }
+    [[unroll]] for (uint i = 0u; i < PV; ++i) {
+        const uint u = tid + i * WG;
+        if (u < TB * CPG) sh_v[u] = VMODE == 0u ? p.v[i] : conv_silu(p.cw[i], p.x[i][0], p.x[i][1], p.x[i][2], p.x[i][3]);
+    }
+}
+
+// the o rows of the batch starting at token tb0 go from LDS to global memory (coalesced float4)
+void write_o(uint tb0, uint tid, uint gc0) {
+    const uint nb = min(TB, pc.T - tb0);
+    const uint C4 = CPG / 4u;
+    [[unroll]] for (uint i = 0u; i < (TB * C4 + WG - 1u) / WG; ++i) {
+        const uint u = tid + i * WG;
+        const uint tb = u / C4, c4 = u % C4;
+        if (tb < nb && u < TB * C4 && gc0 + c4 * 4u < 4096u) {
+            const uint b = tb * CPG + c4 * 4u;
+            RUE_PTR(RwF4s, pc.of, ((tb0 + tb) * 4096u + gc0 + c4 * 4u) * 4u).v[0] = vec4(sh_o[b], sh_o[b + 1u], sh_o[b + 2u], sh_o[b + 3u]);
+        }
+    }
+}
+
+// one token of the lazily scaled recurrence (state in registers, k / q operands from LDS slot hsl)
+void tok_fast(uint i, uint hsl, uint colb, uint l, inout vec4 S[CC][NV]) {
+    const vec4 g = sh_g[hsl * TB + i];
+    const uint kb = (hsl * TB + i) * 32u + l;
+    vec4 K4[NV];
+    float kx[CC], ky[CC], kz[CC], kw[CC], qx[CC], qy[CC], qz[CC], qw[CC];
+    [[unroll]] for (uint c = 0u; c < CC; ++c) { kx[c] = 0.0; ky[c] = 0.0; kz[c] = 0.0; kw[c] = 0.0; qx[c] = 0.0; qy[c] = 0.0; qz[c] = 0.0; qw[c] = 0.0; }
+    [[unroll]] for (uint m = 0u; m < NV; ++m) {
+        const vec4 k4 = sh_k[kb + LPC * m];
+        const vec4 q4 = sh_q[kb + LPC * m];
+        K4[m] = k4;
+        [[unroll]] for (uint c = 0u; c < CC; ++c) {
+            const vec4 s4 = S[c][m];
+            kx[c] = fma(s4.x, k4.x, kx[c]); ky[c] = fma(s4.y, k4.y, ky[c]); kz[c] = fma(s4.z, k4.z, kz[c]); kw[c] = fma(s4.w, k4.w, kw[c]);
+            qx[c] = fma(s4.x, q4.x, qx[c]); qy[c] = fma(s4.y, q4.y, qy[c]); qz[c] = fma(s4.z, q4.z, qz[c]); qw[c] = fma(s4.w, q4.w, qw[c]);
+        }
+    }
+    float uk[CC], wq[CC];
+    [[unroll]] for (uint c = 0u; c < CC; ++c) { uk[c] = (kx[c] + ky[c]) + (kz[c] + kw[c]); wq[c] = (qx[c] + qy[c]) + (qz[c] + qw[c]); }
+    [[unroll]] for (uint sx = 1u; sx < LPC; sx <<= 1)
+        [[unroll]] for (uint c = 0u; c < CC; ++c) { uk[c] += subgroupShuffleXor(uk[c], sx); wq[c] += subgroupShuffleXor(wq[c], sx); }
+    float cv[CC];
+    [[unroll]] for (uint c = 0u; c < CC; ++c) {
+        const float vv = sh_v[i * CPG + colb + c];
+        const float d = (vv - g.y * uk[c]) * g.x;
+        const float o = fma(g.w, d, g.y * wq[c]) * OSCALE;
+        if (l == 0u) sh_o[i * CPG + colb + c] = o;
+        cv[c] = d * g.z;
+    }
+    [[unroll]] for (uint c = 0u; c < CC; ++c) {
+        const vec4 c4 = vec4(cv[c]);
+        [[unroll]] for (uint m = 0u; m < NV; ++m) S[c][m] = fma(K4[m], c4, S[c][m]);
+    }
+}
+
+// one token of the plain sequential recurrence (e applied to the state)
+void tok_slow(uint i, uint hsl, uint colb, uint l, inout vec4 S[CC][NV]) {
+    const vec4 g = sh_g[hsl * TB + i];
+    const float e = sh_e[hsl * TB + i];
+    const uint kb = (hsl * TB + i) * 32u + l;
+    vec4 K4[NV];
+    float kx[CC], ky[CC], kz[CC], kw[CC], qx[CC], qy[CC], qz[CC], qw[CC];
+    [[unroll]] for (uint c = 0u; c < CC; ++c) { kx[c] = 0.0; ky[c] = 0.0; kz[c] = 0.0; kw[c] = 0.0; qx[c] = 0.0; qy[c] = 0.0; qz[c] = 0.0; qw[c] = 0.0; }
+    [[unroll]] for (uint m = 0u; m < NV; ++m) {
+        const vec4 k4 = sh_k[kb + LPC * m];
+        const vec4 q4 = sh_q[kb + LPC * m];
+        K4[m] = k4;
+        [[unroll]] for (uint c = 0u; c < CC; ++c) {
+            const vec4 s4 = S[c][m];
+            kx[c] = fma(s4.x, k4.x, kx[c]); ky[c] = fma(s4.y, k4.y, ky[c]); kz[c] = fma(s4.z, k4.z, kz[c]); kw[c] = fma(s4.w, k4.w, kw[c]);
+            qx[c] = fma(s4.x, q4.x, qx[c]); qy[c] = fma(s4.y, q4.y, qy[c]); qz[c] = fma(s4.z, q4.z, qz[c]); qw[c] = fma(s4.w, q4.w, qw[c]);
+        }
+    }
+    float uk[CC], wq[CC];
+    [[unroll]] for (uint c = 0u; c < CC; ++c) { uk[c] = (kx[c] + ky[c]) + (kz[c] + kw[c]); wq[c] = (qx[c] + qy[c]) + (qz[c] + qw[c]); }
+    [[unroll]] for (uint sx = 1u; sx < LPC; sx <<= 1)
+        [[unroll]] for (uint c = 0u; c < CC; ++c) { uk[c] += subgroupShuffleXor(uk[c], sx); wq[c] += subgroupShuffleXor(wq[c], sx); }
+    float dv[CC];
+    [[unroll]] for (uint c = 0u; c < CC; ++c) {
+        const float vv = sh_v[i * CPG + colb + c];
+        const float d = (vv - e * uk[c]) * g.x;
+        const float o = fma(e, wq[c], d * g.w) * OSCALE;
+        if (l == 0u) sh_o[i * CPG + colb + c] = o;
+        dv[c] = d;
+    }
+    [[unroll]] for (uint c = 0u; c < CC; ++c) {
+        const vec4 d4 = vec4(dv[c]);
+        [[unroll]] for (uint m = 0u; m < NV; ++m) S[c][m] = fma(K4[m], d4, S[c][m] * e);
+    }
+}
+
+void phase_scan() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint gc0 = gl_WorkGroupID.x * CPG;  // first global column of the workgroup
+    const uint hb = gc0 / 128u;               // its first value head
+    const uint colb = (tid / LPC) * CC;       // first column (inside the workgroup) of this lane group (the lane owns CC consecutive columns)
+    const uint l = tid % LPC;                 // lane inside the column
+    const uint gcol = gc0 + colb;
+    const bool live = gcol < 4096u;           // the last workgroup may be partial
+    const uint hsl = subgroupBroadcastFirst(min(gcol, 4095u) / 128u - hb);   // head slot of this wave's columns
+
+    // ---- state: vec4 vi = l + LPC * m of each column ----
+    vec4 S[CC][NV];
+    [[unroll]] for (uint c = 0u; c < CC; ++c) {
+        RwF4s sp = RUE_PTR(RwF4s, pc.state, ((gcol + c) * 128u + 4u * l) * 4u);
+        [[unroll]] for (uint m = 0u; m < NV; ++m) S[c][m] = live ? sp.v[m * LPC] : vec4(0.0);
+    }
+
+    Pre pf;
+    load_batch(0u, tid, hb, gc0, pf);
+    for (uint tb0 = 0u; tb0 < pc.T; tb0 += TB) {
+        const uint nb = min(TB, pc.T - tb0);
+        barrier();                                        // the previous batch is fully consumed (sh_o complete)
+        if (tb0 != 0u) write_o(tb0 - TB, tid, gc0);
+        store_batch(tid, pf);
+        if (tb0 + TB < pc.T) load_batch(tb0 + TB, tid, hb, gc0, pf);     // batch n + 1 loads in flight during the recurrence
+        barrier();
+        if ((pc.flags & 4u) != 0u) continue;
+        const float Alast = subgroupBroadcastFirst(sh_g[hsl * TB + nb - 1u].y);
+        if (LAZY != 0u && Alast >= AMIN) {
+            // ---- lazy scaling: Sh = S / A_i, one fma per state element for the update ----
+            uint i = 0u;
+            if (UNR > 1u) {
+                [[dont_unroll]] for (; i + UNR <= nb; i += UNR) {
+                    [[unroll]] for (uint u = 0u; u < UNR; ++u) tok_fast(i + u, hsl, colb, l, S);
+                }
+            }
+            [[dont_unroll]] for (; i < nb; ++i) tok_fast(i, hsl, colb, l, S);
+            [[unroll]] for (uint c = 0u; c < CC; ++c)
+                [[unroll]] for (uint m = 0u; m < NV; ++m) S[c][m] *= Alast;
+        } else {
+            // ---- sequential body (e applied to the state every token) ----
+            [[dont_unroll]] for (uint i = 0u; i < nb; ++i) tok_slow(i, hsl, colb, l, S);
+        }
+    }
+    barrier();
+    if (pc.T != 0u) write_o(((pc.T - 1u) / TB) * TB, tid, gc0);
+    if (live) {
+        [[unroll]] for (uint c = 0u; c < CC; ++c) {
+            RwF4s sp = RUE_PTR(RwF4s, pc.state, ((gcol + c) * 128u + 4u * l) * 4u);
+            [[unroll]] for (uint m = 0u; m < NV; ++m) sp.v[m * LPC] = S[c][m];
+        }
+    }
+}
+
+#endif
+
+#if (PHASEMASK & 4) != 0
+// ---------------------------------------------------------------------------------------------------------------------------
+void phase_fin() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u, wave = tid >> 5;
+    const uint nd = (pc.T * 32u + NW - 1u) / NW;           // workgroups doing the gated norm
+    if (gl_WorkGroupID.x < nd) {
+        // one wave per (token, value head): u_j = ((o_j * rs) * nrm_j) * sigmoid(z_j), act32 of the four blocks of 32 columns.
+        // Lane L owns the columns 4L .. 4L+3 (one float4 of o, z and nrm): the block b = L / 8 is a cluster of 8 lanes, so the quantiser's
+        // block maximum is a cluster-8 maximum and a block costs 4 elements per lane instead of 1 element per lane per call of act32_block;
+        // the arithmetic of every step is the one of act32_block (same inv127 / div127 helpers, same rounding: bit-identical words).
+        const uint th = gl_WorkGroupID.x * NW + wave;
+        if (th < pc.T * 32u) {
+            const uint t = th >> 5, h = th & 31u;
+            const vec4 o4 = RUE_PTR(RoF4s, pc.of, (t * 4096u + h * 128u + lane * 4u) * 4u).v[0];
+            const vec4 z4 = RUE_PTR(RoF4s, pc.raw, (t * pc.raw_stride + 8192u + h * 128u + lane * 4u) * 4u).v[0];
+            const vec4 n4 = RUE_PTR(RoF4s, pc.nrm, lane * 16u).v[0];
+            const float sumsq = subgroupAdd((o4.x * o4.x + o4.y * o4.y) + (o4.z * o4.z + o4.w * o4.w));
+            precise float mean = sumsq / 128.0;
+            precise float scale = 1.0 / sqrt(mean + EPS);
+            float u[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                precise float y = o4[i] * scale;
+                y = y * n4[i];
+                precise float uu = y * sigmoidf(z4[i]);
+                u[i] = uu;
+            }
+            float a[4];
+            bool nan4[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) { nan4[i] = isnan(u[i]); a[i] = nan4[i] ? 0.0 : abs(u[i]); }
+            const float m = subgroupClusteredMax(max(max(a[0], a[1]), max(a[2], a[3])), 8);
+            const bool ok = (m >= ACT32_MIN_MAXABS) && (m <= ACT32_FLT_MAX);
+            const float ms = ok ? m : 1.0;
+            const float inv = act32_inv127(ms);
+            const float d = act32_div127(ms);
+            uint word = 0u;
+            int ssum = 0;
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const float vv = nan4[i] ? 0.0 : u[i];
+                const float r = clamp(roundEven(vv * inv), -127.0, 127.0);
+                const int q = ok ? int(r) : 0;
+                word |= (uint(q) & 255u) << (8u * i);
+                ssum += q;
+            }
+            const int sh = subgroupClusteredAdd(ssum, 4);
+            const uint fb = t * 128u + h * 4u + (lane >> 3);
+            RUE_PTR(RwU32, pc.oq, fb * 32u + (lane & 7u) * 4u).v[0] = word;
+            if ((lane & 7u) == 0u) RUE_PTR(RwF32, pc.od, fb * 4u).v[0] = ok ? d : 0.0;
+            if ((lane & 3u) == 0u) RUE_PTR(RwI32, pc.os_, fb * 8u + ((lane >> 2) & 1u) * 4u).v[0] = sh;
+        }
+    } else {
+        // ring: the raw q|k|v rows (8192 floats) of the last ring_rows positions go to slot (position mod 36)
+        const uint e4 = (gl_WorkGroupID.x - nd) * WG + tid;      // float4 index over ring_rows * 2048
+        const uint row = e4 / 2048u, c4 = e4 % 2048u;
+        if (row < pc.ring_rows) {
+            const uint tt = pc.T - pc.ring_rows + row;
+            const uint slot = (pc.pos0 + tt) % RING;
+            RUE_PTR(RwF4s, pc.ring, (slot * pc.ring_stride + c4 * 4u) * 4u).v[0] = RUE_PTR(RoF4s, pc.raw, (tt * pc.raw_stride + c4 * 4u) * 4u).v[0];
+        }
+    }
+}
+#endif
+
+void main() {
+#if (PHASEMASK & 1) != 0
+    if (pc.phase == 0u) { phase_prep(); return; }
+#endif
+#if (PHASEMASK & 2) != 0
+    if (pc.phase == 1u) { phase_scan(); return; }
+#endif
+#if (PHASEMASK & 4) != 0
+    if (pc.phase == 2u) { phase_fin(); return; }
+#endif
+}

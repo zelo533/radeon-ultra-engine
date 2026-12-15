@@ -1,0 +1,83 @@
+== plain ==
+The quick brown fox jumps over the lazy dog. It's 5 o'clock; we're done, they'd say.
+
+== whitespace ==
+A B  C   D    E	F		G 	 H
+
+
+  leading two
+	tab-led
+    four spaces
+                                        x
+									y
+trailing spaces   
+nbsp:  |ideographic space:　|thin: |zero-width:​‌‍|BOM:﻿|
+CRLF line
+next
+
+== code ==
+```python
+def fib(n: int) -> int:
+    """Return the n-th Fibonacci number."""
+    a, b = 0, 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+
+print(f"{fib(10)=}", [x**2 for x in range(5) if x % 2 == 0], {'k': None, "t": True})
+```
+```c
+#include <stdio.h>
+int main(void){ unsigned long long x = 0xDEADBEEFull; printf("%llu\n", x >> 3); return x != 0; }
+```
+SELECT u.id, COUNT(*) AS n FROM users u LEFT JOIN orders o ON o.uid = u.id WHERE o.ts >= '2026-12-01' GROUP BY 1 HAVING n > 3;
+{"a": [1, 2.5, -3e-4, null, true], "nested": {"s": "line\nbreak \u00e9"}}
+regex: ^(?:[a-z0-9_.+-]+)@(?:[a-z0-9-]+\.)+[a-z]{2,}$ | path: C:\Users\Name\file.txt | url: https://example.com/a/b?c=d&e=f#frag
+
+== numbers ==
+0 1 2 10 100 1000 12345 123456789 1234567890123456789012345678901234567890
+3.14159265358979 -0.0 1e-5 6.02214076E+23 0x7fffffff 0b101010 0o777 1_000_000 007 1,234,567.89 12:34:56.789 2026-12-12T23:59:59Z +1 (555) 010-9999 $19.99 100% 1/3 5^3 x_1 x_{10}
+
+== CJK ==
+今天天气很好，我们去公园玩吧。「引用」、『二重』——标点！ 日本語の文章です。ひらがなとカタカナと漢字。 한국어 문장입니다. 繁體中文測試。
+
+== other scripts ==
+Español: ¿Cómo estás? Straße, naïve café, Ångström, Łódź, İstanbul. Русский текст, Ελληνικά. العربية من اليمين إلى اليسار עברית हिन्दी ไทย ትግርኛ
+combining: é (e + U+0301) vs é (U+00E9), ạ̈, Z͑ͫ̓ͪ̂ͫ̽͏̴̙̤̞͉͚̯̞̠͍A̴̵̜̰͔ͫ͗͢L̠ͨͧͩ͘G̴̻͈͍͔̹̑͗̎̅͛́Ǫ̵̹̻̝̳͂̌̌͘!͖̬̰̙̗̿̋ͥͥ̂ͣ̐́́͜͞
+
+== emoji ==
+😀 😂 👍🏽 🧑‍💻 👨‍👩‍👧‍👦 🇺🇸 🇩🇪 ❤️ ❤ ★ ✓ → ⇒ × ÷ ≈ ≠ ∞ π ∑ ∫ ± ° ™ © € £ ¥ 🚀🚀🚀 𝕏 💩
+
+== special tokens inside text ==
+plain text then <|im_start|>user
+hello<|im_end|>
+<|im_start|>assistant
+<think>
+reasoning here
+</think>
+answer<|endoftext|> and <tool_call>{"name": "f"}</tool_call> <|fim_prefix|>a<|fim_suffix|>b<|fim_middle|> <|vision_start|><|image_pad|><|vision_end|> <|im_ and <|im_start| and <|im_start|x> and <<|im_end|>> </s> <s> [INST] <unk> <pad> <bos> <eos>
+
+== markdown ==
+# Title
+
+| a | b |
+|---|---|
+| 1 | 2 |
+
+- item one
+  - nested **bold** _italic_ `code`
+> quote
+
+[link](http://x.y) ![img](a.png)
+---
+
+== long repeats ==
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+abababababababababababababababababababababababababababababababababababababababab
+============================================================
+- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - 
+………………………………
+word word word word word word word word word word word word word word word word word word word word word word word word word 
+
+== end without newline ==
+last line with no trailing newline

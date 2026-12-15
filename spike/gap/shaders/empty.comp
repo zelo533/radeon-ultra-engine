@@ -1,0 +1,4 @@
+#version 450
+// Does nothing: isolates dispatch + barrier cost from the memory latency of the +1 kernel.
+layout(local_size_x = 32) in;
+void main() { }

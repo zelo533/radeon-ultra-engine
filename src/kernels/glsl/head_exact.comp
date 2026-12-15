@@ -1,0 +1,152 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+// head_exact: exact Q6_K logits of the output head for COLS columns (weights read once for all columns), plus the top-K_OUT list of
+// every workgroup of 1,024 rows (a WG = 8 waves x 128 rows; the wave of one row = wave32, lane layout in include/head_q6.glsl).
+//   MODE 0: the full head. grid (ceil(rows / 1024), 1): list (c, wg) is written to  lst[(c * nwg + wg) * 20 ..]; with WRITE_LOGITS the
+//           logits of column c go to logits[c * rows + row].
+//   MODE 1: fallback: grid (n_pairs, 1), COLS must be 1; pair p = pairs[p] = (column << 16) | wg, its list goes to lst[p * 20 ..]; the
+//           pair count is read from cnt[0] (the indirect dispatch has no inactive tail, the check is a guard).
+// SAMPLING NOISE: pc.samp != 0 and bit 0 of the column's record word 0 (see head_pre.comp): the values ranked and listed are q = fma(z, a, g(seed, pos,
+// row)) instead of the logit z (the logits buffer still receives z). Used by the full-head form of Gumbel-max sampling.
+// LSE = 1 (MODE 0): lse[(c * nwg + wg) * 2] = M, +1 = S where M = the largest raw logit of the workgroup (-inf when it has no valid row) and
+// S = sum over its valid rows of rue_exp(z - M) (deterministic: per wave the lane partials in row order m = 0..3 against the wave maximum, butterfly over the lanes,
+// then S = sum over the 8 waves, in order, of s_w * rue_exp(m_w - M)). head_final turns these into the softmax denominator of top-p sampling over the whole vocabulary.
+// A list is sorted by value (largest first, ties: lowest row id), padded with (HEAD_NO_ID, -inf). K_OUT = 1 is the greedy case.
+// Weights: pre array (hi2 + scales + d) and low array (ql); no GGUF copy exists on the GPU.
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint K_OUT = 20;
+layout(constant_id = 3) const uint MODE = 0;
+layout(constant_id = 4) const uint WRITE_LOGITS = 0;
+layout(constant_id = 5) const uint RPW = 4;          // rows in flight per wave (must divide 32)
+layout(constant_id = 6) const uint LSE = 0;          // 1 (MODE 0): also write the log-sum-exp parts of the raw logits per workgroup (see below)
+#include "head_q6.glsl"
+#include "head_gumbel.glsl"
+layout(push_constant, std430) uniform PC {
+    uint64_t pre; uint64_t low; uint64_t xq; uint64_t xd; uint64_t xs;
+    uint64_t logits; uint64_t lst_id; uint64_t lst_val; uint64_t pairs; uint64_t cnt; uint64_t samp; uint64_t lse;
+    uint rows; uint nwg; uint samp_stride; uint pad0;
+} pc;
+
+shared float sl_v[COLS * 256u];
+shared uint sl_i[COLS * 256u];
+shared float lse_m[COLS * 8u];
+shared float lse_s[COLS * 8u];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    uint wg, col0 = 0u, olist;
+    if (MODE == 0u) {
+        wg = gl_WorkGroupID.x;
+        olist = wg;
+    } else {
+        RoU32 cp = RoU32(pc.cnt);
+        if (gl_WorkGroupID.x >= cp.v[0]) return;
+        RoU32 pp = RUE_PTR(RoU32, pc.pairs, gl_WorkGroupID.x * 4u);
+        uint pr = pp.v[0];
+        wg = pr & 0xFFFFu;
+        col0 = pr >> 16;
+        olist = gl_WorkGroupID.x;
+    }
+    head_stage_x(pc.xq, pc.xd, pc.xs, col0);
+    const uint rows = pc.rows;
+    const uint rbase = wg * 1024u + wave * 128u;
+    float keep[COLS * 4u];
+    for (uint i = 0u; i < COLS * 4u; i++) keep[i] = HEAD_NEG_INF;
+    [[unroll]] for (uint m = 0u; m < 4u; m++) {
+        for (uint rr = 0u; rr < 32u; rr += RPW) {
+            uvec4 qh[RPW], qa[RPW], qb[RPW];
+            uvec2 scw[RPW];
+            uint dw[RPW];
+            for (uint i = 0u; i < RPW; i++) {
+                uint row = min(rbase + m * 32u + rr + i, rows - 1u);
+                head_load_pre(pc.pre, row, qh[i], scw[i], dw[i]);
+                head_load_low(pc.low, row, qa[i], qb[i]);
+            }
+            for (uint c = 0u; c < COLS; c++) {
+                for (uint i = 0u; i < RPW; i++) {
+                    float s = head_wave_sum(head_part_exact(qh[i], qa[i], qb[i], scw[i], dw[i], c));
+                    if (lane == rr + i) keep[c * 4u + m] = s;
+                }
+            }
+        }
+    }
+    for (uint c = 0u; c < COLS; c++) {
+        float v[8]; uint id[8];
+        bool noise = false; float na = 1.0; uint npos = 0u; uvec2 nseed = uvec2(0u);
+        if (pc.samp != uint64_t(0)) {
+            RoU32 r = RUE_PTR(RoU32, pc.samp, (col0 + c) * pc.samp_stride);
+            noise = (r.v[0] & 1u) != 0u;
+            if (noise) { na = uintBitsToFloat(r.v[1]); npos = r.v[2]; nseed = uvec2(r.v[3], r.v[4]); }
+        }
+        [[unroll]] for (uint m = 0u; m < 4u; m++) {
+            uint row = rbase + m * 32u + lane;
+            float s = keep[c * 4u + m];
+            bool ok = row < rows;
+            if (WRITE_LOGITS != 0u && ok) { RwF32 lp = RUE_PTR(RwF32, pc.logits, ((col0 + c) * rows + row) * 4u); lp.v[0] = s; }
+            if (noise && ok) s = fma(s, na, rue_gumbel(nseed, npos, row));
+            v[m] = ok ? head_canon(s) : HEAD_NEG_INF;
+            id[m] = ok ? row : HEAD_NO_ID;
+            v[m + 4u] = HEAD_NEG_INF; id[m + 4u] = HEAD_NO_ID;
+        }
+        if (LSE != 0u) {
+            float zm = HEAD_NEG_INF;
+            float zv[4];
+            [[unroll]] for (uint m = 0u; m < 4u; m++) {
+                uint row = rbase + m * 32u + lane;
+                zv[m] = row < rows ? head_canon(keep[c * 4u + m]) : HEAD_NEG_INF;
+                zm = max(zm, zv[m]);
+            }
+            float wm = subgroupMax(zm);
+            float zs = 0.0;
+            if (wm != HEAD_NEG_INF) {
+                [[unroll]] for (uint m = 0u; m < 4u; m++) { precise float e = rue_exp(zv[m] - wm); zs = zs + e; }
+            }
+            precise float wsum = head_wave_sum(zs);
+            if (lane == 0u) { lse_m[c * 8u + wave] = wm; lse_s[c * 8u + wave] = wsum; }
+        }
+        float lv = HEAD_NEG_INF; uint li = HEAD_NO_ID;
+        for (uint t = 0u; t < K_OUT; t++) {
+            float gv; uint gid;
+            head_wave_pick(v, id, gv, gid);
+            if (lane == t) { lv = gv; li = gid; }
+        }
+        sl_v[c * 256u + wave * 32u + lane] = lv;
+        sl_i[c * 256u + wave * 32u + lane] = li;
+    }
+    barrier();
+    if (wave == 0u) {
+        for (uint c = 0u; c < COLS; c++) {
+            float v[8]; uint id[8];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) { v[e] = sl_v[c * 256u + e * 32u + lane]; id[e] = sl_i[c * 256u + e * 32u + lane]; }
+            RwU32 oi = RUE_PTR(RwU32, pc.lst_id, ((MODE == 0u ? (col0 + c) * pc.nwg + olist : olist) * 20u) * 4u);
+            RwF32 ov = RUE_PTR(RwF32, pc.lst_val, ((MODE == 0u ? (col0 + c) * pc.nwg + olist : olist) * 20u) * 4u);
+            for (uint t = 0u; t < K_OUT; t++) {
+                float gv; uint gid;
+                head_wave_pick(v, id, gv, gid);
+                if (lane == t) { oi.v[t] = gid; ov.v[t] = gv; }
+            }
+            if (lane >= K_OUT && lane < 20u) { oi.v[lane] = HEAD_NO_ID; ov.v[lane] = HEAD_NEG_INF; }
+            if (LSE != 0u && lane == 0u) {
+                float M = HEAD_NEG_INF;
+                for (uint w = 0u; w < 8u; w++) M = max(M, lse_m[c * 8u + w]);
+                precise float S = 0.0;
+                if (M != HEAD_NEG_INF) {
+                    for (uint w = 0u; w < 8u; w++) {
+                        precise float t = lse_s[c * 8u + w] * rue_exp(lse_m[c * 8u + w] - M);
+                        S = S + t;
+                    }
+                }
+                RwF32 lp = RUE_PTR(RwF32, pc.lse, ((((MODE == 0u ? (col0 + c) * pc.nwg + olist : olist)) * 2u)) * 4u);
+                lp.v[0] = M; lp.v[1] = S;
+            }
+        }
+    }
+}

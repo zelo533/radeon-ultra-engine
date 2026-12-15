@@ -1,0 +1,39 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+// dfl_walk: the greedy selector walk of draft_dflash2 (rows 1..7, one wave, 16 lanes = the 16 successor candidates) and the export of the round's result
+// to the host-visible output block:  token[8], choice[8], conf[8] (as floats), cand[8][16], logit[8][16]  (see DrafterGpu::Out).
+//   a_0 = 0;  per row r: b = first index of the maximum of score[r][a_{r-1}][*];  token_r = cand[r][b];  conf_r = 1 / sum_b exp(score[b] - score[best]);  a_r = b.
+layout(local_size_x = 32) in;
+layout(push_constant, std430) uniform PC {
+    RoF32 score;      // [8][16][16]
+    RoU32 cand;       // [8][16]
+    RoF32 logit;      // [8][16]
+    RwU32 out_i;      // token[8] | choice[8] | cand[8][16]   (ints)
+    RwF32 out_f;      // conf[8] | logit[8][16]
+} pc;
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    uint a = 0u;
+    for (uint r = 1u; r < 8u; r++) {
+        const float s = (lane < 16u) ? pc.score.v[(r * 16u + a) * 16u + lane] : NEG_INF;
+        const float mx = subgroupMax(s);
+        const uint best = subgroupMin((s == mx) ? lane : 99u);
+        const float e = (lane < 16u) ? exp(s - mx) : 0.0;
+        const float sum = subgroupAdd(e);
+        if (lane == 0u) {
+            pc.out_i.v[r] = pc.cand.v[r * 16u + best];
+            pc.out_i.v[8u + r] = best;
+            pc.out_f.v[r] = 1.0 / sum;
+        }
+        a = best;
+    }
+    for (uint e = lane; e < 128u; e += 32u) {
+        pc.out_i.v[16u + e] = pc.cand.v[e];
+        pc.out_f.v[8u + e] = pc.logit.v[e];
+    }
+}

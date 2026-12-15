@@ -1,0 +1,144 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// dec_iq_mv: dense single-matrix mat-vec y = W x for an i-quant matrix in LTL (default IQ4_XS: attn_qkv_gate 12288 x 2048 in 6
+// layers, attn_q 8192 x 2048, ssm_out / attn_output 2048 x 4096 in a few layers; docs/FORMATS.md role table), act32 activations,
+// COLS columns, float row output or ring slot output chosen by the position, per-row epilogue hook (mv_epilogue.glsl, shared with
+// mv_k). Same push-constant conventions as mv_k.comp (xq/xd/xs of column 0, column
+// strides, pos / ring_len / ystride) but one matrix per dispatch.
+//
+// Mapping: a wave owns RW rows; lane l owns sub-block l of every tile of every row (K/1024 tiles per row, K % 1024 == 0), so a wave
+// reads whole tiles coalesced. The activation block of a tile is loaded once per column and shared by the RW rows. Arithmetic is
+// the canonical one of dec_iq.glsl: acc = fma(float(isum), dscale * act_d, acc) over the tiles in order, then ONE subgroupAdd.
+// Spec: 0 WG, 1 COLS, 2 RW (rows per wave), 3 TPR (tiles per row = K / 1024), 4 EPI (1: residual write-back epilogue instead of the row
+// store, the same as EPI of mv_k.comp: R[c][s][i] = fma(y, w[c][s], R[c][s][i]), w = 2 sigmoid(lo[c][256 + s] / 4), lane s = 0..3 of the wave
+// handles stream s; operands pc.R (Rin, float [COLS][4][2048]), pc.Rout (the same address for the in-place update) and pc.lo (lo_raw of column 0, column stride `ystride` BYTES); y is not stored).
+// Variants: shader name dec_iq_mv_t<type id>_tbl<0 | 1>.
+// rue:variant dec_iq_mv_t0_tbl0 IQ_T=0 
+// rue:variant dec_iq_mv_t0_tbl1 IQ_T=0 IQ_TBL_LDS=1
+// rue:variant dec_iq_mv_t0_tbl2 IQ_T=0 IQ_TBL_NONE=1
+// rue:variant dec_iq_mv_t0_tbl3 IQ_T=0 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t0_tbl4 IQ_T=0 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t0_tbl5 IQ_T=0 IQ_NODEC=1
+// rue:variant dec_iq_mv_t1_tbl0 IQ_T=1 
+// rue:variant dec_iq_mv_t1_tbl1 IQ_T=1 IQ_TBL_LDS=1
+// rue:variant dec_iq_mv_t1_tbl2 IQ_T=1 IQ_TBL_NONE=1
+// rue:variant dec_iq_mv_t1_tbl3 IQ_T=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t1_tbl4 IQ_T=1 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t1_tbl5 IQ_T=1 IQ_NODEC=1
+// rue:variant dec_iq_mv_t2_tbl0 IQ_T=2 
+// rue:variant dec_iq_mv_t2_tbl1 IQ_T=2 IQ_TBL_LDS=1
+// rue:variant dec_iq_mv_t2_tbl2 IQ_T=2 IQ_TBL_NONE=1
+// rue:variant dec_iq_mv_t2_tbl3 IQ_T=2 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t2_tbl4 IQ_T=2 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t2_tbl5 IQ_T=2 IQ_NODEC=1
+// rue:variant dec_iq_mv_t3_tbl0 IQ_T=3 
+// rue:variant dec_iq_mv_t3_tbl1 IQ_T=3 IQ_TBL_LDS=1
+// rue:variant dec_iq_mv_t3_tbl2 IQ_T=3 IQ_TBL_NONE=1
+// rue:variant dec_iq_mv_t3_tbl3 IQ_T=3 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t3_tbl4 IQ_T=3 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t3_tbl5 IQ_T=3 IQ_NODEC=1
+// rue:variant dec_iq_mv_t4_tbl0 IQ_T=4 
+// rue:variant dec_iq_mv_t4_tbl1 IQ_T=4 IQ_TBL_LDS=1
+// rue:variant dec_iq_mv_t4_tbl2 IQ_T=4 IQ_TBL_NONE=1
+// rue:variant dec_iq_mv_t4_tbl3 IQ_T=4 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t4_tbl4 IQ_T=4 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t4_tbl5 IQ_T=4 IQ_NODEC=1
+// rue:variant dec_iq_mv_t5_tbl0 IQ_T=5 
+// rue:variant dec_iq_mv_t5_tbl1 IQ_T=5 IQ_TBL_LDS=1
+// rue:variant dec_iq_mv_t5_tbl2 IQ_T=5 IQ_TBL_NONE=1
+// rue:variant dec_iq_mv_t5_tbl3 IQ_T=5 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t5_tbl4 IQ_T=5 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_mv_t5_tbl5 IQ_T=5 IQ_NODEC=1
+#include "rue_bda.glsl"
+#include "dec_iq.glsl"
+#include "act32.glsl"
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint RW = 1;
+layout(constant_id = 3) const uint TPR = 2;
+layout(constant_id = 4) const uint EPI = 0;
+#define MV_EPILOGUE_HCW
+layout(push_constant, std430) uniform PC {
+    uint64_t w;         // LTL tiles of the matrix, row r at r * TPR * IQ_TILE_BYTES
+    uint64_t xq, xd, xs;   // act32 of column 0
+    uint64_t y;         // output base
+    uint64_t R, Rout, lo;   // EPI = 1 only: residual streams in / out (the same address in the engine) and lo_raw of column 0
+    uint rows;
+    uint pos;           // position of column 0 (only when ring_len != 0)
+    uint ring_len;      // 0: column c writes at c * ystride; else slot ((pos + c) mod ring_len) * ystride
+    uint ystride;       // bytes between output columns / ring slots
+    uint xq_cs, xd_cs, xs_cs;   // bytes between the act32 arrays of consecutive columns
+} pc;
+#include "mv_epilogue.glsl"
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_LocalInvocationID.x >> 5;
+    iq_tbl_init(gl_LocalInvocationID.x, gl_WorkGroupSize.x);
+#ifdef IQ_TBL_LDS
+    barrier();
+#endif
+    const uint NW = gl_WorkGroupSize.x / 32u;
+    const uint row0 = (gl_WorkGroupID.x * NW + wave) * RW;
+    if (row0 >= pc.rows) return;
+    IqRaw raw[RW * TPR];
+    [[unroll]] for (uint r = 0u; r < RW; r++) {
+        const uint row = min(row0 + r, pc.rows - 1u);
+        const uint64_t ra = pc.w + uint64_t(row) * uint64_t(TPR * IQ_TILE_BYTES);
+        [[unroll]] for (uint t = 0u; t < TPR; t++) raw[r * TPR + t] = iq_load(ra + uint64_t(t * IQ_TILE_BYTES), lane);
+    }
+    float acc[COLS * RW];
+    [[unroll]] for (uint i = 0u; i < COLS * RW; i++) acc[i] = 0.0;
+    // EPI = 1 with few (row, column) pairs: stream weight and residual value are loaded before the dot products
+    const bool EPRE = EPI != 0u && COLS * RW <= 4u;
+    float ep_w[COLS * RW], ep_r[COLS * RW];   // unused (and removed by the compiler) unless EPRE
+    if (EPRE && lane < 4u) {
+        [[unroll]] for (uint c = 0u; c < COLS; c++)
+            [[unroll]] for (uint r = 0u; r < RW; r++) {
+                const uint row = min(row0 + r, pc.rows - 1u);
+                ep_w[c * RW + r] = mv_hcw_raw(pc.lo + uint64_t(c) * uint64_t(pc.ystride), lane);
+                ep_r[c * RW + r] = RwF32(pc.R + uint64_t(((c * 4u + lane) * 2048u + row) * 4u)).v[0];
+            }
+    }
+    [[unroll]] for (uint t = 0u; t < TPR; t++) {
+        [[unroll]] for (uint c = 0u; c < COLS; c++) {
+            uvec4 q0, q1;
+            float dv;
+            RoV4 qp = RUE_PTR(RoV4, pc.xq, c * pc.xq_cs + (t * 32u + lane) * 32u);
+            q0 = qp.v[0];
+            q1 = qp.v[1];
+            dv = RUE_PTR(RoF32, pc.xd, c * pc.xd_cs + (t * 32u + lane) * 4u).v[0];
+            [[unroll]] for (uint r = 0u; r < RW; r++) {
+                IqRaw a = raw[r * TPR + t];
+                int s = iq_isum(a, lane, q0, q1);
+                precise float f = iq_dscale(a) * dv;
+                acc[c * RW + r] = fma(float(s), f, acc[c * RW + r]);
+            }
+        }
+    }
+    const uint slot0 = (pc.ring_len != 0u) ? (pc.pos % pc.ring_len) : 0u;   // slot of column c = (pos + c) mod ring_len: one division, then +1 with a wrap (ring_len >= COLS)
+    [[unroll]] for (uint c = 0u; c < COLS; c++)
+        [[unroll]] for (uint r = 0u; r < RW; r++) {
+            float v = subgroupAdd(acc[c * RW + r]);
+            const uint row = row0 + r;
+            if (EPI != 0u) {
+                if (lane < 4u && row < pc.rows) {
+                    float w, rr;
+                    if (EPRE) { w = hc_inject_weight(ep_w[c * RW + r]); rr = ep_r[c * RW + r]; }
+                    else {
+                        w = mv_hcw_weight(pc.lo + uint64_t(c) * uint64_t(pc.ystride), lane);
+                        rr = RwF32(pc.R + uint64_t(((c * 4u + lane) * 2048u + row) * 4u)).v[0];
+                    }
+                    RwF32(pc.Rout + uint64_t(((c * 4u + lane) * 2048u + row) * 4u)).v[0] = hc_write_elem(rr, v, w);
+                }
+            } else if (lane == 0u && row < pc.rows) {
+                uint slot = c;
+                if (pc.ring_len != 0u) { slot = slot0 + c; if (slot >= pc.ring_len) slot -= pc.ring_len; }
+                uint64_t yaddr = pc.y + uint64_t(slot) * uint64_t(pc.ystride) + uint64_t(row) * uint64_t(4);
+                mv_epilogue(0u, row, c, v, yaddr);
+            }
+        }
+}

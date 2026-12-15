@@ -1,0 +1,342 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+
+// pf_attn2: flash attention of a prefill chunk, second form. Same contract, push block and results as pf_attn (read its header: the
+// domains, the unions, the maths, the lazy rescale, P rounded to f16, the act32 output), but built for wave32:
+//   * ONE HEAD = TWO WAVES (a "pair"): wave A holds the dims 0..127 of the head, wave B the dims 128..255. Each wave keeps Q for its 128 dims (8 A fragments,
+//     64 VGPR) and O for its 128 dims (8 accumulators, 64 VGPR) instead of 128 + 128: that is what makes wave32 possible (pf_attn spilled at wave32).
+//     A WMMA operand costs 1 KB of LDS read in wave32 against 2 KB in wave64 (every operand is replicated over the lane halves): the fragment traffic per
+//     WMMA is halved.
+//   * S = Q K^T is a sum over the dims: each wave computes its partial S (8 WMMA), the pair exchanges the half the partner owns through LDS (one barrier),
+//     the SOFTMAX IS SPLIT BY ROWS: wave A owns rows 0..7 of the 16-row tile (accumulator elements 0..3), wave B rows 8..15 (elements 4..7): each does the
+//     online softmax of its 8 rows only (half the VALU work of one wave per head), writes its P rows (f16) into the pair's P tile and its rescale factors;
+//     second barrier; both waves read the whole P tile as the A operand and accumulate O(own dims) += P V(own dims) (8 WMMA).
+//   * three barriers per 16-cell tile (exchange, P, K/V buffer switch).
+// Per tile and pair: 32 WMMA as in pf_attn. The summation order of S differs from pf_attn (two halves of 128 dims added), still f32 accumulation.
+// Workgroup = 8 pairs = the 8 q heads of one kv head = 16 waves = 512 threads, grid (row tiles of 16, 2 kv heads), as pf_attn.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint SPARSE = 0;
+layout(constant_id = 2) const uint WAVE = 32;      // must be 32
+layout(constant_id = 3) const uint ABL = 0;        // experiment switches for timing only (0 = the real kernel; 256 = no zeroing of the unwritten V cells behind the chunk, the older form): 1 no K/V fetch and store per tile, 2 reuse one K and one V fragment,
+                                                   // 4 no exchange / P barriers (wrong results), 8 no softmax (P = 0.01 S), 16 tiles in ascending order (default: the last tile first)
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RoH { float16_t v[]; };
+layout(push_constant, std430) uniform PC {
+    RoH qn;          // f16 [Tpad][16][256]
+    RoV4 kc;         // K cache f16 [pos][2][256]
+    RoV4 vc;         // V cache
+    RoF32 qraw;      // [T][16][512], gate at +256
+    uint64_t oq, od, os_;
+    RwF32 opre;      // [T][4096] u in floats (0 = skip)
+    RoU32 ublk;      // sparse: [ntile][ucap] block ids
+    RoU32 umask;     // sparse: [ntile][ucap] row masks
+    RoU32 ucount;    // sparse: [ntile]
+    uint pos0, T, ucap, pad0;
+} pc;
+
+layout(constant_id = 4) const uint PIPE = 4;       // fragments loaded from LDS before their WMMAs are issued (the compiler otherwise alternates load / wait / WMMA)
+const uint NT = 512u;
+const uint KS = 33u;                         // uvec4 per K row in LDS (32 + 1 pad)
+const uint VSW = 12u;                        // words per transposed V row (8 used + 4 pad)
+const uint PS = 24u;                         // halves per P row
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+const uint DENSE_MAXP = 2050u;
+
+shared uvec4 shK[2u * 16u * KS];             // K tile [buf][cell][32 uvec4 of this head's 256 dims]
+shared uint shV[2u * 256u * VSW];            // V tile transposed [buf][dim][cell pairs]
+shared uvec4 shX[16u * 32u];                 // S exchange: one vec4 per lane per wave (the 4 elements the partner owns)
+shared float16_t shP[8u * 16u * PS];         // P tile per pair
+shared float shAl[8u * 16u];                 // rescale factor per pair and row
+shared float shL[8u * 16u];                  // row sums per pair and row
+shared uint shFlag[16];                      // per wave: "rescaled this tile"
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+float rowmax16(float x) {
+    x = max(x, subgroupShuffleXor(x, 1u));
+    x = max(x, subgroupShuffleXor(x, 2u));
+    x = max(x, subgroupShuffleXor(x, 4u));
+    x = max(x, subgroupShuffleXor(x, 8u));
+    return x;
+}
+float rowsum16(float x) {
+    x += subgroupShuffleXor(x, 1u);
+    x += subgroupShuffleXor(x, 2u);
+    x += subgroupShuffleXor(x, 4u);
+    x += subgroupShuffleXor(x, 8u);
+    return x;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint w = gl_SubgroupID;                 // wave 0..15 (full subgroups of 32: = tid >> 5), known wave-uniform to the compiler
+    const uint pair = w >> 1;                     // q head within the group
+    const uint half_ = w & 1u;                    // 0: dims 0..127 and rows 0..7, 1: dims 128..255 and rows 8..15
+    // longest tiles first (the unions and the dense contexts grow with the row): fewer idle compute units in the last round of workgroups
+    const uint tile = (ABL & 16u) != 0u ? gl_WorkGroupID.x : gl_NumWorkGroups.x - 1u - gl_WorkGroupID.x;
+    const uint g = gl_WorkGroupID.y;
+    const uint t0 = tile * 16u;
+    const uint head = g * 8u + pair;
+    const uint hl = lane >> 4;                    // lane half: accumulator row = e * 2 + hl
+    const uint col = lane & 15u;
+
+    // ---- domain of the tile (WG-uniform) ----
+    uint rfirst = t0, rlast = min(t0 + 15u, pc.T - 1u);
+    if (SPARSE == 0u) {
+        if (pc.pos0 + rfirst > DENSE_MAXP) return;
+        rlast = min(rlast, DENSE_MAXP - pc.pos0);
+    } else {
+        if (pc.pos0 + rlast < DENSE_MAXP + 1u) return;
+        rfirst = max(rfirst, DENSE_MAXP + 1u - min(pc.pos0, DENSE_MAXP + 1u));
+        if (pc.pos0 > DENSE_MAXP) rfirst = t0;
+    }
+    uint nit, ncnt = 0u;
+    if (SPARSE == 0u) {
+        nit = ((pc.pos0 + rlast) >> 4) + 1u;
+    } else {
+        ncnt = pc.ucount.v[tile];
+        nit = (ncnt + 3u) >> 2;
+    }
+    const uint ubase = tile * pc.ucap;
+
+    // ---- Q fragments (A operands): the 128 dims of this wave's half, 16 rows ----
+    MATA qf[8];
+    [[unroll]] for (uint ks = 0; ks < 8u; ks++)
+        coopMatLoad(qf[ks], pc.qn.v, (t0 * 16u + head) * 256u + (half_ * 8u + ks) * 16u, 4096u, gl_CooperativeMatrixLayoutRowMajor);
+
+    // ---- bookkeeping of the 4 rows this wave owns (accumulator elements e = half_ * 4 + eo, row = e * 2 + hl) ----
+    uint prow[4];
+    bool rvalid[4];
+    uint rloc[4];
+    float mref[4], lpart[4];
+    [[unroll]] for (uint eo = 0; eo < 4u; eo++) {
+        const uint r = (half_ * 4u + eo) * 2u + hl;
+        rloc[eo] = r;
+        prow[eo] = pc.pos0 + t0 + r;
+        rvalid[eo] = (t0 + r >= rfirst) && (t0 + r <= rlast);
+        mref[eo] = NEG_INF;
+        lpart[eo] = 0.0;
+    }
+    ACC o[8];
+    [[unroll]] for (uint dt = 0; dt < 8u; dt++) o[dt] = ACC(0.0);
+
+    // ---- tile loader state ----
+    uvec4 kreg;
+    uvec2 v0reg, v1reg;
+    uint mk_next = 0u, cell_next = 0u;
+    // V work item of this thread: cell pair m_ (cells 2 m_, 2 m_ + 1), 8-byte chunk p8 (dims 4 p8 .. 4 p8 + 3)
+    const uint vm = tid & 7u, vp8 = tid >> 3;
+    const uint vq = (vp8 & 3u) >> 1;              // store-order rotation (conflict-free LDS writes)
+
+#define FETCH(IT, KREG, V0, V1, MK, CELL)                                                                                           \
+    {                                                                                                                                \
+        /* the 4 union blocks of this tile: wave-uniform addresses (scalar loads), entries >= ncnt are not valid */                    \
+        uvec4 b4 = uvec4(0u), m4 = uvec4(0u);                                                                                         \
+        if (SPARSE != 0u) {                                                                                                           \
+            b4 = RUE_PTR(RoV4, pc.ublk, (ubase + (IT) * 4u) * 4u).v[0];                                                                \
+            m4 = RUE_PTR(RoV4, pc.umask, (ubase + (IT) * 4u) * 4u).v[0];                                                               \
+        }                                                                                                                             \
+        uint cm_ = 0xFFFFFFFFu, mm_ = 0u;                                                                                             \
+        if (SPARSE != 0u) {                                                                                                           \
+            const uint j4_ = col >> 2;                                                                                                \
+            if ((IT) * 4u + j4_ < ncnt) { cm_ = b4[j4_] * 4u + (col & 3u); mm_ = m4[j4_]; }                                           \
+        } else { cm_ = (IT) * 16u + col; }                                                                                            \
+        (MK) = mm_; (CELL) = cm_;                                                                                                     \
+        {                                                                                                                             \
+            const uint c_ = w;                                                                                                        \
+            uint cell_;                                                                                                               \
+            if (SPARSE != 0u) { cell_ = (IT) * 4u + (c_ >> 2) < ncnt ? b4[c_ >> 2] * 4u + (c_ & 3u) : 0u; }                          \
+            else cell_ = min((IT) * 16u + c_, pc.pos0 + rlast);                                                                      \
+            (KREG) = RUE_PTR(RoV4, pc.kc, cell_ * 1024u + g * 512u + (tid & 31u) * 16u).v[0];                                        \
+        }                                                                                                                             \
+        (V0) = uvec2(0u); (V1) = uvec2(0u);                                                                                          \
+        {                                                                                                                             \
+            uint ca_, cb_;                                                                                                            \
+            bool oka_, okb_;                                                                                                          \
+            if (SPARSE != 0u) {                                                                                                       \
+                oka_ = (IT) * 4u + (vm >> 1) < ncnt; okb_ = oka_;                                                                     \
+                ca_ = b4[vm >> 1] * 4u + 2u * (vm & 1u); cb_ = ca_ + 1u;                                                              \
+                /* cells behind the chunk's last row (the unwritten rest of the tail block) are zero, as in the dense form; ABL 256 = the old form (experiments) */ \
+                if ((ABL & 256u) == 0u) { oka_ = oka_ && ca_ <= pc.pos0 + rlast; okb_ = okb_ && cb_ <= pc.pos0 + rlast; }                \
+            } else {                                                                                                                  \
+                ca_ = (IT) * 16u + 2u * vm; cb_ = ca_ + 1u;                                                                           \
+                oka_ = ca_ <= pc.pos0 + rlast; okb_ = cb_ <= pc.pos0 + rlast;                                                         \
+            }                                                                                                                         \
+            if (oka_) (V0) = RUE_PTR(RoU32x2, pc.vc, ca_ * 1024u + g * 512u + vp8 * 8u).v[0];                                       \
+            if (okb_) (V1) = RUE_PTR(RoU32x2, pc.vc, cb_ * 1024u + g * 512u + vp8 * 8u).v[0];                                       \
+        }                                                                                                                             \
+    }
+
+#define STORE_TILE(BUF, KREG, V0, V1)                                                                                                \
+    {                                                                                                                                \
+        shK[(BUF) * 16u * KS + (tid >> 5) * KS + (tid & 31u)] = (KREG);                                                              \
+        [[unroll]] for (uint j_ = 0; j_ < 2u; j_++) {                                                                                \
+            const uint ws_ = (j_ + vq) & 1u;                                                                                          \
+            const uint a_ = (ws_ == 0u) ? (V0).x : (V0).y;                                                                            \
+            const uint b_ = (ws_ == 0u) ? (V1).x : (V1).y;                                                                            \
+            const uint rowb_ = (BUF) * 256u * VSW + (vp8 * 4u + 2u * ws_) * VSW + vm;                                                 \
+            shV[rowb_] = (a_ & 0xFFFFu) | (b_ << 16);                                                                                 \
+            shV[rowb_ + VSW] = (a_ >> 16) | (b_ & 0xFFFF0000u);                                                                       \
+        }                                                                                                                             \
+    }
+
+    uint mk_cur = 0u, cell_cur = 0u;
+    if (nit > 0u) {
+        FETCH(0u, kreg, v0reg, v1reg, mk_cur, cell_cur);
+        STORE_TILE(0u, kreg, v0reg, v1reg);
+    }
+    barrier();
+
+    for (uint it = 0; it < nit; it++) {
+        const uint buf = it & 1u;
+        if (it + 1u < nit && (ABL & 1u) == 0u) FETCH(it + 1u, kreg, v0reg, v1reg, mk_next, cell_next);
+
+        // ---- partial S = Q[own dims] K[own dims]^T ----
+        ACC S = ACC(0.0), S1 = ACC(0.0);
+        MATB vpre[2];
+        if ((ABL & 128u) != 0u) {   // the first two V fragments of this tile (already in LDS) are loaded before the exchange and the softmax
+            coopMatLoad(vpre[0], shV, buf * 256u * VSW + (half_ * 8u) * 16u * VSW, VSW, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(vpre[1], shV, buf * 256u * VSW + (half_ * 8u + 1u) * 16u * VSW, VSW, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        [[unroll]] for (uint k0 = 0; k0 < 8u; k0 += PIPE) {
+            MATB kb[8];
+            [[unroll]] for (uint j = 0; j < PIPE; j++) {
+                if ((ABL & 2u) != 0u) coopMatLoad(kb[j], shK, buf * 16u * KS + (half_ * 8u) * 2u, KS, gl_CooperativeMatrixLayoutColumnMajor);
+                else coopMatLoad(kb[j], shK, buf * 16u * KS + (half_ * 8u + k0 + j) * 2u, KS, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            if ((ABL & 64u) != 0u) {
+                [[unroll]] for (uint j = 0; j < PIPE; j++) { if (((k0 + j) & 1u) != 0u) S1 = coopMatMulAdd(qf[k0 + j], kb[j], S1); else S = coopMatMulAdd(qf[k0 + j], kb[j], S); }
+            } else {
+                [[unroll]] for (uint j = 0; j < PIPE; j++) S = coopMatMulAdd(qf[k0 + j], kb[j], S);
+            }
+        }
+        if ((ABL & 64u) != 0u) S = S + S1;
+        // ---- exchange: send the 4 elements the partner owns, receive my 4 ----
+        if (half_ == 0u) shX[w * 32u + lane] = uvec4(floatBitsToUint(S[4]), floatBitsToUint(S[5]), floatBitsToUint(S[6]), floatBitsToUint(S[7]));
+        else shX[w * 32u + lane] = uvec4(floatBitsToUint(S[0]), floatBitsToUint(S[1]), floatBitsToUint(S[2]), floatBitsToUint(S[3]));
+        if ((ABL & 4u) == 0u) barrier(); else subgroupMemoryBarrierShared();
+        const uvec4 rv = shX[(w ^ 1u) * 32u + lane];
+        float s[4];
+        if (half_ == 0u) {
+            s[0] = S[0] + uintBitsToFloat(rv.x); s[1] = S[1] + uintBitsToFloat(rv.y); s[2] = S[2] + uintBitsToFloat(rv.z); s[3] = S[3] + uintBitsToFloat(rv.w);
+        } else {
+            s[0] = S[4] + uintBitsToFloat(rv.x); s[1] = S[5] + uintBitsToFloat(rv.y); s[2] = S[6] + uintBitsToFloat(rv.z); s[3] = S[7] + uintBitsToFloat(rv.w);
+        }
+
+        // ---- online softmax of the own rows ----
+        float rmax[4];
+        [[unroll]] for (uint eo = 0; eo < 4u; eo++) {
+            bool vis = rvalid[eo] && cell_cur <= prow[eo];
+            if (SPARSE != 0u) vis = vis && (((mk_cur >> rloc[eo]) & 1u) != 0u);
+            else vis = vis && cell_cur != 0xFFFFFFFFu;
+            s[eo] = vis ? s[eo] * 0.0625 : NEG_INF;
+            rmax[eo] = rowmax16(s[eo]);
+        }
+        bool need = false;
+        float alpha[4];
+        [[unroll]] for (uint eo = 0; eo < 4u; eo++) {
+            alpha[eo] = 1.0;
+            if (rmax[eo] > mref[eo] + 8.0) {
+                alpha[eo] = mref[eo] == NEG_INF ? 0.0 : exp(mref[eo] - rmax[eo]);
+                mref[eo] = rmax[eo];
+                need = true;
+            }
+        }
+        const bool anyneed = subgroupAny(need);       // any lane of the wave (the two lane halves own different rows)
+        if (anyneed) {
+            [[unroll]] for (uint eo = 0; eo < 4u; eo++) lpart[eo] *= alpha[eo];
+        }
+        [[unroll]] for (uint eo = 0; eo < 4u; eo++) {
+            const float p = (ABL & 8u) != 0u ? 0.01 * s[eo] : (mref[eo] == NEG_INF ? 0.0 : exp(s[eo] - mref[eo]));
+            const float16_t ph = float16_t(p);
+            lpart[eo] += float(uint16BitsToFloat16(float16BitsToUint16(ph) ^ uint16_t(pc.pad0)));   // the f16-rounded p (see pf_attn.comp)
+            shP[pair * 16u * PS + rloc[eo] * PS + col] = ph;
+            if (col == 0u) shAl[pair * 16u + rloc[eo]] = alpha[eo];
+        }
+        if (lane == 0u) shFlag[w] = anyneed ? 1u : 0u;
+        // two barriers per tile: the K / V tile of the NEXT iteration is stored here, before the second barrier (the buffer it goes to was last read before the first barrier of this
+        // iteration, and the second barrier publishes it); ABL 32 = the old order (store after the products, a third barrier)
+        if ((ABL & 32u) == 0u) {
+            if (it + 1u < nit && (ABL & 1u) == 0u) { STORE_TILE(buf ^ 1u, kreg, v0reg, v1reg); mk_cur = mk_next; cell_cur = cell_next; }
+            if (it + 1u < nit && (ABL & 1u) != 0u) { mk_cur = 0u; cell_cur = (it + 1u) * 16u + col; }
+        }
+        if ((ABL & 4u) == 0u) barrier(); else subgroupMemoryBarrierShared();
+
+        // ---- rescale O of all 16 rows when any owner moved its reference, then O += P V ----
+        if ((shFlag[w] | shFlag[w ^ 1u]) != 0u) {
+            float al[8];
+            [[unroll]] for (uint e = 0; e < 8u; e++) al[e] = shAl[pair * 16u + e * 2u + hl];
+            [[unroll]] for (uint dt = 0; dt < 8u; dt++)
+                [[unroll]] for (uint e = 0; e < 8u; e++) o[dt][e] *= al[e];
+        }
+        MATA pa;
+        coopMatLoad(pa, shP, pair * 16u * PS, PS, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint k0 = 0; k0 < 8u; k0 += PIPE) {
+            MATB vb[8];
+            [[unroll]] for (uint j = 0; j < PIPE; j++) {
+                if ((ABL & 128u) != 0u && k0 + j < 2u) vb[j] = vpre[k0 + j];
+                else if ((ABL & 2u) != 0u) coopMatLoad(vb[j], shV, buf * 256u * VSW + (half_ * 8u) * 16u * VSW, VSW, gl_CooperativeMatrixLayoutColumnMajor);
+                else coopMatLoad(vb[j], shV, buf * 256u * VSW + (half_ * 8u + k0 + j) * 16u * VSW, VSW, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint j = 0; j < PIPE; j++) o[k0 + j] = coopMatMulAdd(pa, vb[j], o[k0 + j]);
+        }
+
+        if ((ABL & 32u) != 0u) {
+            if (it + 1u < nit && (ABL & 1u) == 0u) {
+                STORE_TILE(buf ^ 1u, kreg, v0reg, v1reg);
+                mk_cur = mk_next; cell_cur = cell_next;
+            }
+            if (it + 1u < nit && (ABL & 1u) != 0u) { mk_cur = 0u; cell_cur = (it + 1u) * 16u + col; }
+            barrier();
+        }
+    }
+
+    // ---- row sums (each wave owns 4 elements) ----
+    [[unroll]] for (uint eo = 0; eo < 4u; eo++) {
+        const float l = rowsum16(lpart[eo]);
+        if (col == 0u) shL[pair * 16u + rloc[eo]] = l;
+    }
+    barrier();
+    // ---- gate / quantise epilogue: staging of 16 rows x 32 floats per pair inside shK, the two waves of a pair one after the other ----
+    const uint sbase = pair * 128u;
+    [[unroll]] for (uint ph = 0; ph < 2u; ph++) {
+        if (half_ == ph) {
+            [[unroll]] for (uint dtp = 0; dtp < 4u; dtp++) {
+                coopMatStore(o[2u * dtp], shK, sbase, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatStore(o[2u * dtp + 1u], shK, sbase + 4u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                const uint dblk = half_ * 4u + dtp;      // 32-dim block of the head
+                for (uint r = 0; r < 16u; r++) {
+                    const uint t = t0 + r;
+                    const bool ok = t >= rfirst && t <= rlast;
+                    const uint f = r * 32u + lane;
+                    const float ov = uintBitsToFloat(shK[sbase + (f >> 2)][f & 3u]) / shL[pair * 16u + r];
+                    const uint tc = min(t, pc.T - 1u);
+                    const float gate = pc.qraw.v[(tc * 16u + head) * 512u + 256u + dblk * 32u + lane];
+                    const float u = ok ? ov * (1.0 / (1.0 + exp(-gate))) : 0.0;
+                    if (ok && uint64_t(pc.opre) != 0ul) pc.opre.v[tc * 4096u + head * 256u + dblk * 32u + lane] = u;
+                    Act32Out ao = act32_block(u);
+                    if (ok) act32_store(ao, pc.oq, pc.od, pc.os_, t * 128u + head * 8u + dblk);
+                }
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+            }
+        }
+        barrier();
+    }
+}

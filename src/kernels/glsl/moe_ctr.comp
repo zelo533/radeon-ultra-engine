@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "moe_sync.glsl"
+// moe_ctr: prepares the FFN stage that follows (include/moe_sync.glsl): zeroes its 16 synchronisation counters and writes the sentinel into the outputs
+// of the router (logits[256], sg[1]) and of the shared expert's gate/up products (g[512], u[512]) that the stage's consumers poll. One workgroup of 256
+// threads; it runs in the stage BEFORE the one it prepares. Addresses of the arrays that do not exist in a variant (SENT = 0) may be any valid address.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SENT = 1;
+layout(push_constant, std430) uniform PC { RwU32 ctr; RwU32 logits; RwU32 sg; RwU32 g; RwU32 u; } pc;
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    if (t < 16u) pc.ctr.v[t] = 0u;
+    if (SENT != 0u) {
+        pc.logits.v[t] = MOE_SENTINEL;
+        if (t == 0u) pc.sg.v[0] = MOE_SENTINEL;
+        pc.g.v[t] = MOE_SENTINEL;
+        pc.g.v[t + 256u] = MOE_SENTINEL;
+        pc.u.v[t] = MOE_SENTINEL;
+        pc.u.v[t + 256u] = MOE_SENTINEL;
+    }
+}

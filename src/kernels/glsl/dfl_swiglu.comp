@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+// dfl_swiglu: act32( silu(gate) * up ) of the drafter's FFN, rows of 6144 values, COLS (8) rows. One wave32 per act32 block (256 threads = 8 blocks per workgroup).
+// silu(x) = x / (1 + exp(-x)) (ggml's formula); the product with `up` is a second rounding, like ggml's separate mul.
+// spec 1: number of act32 blocks in total is read from the push block (n_blocks = COLS * 6144 / 32).
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC {
+    RoF32 g;
+    RoF32 u;
+    RwU32 oq;
+    RwF32 od;
+    RwI32 os;
+    uint n_blocks;
+    uint pad;
+} pc;
+void main() {
+    const uint fb = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    const uint i = fb * 32u + gl_SubgroupInvocationID;
+    float r = 0.0;
+    if (fb < pc.n_blocks) {
+        const float gv = pc.g.v[i];
+        const float s = gv / (1.0 + exp(-gv));
+        r = s * pc.u.v[i];
+    }
+    Act32Out o = act32_block(r);
+    if (fb < pc.n_blocks) act32_store(o, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), fb);
+}

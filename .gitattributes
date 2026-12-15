@@ -1,0 +1,3 @@
+# The four copies of Python standard library files are test material, not project code.
+tools/bench/ctx/** linguist-vendored
+src/**/testdata/** linguist-generated

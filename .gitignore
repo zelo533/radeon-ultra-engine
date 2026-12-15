@@ -1,0 +1,14 @@
+# build output
+build/
+build-*/
+*.spv
+*.o
+*.a
+__pycache__/
+# editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+# per-developer settings of tools/box (see tools/box.conf.example)
+/tools/box.conf

@@ -1,0 +1,86 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+// dec_iq_dump: decoder test kernel of the i-quant family. One lane per 32-weight sub-block of an LTL (or GGUF for IQ1_M) tile
+// array: writes the scaled integer sum of the sub-block against an act32 vector (int32, bit-exact against the CPU) and the
+// float scale of the sub-block. The act32 vector has K = 32 * kblocks values and repeats for every row (row = kblocks
+// consecutive sub-blocks; kblocks % 32 == 0 or 32 % kblocks == 0 so a tile never straddles an act32 block boundary
+// differently from the kernels that use the same layout).
+// Variants: shader name dec_iq_dump_t<type id>_tbl<0 constant data | 1 shared-memory codebook>.
+// rue:variant dec_iq_dump_t0_tbl0 IQ_T=0 
+// rue:variant dec_iq_dump_t0_tbl1 IQ_T=0 IQ_TBL_LDS=1
+// rue:variant dec_iq_dump_t0_tbl2 IQ_T=0 IQ_TBL_NONE=1
+// rue:variant dec_iq_dump_t0_tbl3 IQ_T=0 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t0_tbl4 IQ_T=0 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t0_tbl5 IQ_T=0 IQ_NODEC=1
+// rue:variant dec_iq_dump_t1_tbl0 IQ_T=1 
+// rue:variant dec_iq_dump_t1_tbl1 IQ_T=1 IQ_TBL_LDS=1
+// rue:variant dec_iq_dump_t1_tbl2 IQ_T=1 IQ_TBL_NONE=1
+// rue:variant dec_iq_dump_t1_tbl3 IQ_T=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t1_tbl4 IQ_T=1 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t1_tbl5 IQ_T=1 IQ_NODEC=1
+// rue:variant dec_iq_dump_t2_tbl0 IQ_T=2 
+// rue:variant dec_iq_dump_t2_tbl1 IQ_T=2 IQ_TBL_LDS=1
+// rue:variant dec_iq_dump_t2_tbl2 IQ_T=2 IQ_TBL_NONE=1
+// rue:variant dec_iq_dump_t2_tbl3 IQ_T=2 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t2_tbl4 IQ_T=2 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t2_tbl5 IQ_T=2 IQ_NODEC=1
+// rue:variant dec_iq_dump_t3_tbl0 IQ_T=3 
+// rue:variant dec_iq_dump_t3_tbl1 IQ_T=3 IQ_TBL_LDS=1
+// rue:variant dec_iq_dump_t3_tbl2 IQ_T=3 IQ_TBL_NONE=1
+// rue:variant dec_iq_dump_t3_tbl3 IQ_T=3 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t3_tbl4 IQ_T=3 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t3_tbl5 IQ_T=3 IQ_NODEC=1
+// rue:variant dec_iq_dump_t4_tbl0 IQ_T=4 
+// rue:variant dec_iq_dump_t4_tbl1 IQ_T=4 IQ_TBL_LDS=1
+// rue:variant dec_iq_dump_t4_tbl2 IQ_T=4 IQ_TBL_NONE=1
+// rue:variant dec_iq_dump_t4_tbl3 IQ_T=4 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t4_tbl4 IQ_T=4 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t4_tbl5 IQ_T=4 IQ_NODEC=1
+// rue:variant dec_iq_dump_t5_tbl0 IQ_T=5 
+// rue:variant dec_iq_dump_t5_tbl1 IQ_T=5 IQ_TBL_LDS=1
+// rue:variant dec_iq_dump_t5_tbl2 IQ_T=5 IQ_TBL_NONE=1
+// rue:variant dec_iq_dump_t5_tbl3 IQ_T=5 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t5_tbl4 IQ_T=5 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t5_tbl5 IQ_T=5 IQ_NODEC=1
+// rue:variant dec_iq_dump_t6_tbl0 IQ_T=6 
+// rue:variant dec_iq_dump_t6_tbl1 IQ_T=6 IQ_TBL_LDS=1
+// rue:variant dec_iq_dump_t6_tbl2 IQ_T=6 IQ_TBL_NONE=1
+// rue:variant dec_iq_dump_t6_tbl3 IQ_T=6 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t6_tbl4 IQ_T=6 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t6_tbl5 IQ_T=6 IQ_NODEC=1
+// rue:variant dec_iq_dump_t7_tbl0 IQ_T=7 
+// rue:variant dec_iq_dump_t7_tbl1 IQ_T=7 IQ_TBL_LDS=1
+// rue:variant dec_iq_dump_t7_tbl2 IQ_T=7 IQ_TBL_NONE=1
+// rue:variant dec_iq_dump_t7_tbl3 IQ_T=7 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t7_tbl4 IQ_T=7 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant dec_iq_dump_t7_tbl5 IQ_T=7 IQ_NODEC=1
+#include "rue_bda.glsl"
+#include "dec_iq.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, std430) uniform PC {
+    uint64_t tiles;     // tile array
+    uint64_t xq;        // act32 q of one row's worth of activations (K int8)
+    uint64_t xd;        // act32 d (K/32 floats)
+    uint64_t out_sum;   // int32 per sub-block
+    uint64_t out_fs;    // float per sub-block
+    uint ntiles;
+    uint kblocks;       // sub-blocks per row
+} pc;
+void main() {
+    iq_tbl_init(gl_LocalInvocationID.x, gl_WorkGroupSize.x);
+#ifdef IQ_TBL_LDS
+    barrier();
+#endif
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint tile = gid >> 5, lane = gid & 31u;
+    if (tile >= pc.ntiles) return;
+    IqRaw r = iq_load(pc.tiles + uint64_t(tile) * uint64_t(IQ_TILE_BYTES), lane);
+    uint kb = gid % pc.kblocks;
+    RoV4 xp = RUE_PTR(RoV4, pc.xq, kb * 32u);
+    uvec4 a0 = xp.v[0], a1 = xp.v[1];
+    int s = iq_isum(r, lane, a0, a1);
+    RUE_PTR(RwI32, pc.out_sum, gid * 4u).v[0] = s;
+    RUE_PTR(RwF32, pc.out_fs, gid * 4u).v[0] = iq_dscale(r);
+}

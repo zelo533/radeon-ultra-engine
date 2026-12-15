@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "top8.glsl"
+// Test kernel for top8.glsl: one workgroup (one wave32) per column. logits[col][256] -> ids[col][8], w[col][8], vals[col][8].
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint NR = 8;   // rounds (left at 8 by the registration)
+layout(push_constant, std430) uniform PC { RoF32 logits; RwU32 ids; RwF32 w; RwF32 vals; } pc;
+void main() {
+    const uint col = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+    RoF32 p = RUE_PTR(RoF32, pc.logits, col * 1024u + lane * 32u);
+    float lv[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) lv[i] = p.v[i];
+    uint ids[8];
+    float vals[8], w[8];
+    top8_select(lv, NR, ids, vals);
+    top8_weights(vals, w);
+    if (lane == 0u) {
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            pc.ids.v[col * 8u + i] = ids[i];
+            pc.vals.v[col * 8u + i] = vals[i];
+            pc.w.v[col * 8u + i] = w[i];
+        }
+    }
+}

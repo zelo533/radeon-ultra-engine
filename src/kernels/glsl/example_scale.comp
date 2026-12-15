@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+// The worked example of src/kernels/README.md: y[i] = x[i] * alpha for n floats. One workgroup size and the number of
+// elements per thread are specialization constants, i.e. variants of the same SPIR-V.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint PER = 1;   // elements per thread
+layout(push_constant, std430) uniform PC {
+    RoF32 x;      // 8-byte members first: the C++ mirror struct has no padding
+    RwF32 y;
+    uint n;
+    float alpha;
+} pc;
+void main() {
+    uint base = gl_GlobalInvocationID.x * PER;
+    for (uint i = 0; i < PER; i++) {
+        uint j = base + i;
+        if (j < pc.n) pc.y.v[j] = pc.x.v[j] * pc.alpha;
+    }
+}

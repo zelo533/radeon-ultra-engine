@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 1116" width="560" height="1116" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title id="t">Radeon Ultra Engine against four other engines on the same card and model file</title>
+<desc id="d">Radeon RX 7900 XT, Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_S, stock clock and voltage, 253 W power cap, greedy decoding. Plain decode (no drafting), tokens per second: Radeon Ultra Engine 252, Citron 190, AMD-Engine 175, llama.cpp (Vulkan) 132, Strata 112; this engine is 33 percent ahead of the next engine. Code (with drafting), tokens per second: Radeon Ultra Engine 538, Citron 396, AMD-Engine 303, Strata 252, llama.cpp (Vulkan) 223; this engine is 36 percent ahead of the next engine. Thinking text (with drafting), tokens per second: Radeon Ultra Engine 342, AMD-Engine 223, Citron 211, Strata 177, llama.cpp (Vulkan) 159; this engine is 53 percent ahead of the next engine. Reading a 7,810-token prompt (first request), tokens per second: Radeon Ultra Engine 4,996, AMD-Engine 4,308, Citron 3,356, Strata 2,660, llama.cpp (Vulkan) 2,202; this engine is 16 percent ahead of the next engine. Reading a 37,224-token prompt (first request), tokens per second: Radeon Ultra Engine 5,047, AMD-Engine 4,213, Citron 3,778, Strata 3,290, llama.cpp (Vulkan) 1,827; this engine is 20 percent ahead of the next engine.</desc>
+<rect width="560" height="1116" rx="12" fill="#ffffff"/>
+<text x="28" y="40" font-size="19" font-weight="600" fill="#191919">One card, one model file, five engines</text>
+<text x="28" y="64" font-size="13" fill="#666666">Tokens per second, higher is better · Radeon RX 7900 XT · Qwen4-35B-A3B</text>
+<text x="28" y="82" font-size="13" fill="#666666">Uncensored GSQ-RCO IQ3_S (3-bit) · stock clock and voltage · greedy</text>
+<text x="28" y="106" font-size="13" fill="#666666">Blue: this engine. Grey: the other engines, each with this engine's</text>
+<text x="28" y="124" font-size="13" fill="#666666">speed as a multiple of theirs (1.50x = one and a half times as fast).</text>
+<text x="28" y="142" font-size="13" fill="#666666">The percentage is this engine against the next fastest in that column.</text>
+<text x="28" y="176" font-size="14.5" font-weight="600" fill="#191919">Plain decode<tspan dx="8" font-weight="400" fill="#666666" font-size="12.5">no drafting</tspan></text>
+<text x="532" y="176" font-size="16" font-weight="600" text-anchor="end" fill="#191919">+33 %</text>
+<line x1="168" y1="188" x2="168" y2="310" stroke="#d9d9d9" stroke-width="1"/>
+<text x="28" y="205" font-size="13" font-weight="600" fill="#191919">Radeon Ultra Engine</text>
+<path d="M168,194 h210.0 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-210.0 z" fill="#257de0"/>
+<text x="390.0" y="205" font-size="13" font-weight="600" fill="#191919">252</text>
+<text x="28" y="229" font-size="13" fill="#666666">Citron</text>
+<path d="M168,218 h157.3 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-157.3 z" fill="#8a8a8a"/>
+<text x="337.3" y="229" font-size="13" fill="#191919">190  <tspan fill="#666666">1.33x</tspan></text>
+<text x="28" y="253" font-size="13" fill="#666666">AMD-Engine</text>
+<path d="M168,242 h144.6 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-144.6 z" fill="#8a8a8a"/>
+<text x="324.6" y="253" font-size="13" fill="#191919">175  <tspan fill="#666666">1.44x</tspan></text>
+<text x="28" y="277" font-size="13" fill="#666666">llama.cpp (Vulkan)</text>
+<path d="M168,266 h108.1 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-108.1 z" fill="#8a8a8a"/>
+<text x="288.1" y="277" font-size="13" fill="#191919">132  <tspan fill="#666666">1.91x</tspan></text>
+<text x="28" y="301" font-size="13" fill="#666666">Strata</text>
+<path d="M168,290 h91.1 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-91.1 z" fill="#8a8a8a"/>
+<text x="271.1" y="301" font-size="13" fill="#191919">112  <tspan fill="#666666">2.25x</tspan></text>
+<text x="28" y="344" font-size="14.5" font-weight="600" fill="#191919">Code<tspan dx="8" font-weight="400" fill="#666666" font-size="12.5">with drafting</tspan></text>
+<text x="532" y="344" font-size="16" font-weight="600" text-anchor="end" fill="#191919">+36 %</text>
+<line x1="168" y1="356" x2="168" y2="478" stroke="#d9d9d9" stroke-width="1"/>
+<text x="28" y="373" font-size="13" font-weight="600" fill="#191919">Radeon Ultra Engine</text>
+<path d="M168,362 h210.0 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-210.0 z" fill="#257de0"/>
+<text x="390.0" y="373" font-size="13" font-weight="600" fill="#191919">538</text>
+<text x="28" y="397" font-size="13" fill="#666666">Citron</text>
+<path d="M168,386 h153.5 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-153.5 z" fill="#8a8a8a"/>
+<text x="333.5" y="397" font-size="13" fill="#191919">396  <tspan fill="#666666">1.36x</tspan></text>
+<text x="28" y="421" font-size="13" fill="#666666">AMD-Engine</text>
+<path d="M168,410 h116.5 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-116.5 z" fill="#8a8a8a"/>
+<text x="296.5" y="421" font-size="13" fill="#191919">303  <tspan fill="#666666">1.78x</tspan></text>
+<text x="28" y="445" font-size="13" fill="#666666">Strata</text>
+<path d="M168,434 h96.2 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-96.2 z" fill="#8a8a8a"/>
+<text x="276.2" y="445" font-size="13" fill="#191919">252  <tspan fill="#666666">2.13x</tspan></text>
+<text x="28" y="469" font-size="13" fill="#666666">llama.cpp (Vulkan)</text>
+<path d="M168,458 h84.7 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-84.7 z" fill="#8a8a8a"/>
+<text x="264.7" y="469" font-size="13" fill="#191919">223  <tspan fill="#666666">2.41x</tspan></text>
+<text x="28" y="512" font-size="14.5" font-weight="600" fill="#191919">Thinking text<tspan dx="8" font-weight="400" fill="#666666" font-size="12.5">with drafting</tspan></text>
+<text x="532" y="512" font-size="16" font-weight="600" text-anchor="end" fill="#191919">+53 %</text>
+<line x1="168" y1="524" x2="168" y2="646" stroke="#d9d9d9" stroke-width="1"/>
+<text x="28" y="541" font-size="13" font-weight="600" fill="#191919">Radeon Ultra Engine</text>
+<path d="M168,530 h210.0 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-210.0 z" fill="#257de0"/>
+<text x="390.0" y="541" font-size="13" font-weight="600" fill="#191919">342</text>
+<text x="28" y="565" font-size="13" fill="#666666">AMD-Engine</text>
+<path d="M168,554 h135.5 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-135.5 z" fill="#8a8a8a"/>
+<text x="315.5" y="565" font-size="13" fill="#191919">223  <tspan fill="#666666">1.53x</tspan></text>
+<text x="28" y="589" font-size="13" fill="#666666">Citron</text>
+<path d="M168,578 h128.0 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-128.0 z" fill="#8a8a8a"/>
+<text x="308.0" y="589" font-size="13" fill="#191919">211  <tspan fill="#666666">1.62x</tspan></text>
+<text x="28" y="613" font-size="13" fill="#666666">Strata</text>
+<path d="M168,602 h106.8 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-106.8 z" fill="#8a8a8a"/>
+<text x="286.8" y="613" font-size="13" fill="#191919">177  <tspan fill="#666666">1.93x</tspan></text>
+<text x="28" y="637" font-size="13" fill="#666666">llama.cpp (Vulkan)</text>
+<path d="M168,626 h95.5 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-95.5 z" fill="#8a8a8a"/>
+<text x="275.5" y="637" font-size="13" fill="#191919">159  <tspan fill="#666666">2.15x</tspan></text>
+<text x="28" y="680" font-size="14.5" font-weight="600" fill="#191919">Reading a 7,810-token prompt<tspan dx="8" font-weight="400" fill="#666666" font-size="12.5">first request</tspan></text>
+<text x="532" y="680" font-size="16" font-weight="600" text-anchor="end" fill="#191919">+16 %</text>
+<line x1="168" y1="692" x2="168" y2="814" stroke="#d9d9d9" stroke-width="1"/>
+<text x="28" y="709" font-size="13" font-weight="600" fill="#191919">Radeon Ultra Engine</text>
+<path d="M168,698 h210.0 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-210.0 z" fill="#257de0"/>
+<text x="390.0" y="709" font-size="13" font-weight="600" fill="#191919">4,996</text>
+<text x="28" y="733" font-size="13" fill="#666666">AMD-Engine</text>
+<path d="M168,722 h180.5 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-180.5 z" fill="#8a8a8a"/>
+<text x="360.5" y="733" font-size="13" fill="#191919">4,308  <tspan fill="#666666">1.16x</tspan></text>
+<text x="28" y="757" font-size="13" fill="#666666">Citron</text>
+<path d="M168,746 h139.8 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-139.8 z" fill="#8a8a8a"/>
+<text x="319.8" y="757" font-size="13" fill="#191919">3,356  <tspan fill="#666666">1.49x</tspan></text>
+<text x="28" y="781" font-size="13" fill="#666666">Strata</text>
+<path d="M168,770 h109.9 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-109.9 z" fill="#8a8a8a"/>
+<text x="289.9" y="781" font-size="13" fill="#191919">2,660  <tspan fill="#666666">1.88x</tspan></text>
+<text x="28" y="805" font-size="13" fill="#666666">llama.cpp (Vulkan)</text>
+<path d="M168,794 h90.3 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-90.3 z" fill="#8a8a8a"/>
+<text x="270.3" y="805" font-size="13" fill="#191919">2,202  <tspan fill="#666666">2.27x</tspan></text>
+<text x="28" y="848" font-size="14.5" font-weight="600" fill="#191919">Reading a 37,224-token prompt<tspan dx="8" font-weight="400" fill="#666666" font-size="12.5">first request</tspan></text>
+<text x="532" y="848" font-size="16" font-weight="600" text-anchor="end" fill="#191919">+20 %</text>
+<line x1="168" y1="860" x2="168" y2="982" stroke="#d9d9d9" stroke-width="1"/>
+<text x="28" y="877" font-size="13" font-weight="600" fill="#191919">Radeon Ultra Engine</text>
+<path d="M168,866 h210.0 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-210.0 z" fill="#257de0"/>
+<text x="390.0" y="877" font-size="13" font-weight="600" fill="#191919">5,047</text>
+<text x="28" y="901" font-size="13" fill="#666666">AMD-Engine</text>
+<path d="M168,890 h174.6 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-174.6 z" fill="#8a8a8a"/>
+<text x="354.6" y="901" font-size="13" fill="#191919">4,213  <tspan fill="#666666">1.20x</tspan></text>
+<text x="28" y="925" font-size="13" fill="#666666">Citron</text>
+<path d="M168,914 h156.2 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-156.2 z" fill="#8a8a8a"/>
+<text x="336.2" y="925" font-size="13" fill="#191919">3,778  <tspan fill="#666666">1.34x</tspan></text>
+<text x="28" y="949" font-size="13" fill="#666666">Strata</text>
+<path d="M168,938 h135.5 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-135.5 z" fill="#8a8a8a"/>
+<text x="315.5" y="949" font-size="13" fill="#191919">3,290  <tspan fill="#666666">1.53x</tspan></text>
+<text x="28" y="973" font-size="13" fill="#666666">llama.cpp (Vulkan)</text>
+<path d="M168,962 h73.5 a4,4 0 0 1 4,4 v5 a4,4 0 0 1 -4,4 h-73.5 z" fill="#8a8a8a"/>
+<text x="253.5" y="973" font-size="13" fill="#191919">1,827  <tspan fill="#666666">2.76x</tspan></text>
+<text x="28" y="1002" font-size="12" fill="#666666">Each engine's best measured value per column; for this engine the lower</text>
+<text x="28" y="1019" font-size="12" fill="#666666">end of its measured range (decode) or its first request (reading).</text>
+<text x="28" y="1036" font-size="12" fill="#666666">Citron 37K: batch forced to 4,096 (2,943 at its default). Strata reading:</text>
+<text x="28" y="1053" font-size="12" fill="#666666">chunk 32,768 (about 2,000 at its default). The other engines were measured</text>
+<text x="28" y="1070" font-size="12" fill="#666666">on 2026-12-12, this engine (v1.0.0, through rue serve) on 2026-12-14.</text>
+<text x="28" y="1087" font-size="12" fill="#666666">Versions, patches and every table: docs/BENCHMARKS.md</text>
+</svg>

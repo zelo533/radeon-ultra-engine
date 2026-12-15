@@ -1,0 +1,41 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+// C[rows x 16] (int32) = A[rows x K] (int8, row-major) * B[K x 16] (int8, column-major, columns 8..15 are the
+// padding of an 8-column verify window) with 16x16x16 cooperative matrices. A workgroup = KSPLIT waves, each
+// wave runs over 1/KSPLIT of K for the same 16 rows; the partial sums are added through shared memory.
+#ifndef KU
+#define KU 1          // k-steps of 16 whose tiles are loaded before the matrix products are issued (load-level parallelism)
+#endif
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint KSPLIT = 4;
+layout(push_constant) uniform PC { uint rows; uint K; uint aoff; uint pad; } pc;   // aoff: element offset of the matrix
+layout(binding = 0, std430) readonly buffer A { int8_t a[]; };
+layout(binding = 1, std430) readonly buffer B { int8_t b[]; };
+layout(binding = 2, std430) writeonly buffer C { int c[]; };
+shared int part[4 * 256];
+void main() {
+    uint wave = gl_SubgroupID;                    // 0 .. KSPLIT-1 (256 threads = 4 waves of 64)
+    uint row0 = gl_WorkGroupID.x * 16u;
+    uint kchunk = pc.K / KSPLIT;
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    for (uint k = wave * kchunk; k < (wave + 1u) * kchunk; k += 16u * KU) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[KU];
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[KU];
+        for (uint u = 0; u < KU; u++) {
+            coopMatLoad(ma[u], a, pc.aoff + row0 * pc.K + k + 16u * u, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb[u], b, k + 16u * u, pc.K, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        for (uint u = 0; u < KU; u++) acc = coopMatMulAdd(ma[u], mb[u], acc);
+    }
+    coopMatStore(acc, part, wave * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    uint i = gl_LocalInvocationID.x;              // 256 threads, 256 outputs
+    int s = 0;
+    for (uint w = 0; w < KSPLIT; w++) s += part[w * 256u + i];
+    c[row0 * 16u + i] = s;
+}

@@ -1,0 +1,92 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// 4-bit weights: 16 values per 64-bit word (bytes 0..7: low nibbles = values 0..7, high nibbles = values 8..15),
+// 32 values (two words = one uvec4) share a fp16 scale kept in a separate array behind the quants.
+// Unpacking = (w & 0x0F0F0F0F) and ((w >> 4) & 0x0F0F0F0F), unsigned nibbles; the mixed unsigned x signed packed
+// dot product multiplies them with the int8 activations, the offset 8 is removed with the per-block activation sum:
+//   y = sum_b dw * dx * (dot(u, x) - 8 * xsum_b)
+// NOUNPACK=1 is a control: same bytes read, no shifts/masks (uses the raw word as if it were packed int8).
+#ifndef RPT
+#define RPT 1
+#endif
+#ifndef NOUNPACK
+#define NOUNPACK 0
+#endif
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint LPR = 8;
+layout(constant_id = 3) const uint RED = 0;
+layout(push_constant) uniform PC { uint rows; uint nb; uint matDw; uint slot0; uint yoff; } pc;
+layout(binding = 0, std430) readonly buffer W128 { uvec4 w128[]; };
+layout(binding = 0, std430) readonly buffer W16 { uint16_t w16[]; };
+layout(binding = 1, std430) readonly buffer XQ { uint xq[]; };
+layout(binding = 2, std430) readonly buffer XD { float xd[]; };
+layout(binding = 3, std430) readonly buffer IDX { uint idx[]; };
+layout(binding = 4, std430) writeonly buffer Y { float y[]; };
+layout(binding = 5, std430) readonly buffer XS { int xs[]; };
+shared float sh[gl_WorkGroupSize.x * RPT];
+const uint M = 0x0F0F0F0Fu;
+int dotu(uint u, uint x, int acc) { return dotPacked4x8AccSatEXT(u, int(x), acc); }   // unsigned x signed
+void main() {
+    const uint WG = gl_WorkGroupSize.x;
+    const uint GROUPS = WG / LPR;
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid % LPR, grp = lid / LPR;
+    uint row0 = (gl_WorkGroupID.x * GROUPS + grp) * RPT;
+    uint mat = idx[pc.slot0 + gl_WorkGroupID.y];
+    uint nb = pc.nb, rows = pc.rows;
+    uint mat128 = (mat * pc.matDw) >> 2;
+    uint sc16 = mat * pc.matDw * 2u + rows * nb * 8u;     // scales start rows*nb*16 bytes in
+    float acc[RPT];
+    for (uint r = 0; r < RPT; r++) acc[r] = 0.0;
+    for (uint b = lane; b < nb; b += LPR) {
+        uint x[8];
+        for (uint j = 0; j < 8; j++) x[j] = xq[b * 8u + j];
+        float dx = xd[b];
+        int xsum = xs[b];
+        for (uint r = 0; r < RPT; r++) {
+            uint row = row0 + r;
+            if (row < rows) {
+                uint bi = row * nb + b;
+                uvec4 q = w128[mat128 + bi];
+#if NOUNPACK
+                int a = dotu(q.x, x[0], 0);
+                a = dotu(q.x, x[2], a); a = dotu(q.y, x[1], a); a = dotu(q.y, x[3], a);
+                a = dotu(q.z, x[4], a); a = dotu(q.z, x[6], a); a = dotu(q.w, x[5], a); a = dotu(q.w, x[7], a);
+#else
+                int a = dotu(q.x & M, x[0], 0);
+                a = dotu((q.x >> 4) & M, x[2], a);
+                a = dotu(q.y & M, x[1], a);  a = dotu((q.y >> 4) & M, x[3], a);
+                a = dotu(q.z & M, x[4], a);  a = dotu((q.z >> 4) & M, x[6], a);
+                a = dotu(q.w & M, x[5], a);  a = dotu((q.w >> 4) & M, x[7], a);
+#endif
+                acc[r] += unpackHalf2x16(uint(w16[sc16 + bi])).x * dx * float(a - 8 * xsum);
+            }
+        }
+    }
+    if (RED != 1) {
+        for (uint r = 0; r < RPT; r++) {
+            float s = acc[r];
+            if (RED == 2) s = subgroupAdd(s);                       // only valid when LPR == subgroup size
+            else for (uint o = LPR / 2u; o > 0u; o >>= 1) s += subgroupShuffleXor(s, o);   // butterfly inside the row group
+            uint row = row0 + r;
+            if (lane == 0 && row < rows) y[pc.yoff + gl_WorkGroupID.y * rows + row] = s;
+        }
+    } else {
+        for (uint r = 0; r < RPT; r++) sh[lid * RPT + r] = acc[r];
+        barrier();
+        for (uint s = LPR / 2u; s > 0u; s >>= 1) {
+            if (lane < s) for (uint r = 0; r < RPT; r++) sh[lid * RPT + r] += sh[(lid + s) * RPT + r];
+            barrier();
+        }
+        if (lane == 0) for (uint r = 0; r < RPT; r++) {
+            uint row = row0 + r;
+            if (row < rows) y[pc.yoff + gl_WorkGroupID.y * rows + row] = sh[lid * RPT + r];
+        }
+    }
+}

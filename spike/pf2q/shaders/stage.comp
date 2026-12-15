@@ -1,0 +1,80 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// One dependent stage of a synthetic token: reads a weight slice with wide loads (16 KB per workgroup, all loads of a lane in
+// flight at once), a short activation vector, optional dependent-load chains before the loads (a prologue such as a router round
+// trip) and after the reduction (an epilogue), and writes one word per workgroup. Optionally publishes progress for a prefetcher.
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WV { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer U32C { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) coherent buffer U64C { uint64_t v[]; };
+layout(push_constant) uniform PC {
+    uint64_t w;        // weight slice of this stage
+    uint64_t ain;      // activation in (u32 words)
+    uint64_t aout;     // activation out, one word per workgroup
+    uint64_t prog;     // progress block: [0..1] u64 position published for the prefetcher, [16] token counter
+    uint64_t tab;      // 64 KB table of dependent-load chains (coherent, so every hop is an L2 round trip)
+    uint nvec;         // uvec4 count of the slice
+    uint phops;        // dependent hops before the weight loads
+    uint ehops;        // dependent hops after the reduction
+    uint zero;         // always 0 at run time, opaque to the compiler
+    uint pub;          // 0 none, 1 position at stage start, 2 also every 8th workgroup after its loads
+    uint first;        // 1 for the first stage of a token
+    uint stage_off;    // byte offset of the stage in the token's weight stream
+    uint tokbytes;     // bytes of one token's weight stream
+} pc;
+shared uint sh[8];
+const uint PER = 1024u;   // uvec4 per workgroup = 16 KB
+void main() {
+    const uint wg = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    U32C ctr = U32C(pc.prog + 64ul);
+    if (pc.pub != 0u && wg == 0u && tid == 0u) {
+        uint n;
+        if (pc.first != 0u) n = atomicAdd(ctr.v[0], 1u); else n = ctr.v[0] - 1u;
+        U64C p = U64C(pc.prog);
+        p.v[0] = uint64_t(n) * uint64_t(pc.tokbytes) + uint64_t(pc.stage_off);
+    }
+    uint z = 0u;
+    U32C tb = U32C(pc.tab);
+    if (pc.phops != 0u) {          // one lane walks the chain, the others wait for its result
+        if (tid == 0u) {
+            uint h = wg;
+            for (uint i = 0u; i < pc.phops; i++) h = tb.v[h & 16383u];
+            sh[0] = h & pc.zero;
+        }
+        barrier();
+        z = sh[0];
+        barrier();
+    }
+    WV W = WV(pc.w);
+    uvec4 a0, a1, a2, a3;
+    uint base = wg * PER + tid + z;
+    a0 = base < pc.nvec ? W.v[base] : uvec4(0);
+    a1 = base + 256u < pc.nvec ? W.v[base + 256u] : uvec4(0);
+    a2 = base + 512u < pc.nvec ? W.v[base + 512u] : uvec4(0);
+    a3 = base + 768u < pc.nvec ? W.v[base + 768u] : uvec4(0);
+    uint x = U32(pc.ain).v[tid];
+    uvec4 s4 = a0 + a1 + a2 + a3;
+    uint s = x ^ (s4.x + s4.y * 3u + s4.z * 5u + s4.w * 7u);
+    if (pc.pub == 2u && (wg & 7u) == 7u && tid == 0u) {
+        uint n = ctr.v[0] - 1u;
+        atomicMax(U64C(pc.prog).v[0], uint64_t(n) * uint64_t(pc.tokbytes) + uint64_t(pc.stage_off) + uint64_t(wg + 1u) * 16384ul);
+    }
+    s = subgroupAdd(s);
+    if (gl_SubgroupInvocationID == 0u) sh[gl_SubgroupID] = s;
+    barrier();
+    if (tid == 0u) {
+        uint t = 0u;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) t += sh[i];
+        if (pc.ehops != 0u) {
+            uint h = t;
+            for (uint i = 0u; i < pc.ehops; i++) h = tb.v[(h + i) & 16383u];
+            t += h & pc.zero;
+        }
+        U32(pc.aout).v[wg] = t;
+    }
+}

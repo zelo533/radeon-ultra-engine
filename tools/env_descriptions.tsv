@@ -1,0 +1,173 @@
+# name<TAB>class<TAB>one line.  class: user = documented in docs/USAGE.md section 7; exp = experiment switch of a plan builder or kernel; test = used by tests and tools only.
+# tools/env_table.py builds the appendix of docs/USAGE.md from this file and from a search of the sources for the names.
+RUE_MODEL	user	weights GGUF (default of --model)
+RUE_NGRAM	user	n-gram table GGUF (default of --ngram)
+RUE_DRAFTER	user	DFlash2 drafter file (default of --drafter)
+RUE_DRAFTER_DIR	user	directory searched for Qwen4-35B-A3B-DFlash2-Q8_0.gguf
+RUE_DEVICE	user	Vulkan device: index, 0x<pci id> or name substring (default: the RX 7900 XT, PCI id 0x744c)
+RUE_LOG	user	log level: error, warn, info (default), debug
+RUE_REF_THREADS	user	threads of the CPU reference backend (default 16)
+RUE_PREFILL	user	off = read prompts with decode steps instead of the batched path
+RUE_PREFILL_CHUNK	user	tokens per chunk of the batched prompt read (default 4096)
+RUE_PREFILL_MIN	user	shortest read that uses the batched path (default 16 tokens)
+RUE_PROJ_GROUPS	exp	1 = profile groups of the dense projection stages named by the weight type (gdn_proj.Q5_K, ...)
+RUE_HEAD	user	full = exact full head instead of the two-stage head
+RUE_ROUTER	user	f32 = read the routers from the F32 tensors instead of the exact BF16 copies
+RUE_LOOKAHEAD	user	0 = no look-ahead (the next step is not queued while one runs)
+RUE_GATE	user	sem = legal timeline-semaphore gate instead of the host-set event gate (about 2 tokens/s slower)
+RUE_MARKS	user	0 = chained submits instead of one submit with event marks
+RUE_CPU_SAMPLING	user	1 = sample on the CPU from read-back logits (no card sampler, no drafting)
+RUE_DRAFT_NOISE	user	0 = no keyed noise on MTP candidates (default on; acts only at temperature > 0)
+RUE_DRAFT_RULE	user	which model drafter proposes: mtp, dflash2, alternate, adaptive (default: by mode and regime)
+RUE_VERIFIER	user	seq = the sequential reference verifier instead of the window (no speed-up)
+RUE_ROUND_STATS	user	1 = one block of drafting statistics per request on stderr
+RUE_ROUND_TRACE	user	file: one line per model offer, for tools/replay
+RUE_VK_VALIDATION	user	1 = Vulkan validation layer
+RUE_NO_DIRECT_MAP	user	1 = do not write weights through the BAR; use a staging buffer
+RUE_PIPELINE_CACHE	user	file: Vulkan pipeline cache, read at start
+RUE_VRAM_RESERVE_MIB	user	device memory the engine leaves free when it checks that a load fits (default 512)
+RUE_HEAD_FP_WRONG	test	1 = corrupt the computed head fingerprint on purpose (tests the exact-head fallback)
+RUE_ATTN_CG	exp	attn_part, dense plan: columns per workgroup (0 = automatic)
+RUE_ATTN_HPW	exp	attn_part: heads per workgroup (2 dense, 4 dense at W >= 5, 8 sparse)
+RUE_ATTN_RSC	exp	attn_part: reduce-scatter of the scores (default 1)
+RUE_D2CAP_DIR	test	rue-dflash2-gpu: directory of the capture files
+RUE_D2_CUT	exp	DFlash2 offers end before a proposal whose confidence is below this (default 0 = the policy decides)
+RUE_DEV	test	scratch directory of the box (tools/box); corpus default of the tokenizer model test
+RUE_DFLASH2_BF16ACT	test	DFlash2 oracle test: 1 = round the reference's activations to bf16
+RUE_DFLASH2_ORACLE	test	DFlash2 oracle test: directory with llama.cpp's drafting dump (model test, skipped without it)
+RUE_DFLASH2_VARIANT	test	DFlash2 oracle test: which drafter file, BF16 (default) or Q8_0
+RUE_DN_ACTD	exp	mv_k: activation columns decoded ahead per lane (default by type and K)
+RUE_DN_VL	exp	the Q4_K / Q5_K products of K = 2048 of the plain token (qkv, z, attention q) run with virtual lanes: 32 lanes per row, one round of loads, the bits of 16 lanes (default 1; 0 = 16 lanes per row, the same output, about 0.5 % slower)
+RUE_DRAFT_COSTS	exp	JSON cost table for the policy instead of the built-in measured one
+RUE_DRAFT_D2_MS	exp	policy: assumed milliseconds of a DFlash2 round
+RUE_DRAFT_K	exp	fixed number of drafts per round, bypassing the policy (tests)
+RUE_DRAFT_MTP_DEPTH	exp	depth of the MTP chain (default: 3 in thinking text, 4 in the answer)
+RUE_DRAFT_NO_GATE	exp	1 = no margin gate on MTP offers
+RUE_DRAFT_PLAIN_MS	exp	policy: plain step milliseconds of the simple cost model (turns the measured table off)
+RUE_DRAFT_ROW_MS	exp	policy: milliseconds per added window row of the simple cost model (turns the measured table off)
+RUE_FB_GP	exp	head_fb: unsafe workgroups of a column in flight (default 16)
+RUE_FFN_DNSPS	exp	moe_down: slots per wave (default 2; 8 = one wave takes all slots of its row pair)
+RUE_FFN_GROUPS	exp	1 = profile groups named by the expert types of the layer
+RUE_FFN_MERGE	exp	1 or 2 = feed-forward half in one or two stages with in-kernel counters (slower; see ARCHITECTURE.md)
+RUE_FFN_NOPSHD	exp	timing experiment: the shared-expert kernel returns at once (wrong output)
+RUE_FFN_SHDBATCH	exp	moe_shd: blocks whose inputs are loaded before the first is quantised (default 4)
+RUE_FFN_SHDFIRST	exp	moe_shd runs first in its stage (default 1)
+RUE_FFN_SHDWG	exp	moe_shd: workgroup size (default 512)
+RUE_FFN_WIN	exp	moe_down window form: every distinct expert of a window decoded once (default off)
+RUE_FFN_WING	exp	moe_down window form: group size (default 4)
+RUE_FFN_WINWG	exp	moe_down window form: workgroup size (default 256)
+RUE_FORCE_SPARSE	test	use the indexer plan at every position (faults below 2,051 cells: known kernel limit)
+RUE_FUZZ_ITERS	test	iterations of the GGUF reader fuzz test (default 4000)
+RUE_FUZZ_SEED	test	seed of the GGUF reader fuzz test
+RUE_GDN_CPW	exp	gdn_delta: columns per wave (default 4)
+RUE_GDN_HASH	test	gdn_delta parity: print one hash over every output word (bit-exactness between builds)
+RUE_GDN_RS	exp	gdn_delta: the four lane sums of a step reduced together (default 1)
+RUE_GDN_WG	exp	gdn_delta: workgroup size (1,024 plain, 512 window)
+RUE_GDN_WGPH	exp	gdn_delta: workgroups per head (1 plain, 2 window)
+RUE_GU_ACTL	exp	moe_gu, several columns: act32 of the columns staged in shared memory (default 0)
+RUE_GU_DEC1	exp	moe_gu, several columns: decode a tile once and dot it with every matching column (default 1)
+RUE_GU_LATE	exp	moe_gu, several columns: copy the codebook to shared memory after the plan is known (default 1)
+RUE_GU_WG	exp	moe_gu workgroup for windows of 2 to 4 columns (256; default 128)
+RUE_HC	exp	hyper-connection read form: split (default), fused, act0, chain
+RUE_HC_BAL	exp	hc_read at several columns: spread the columns evenly over the dispatches (default 1)
+RUE_HC_CHUNK	exp	hc_read at several columns: columns per dispatch
+RUE_HC_COH	exp	hc_read: coherent loads in the plain code path (default 0)
+RUE_HC_LA	exp	hc_read: columns of codes loaded ahead (default 2)
+RUE_HC_MODE	exp	hc_read timing studies only (wrong output): switches parts of the kernel off (a mode without the D role also switches the waits off; otherwise the waits spin to their bounds and the kernel driver resets the queue)
+RUE_HC_NCH	exp	hc_read: number of dispatches for W = 1 to 8 as a list
+RUE_HC_NCW	exp	hc_read: control waves per workgroup (default 2)
+RUE_HC_PRE	exp	hc_read at several columns: the form with the norm done first (default 1)
+RUE_HEAD_NC	exp	head_pre: candidates per workgroup (default 16)
+RUE_HEAD_NCW	exp	head_pre: candidates per wave (default 8)
+RUE_HEAD_RED	exp	head_pre: reduction form (default 1)
+RUE_IDX_BPW	exp	idx_score: blocks per workgroup (default 32)
+RUE_IQ_CONTROL	test	enables the no-look-up control variants of the IQ kernels in rue-kbench (wrong numbers)
+RUE_IQ_ROUNDTRIP	test	dec_iq_dump: LTL codec round trip on the real tensor
+RUE_LAB	test	lab directory on the build machine (set by tools/box)
+RUE_LTL_CHECK	test	mv_k parity: round-trip every Q4_K, Q5_K and Q6_K tensor of the model file through the LTL-K codec
+RUE_MARKS_KIND	exp	kind of mark between groups: ev (events, default), ts (timestamps), tsnr
+RUE_MTP_SHORTLIST	test	file with the static shortlist ids of the MTP drafter (default: src/engine/data/mtp_static_ids.txt)
+RUE_MV_NEGTEST	test	mv_k and mv_f: flip one expected bit so that the check must fail (a test of the harness)
+RUE_MV_VERBOSE	test	mv_k / mv_f: print the note of every variant
+RUE_NGRAM_PERCENT	test	quant model test: percent of the n-gram table checked (default 1)
+RUE_NO_SUCH_VARIABLE	test	unit test of the environment helper
+RUE_ORACLE	test	directory with llama.cpp oracle fixtures and tools (tools/oracle/README.md)
+RUE_ORACLE_BATCH	test	path of the oracle_batch program for the tokenizer differential test
+RUE_PART_HASH	test	attn_part parity: print one hash over every written partial word
+RUE_PF_	exp	prefix of the prompt-reading knobs below: RUE_PF_<NAME> overrides one default of prefill_plan.cpp
+RUE_PF_BIG	test	pf_gdn kernel test: also build the big shapes (T = 2048, 4133), which the CPU-only unit test never builds
+RUE_PF_CONTROL	test	enables the control variants of the expert GEMM in rue-kbench (zeros: bench only)
+RUE_PLE_PRE	exp	n-gram rows decoded once per column (ple_emb) instead of in every ple_proj workgroup (default 1)
+RUE_PLE_RR	exp	ple_proj: rows per wave
+RUE_PLE_WG	exp	ple_proj: workgroup size at several columns
+RUE_POLICY_LAMBDA	exp	0 = the policy maximises tokens per ms per round instead of E - lambda ms
+RUE_PREFILL_PROFILE	exp	1 = print the stage-group profile of prompt reading
+RUE_PREFILL_TAPS	exp	1 = keep the DFlash2 tap arrays of a batched read (set by the engine when DFlash2 is attached)
+RUE_REF_TEST_ACT32	test	CPU reference model test: act32 part (default on)
+RUE_REF_TEST_FLOAT	test	CPU reference model test: float part (default on)
+RUE_SPLIT_US	exp	limit in microseconds of a group between marks (default 1,000)
+RUE_SRC	test	source tree on the build machine (set by tools/box); finds src/engine/data
+RUE_THREADS	test	threads of the quant model test
+RUE_TOK_CORPUS	test	tokenizer differential test: corpus directory
+RUE_TOK_EFFORT	test	rue-tok: thinking effort for chat prompts
+RUE_WIN_HEAD	exp	full = the exact head for every column of a window (cost study)
+RUE_WIN_MARKS	exp	0 = window passes on chained submits instead of event marks
+RUE_PF_ATTN2	exp	prompt-read attention: 1 = pf_attn2 (wave32), 0 = the wave64 pf_attn
+RUE_PF_ATTN2_PIPE	exp	pf_attn2 software-pipeline depth (default 2)
+RUE_PF_BIGORDER	exp	grid order of the large dense products
+RUE_PF_BIGTILE	exp	tile configuration of the large dense products
+RUE_PF_BIGWAVE	exp	wave size of the large dense products (0 = 32, 1 = 64)
+RUE_PF_FKVI	exp	configuration of the float-class k / v / indexer projection
+RUE_PF_FSMALL	exp	configuration of the small float products (router, ba)
+RUE_PF_GDN_CC	exp	pf_gdn: state columns per lane group (1, 2 or 4; default 1)
+RUE_PF_GDN_FWG	exp	pf_gdn finish phase workgroup size (default 256)
+RUE_PF_GDN_LAZY	exp	pf_gdn: 1 = lazy scaling (fast body), 0 = always the sequential body (default 1)
+RUE_PF_GDN_LPC	exp	pf_gdn: lanes per column (2, 4, 8 or 16; default 8)
+RUE_PF_GDN_PWG	exp	pf_gdn prep phase workgroup size (default 64)
+RUE_PF_GDN_TB	exp	pf_gdn: tokens per shared-memory batch of the scan (default 16)
+RUE_PF_GDN_TPT	exp	pf_gdn: tokens per workgroup of the prep phase (default 16)
+RUE_PF_GDN_UNR	exp	pf_gdn: scan token body unrolled this many times (default 1; no gain measured)
+RUE_PF_GDN_VMODE	exp	pf_gdn: 1 = the scan convolves the v channels itself, 0 = prep writes them
+RUE_PF_GDN_WG	exp	pf_gdn scan workgroup size (default 256)
+RUE_PF_HCDOWN	exp	configuration of the hc_down product (default 300)
+RUE_PF_HCDOWNORD	exp	grid order of hc_down (default 0)
+RUE_PF_HCSPLIT	exp	row windows of the hyper-connection read (default 1)
+RUE_PF_HCUPCFG	exp	tile configuration of hc_up (default 40710: 192 tokens, six waves)
+RUE_PF_HCUPORD	exp	grid order of hc_up (default 0)
+RUE_PF_HCUPREV	exp	hc_up: reverse the order of the column blocks
+RUE_PF_MOE_TN	exp	routed experts: pairs per work item (default by chunk size)
+RUE_PF_MOE_V	exp	routed experts: kernel generation of both products
+RUE_PF_MOE_VD	exp	routed experts: kernel generation of the down product (default 6)
+RUE_PF_MOE_VG	exp	routed experts: kernel generation of gate/up (default 8)
+RUE_PF_RESORD	exp	grid order of the residual-output products
+RUE_PF_RESTILE	exp	tile of the residual-output products (default 3: 64 x 64)
+RUE_PF_SCOREORD	exp	grid order of the indexer score kernel (default 1)
+RUE_PF_SEL2	exp	1 = the second form of the indexer selection (default 1)
+RUE_PF_SHDOWN	exp	configuration of the shared expert's down product (default 300)
+RUE_PF_SHGU	exp	configuration of the shared expert's gate/up product (default 30010)
+RUE_BENCH_CTX	test	benchmark client: directory with the four prompt source files (default: tools/bench/ctx; also --ctx-dir)
+RUE_D2_BATCH	exp	off: the DFlash2 window of a prompt read is injected by 8-row passes after a copy of the taps, not by the batched plan
+RUE_D2_BATCH_ROWS	exp	rows per plan of the batched DFlash2 inject (default 256)
+RUE_D2_FCCFG	exp	tile configuration of the fc product of the batched DFlash2 inject (default 310)
+RUE_D2_KVCFG	exp	tile configuration of the K and V products of the batched DFlash2 inject (default 310)
+RUE_D2_PROFILE	test	print the stage times of the batched DFlash2 inject
+RUE_KFB_GP	exp	K-list head: unsafe workgroups of a column gathered at once (default 128)
+RUE_KFB_RPW	exp	K-list head, head_kfb: rows each wave rescores per step (default 4)
+RUE_KHEAD_FORCE	test	K-list head: report every n-th position undecided, so that the exact slow path runs (tests only; windows then commit fewer rows)
+RUE_KHEAD_NC	exp	K-list head: candidates rescored exactly per workgroup (default 16)
+RUE_KHEAD_NCW	exp	K-list head: survivors per wave of the preselector (default 8)
+RUE_KSTATS	test	print how often the K-list head needed each part (unsafe workgroups, gathered rows, undecided columns) after every request
+RUE_LAZY_KTOP	exp	build the K-list plan at its first use instead of at start
+RUE_PF_MTPEHCFG	exp	tile configuration of the draft block's eh_proj products in the prompt read (default 1610)
+RUE_PF_MTPHCDOWN	exp	configuration of the draft block's hc_down product in the prompt read (default 300)
+RUE_PF_MTPKVCFG	exp	configuration of the draft block's k and v products in the prompt read (default 1010)
+RUE_PF_MTPSTOP	test	debugging: run only the first n of the six stage groups of the draft block's catch-up
+RUE_PREFILL_MTP	exp	off: the prompt read does not write the draft block's cache; the drafter catches up in 8-row passes after the read
+RUE_PREFILL_REPORT	test	print what the drafters' commit() cost in every prompt read
+RUE_WARM_KTOP	exp	0: do not build the K-list window plans at start (saves 1.8 s of start; the first request that needs them pays 0.4 s)
+RUE_WIN_GROUPS	test	print the number of chained submits of every window plan when it is calibrated
+RUE_CELL_POISON	test	test mode: 0xPATTERN fills every K / V cell, pooled key and the raw index-key ring of a sequence with the pattern at each reset (cells must be written before they are read; a bad value is an error at start)
+RUE_PLAN_POISON	test	test mode: 0xPATTERN fills a plan's whole workspace with the pattern at the start of every recorded plan (decode steps, windows, drafters, prompt read; not in profiling executors)
+RUE_PREFILL_POISON	test	test mode: 0xPATTERN fills the prompt read's workspace and the staging rows behind a chunk's rows with the pattern before every chunk
+RUE_STEP_POISON	test	test mode: 0xPATTERN fills a whole step-buffer slot (every row and the header) with the pattern before the host writes the words a step uses
+RUE_PF_ATTN2_ABL	test	prompt read, pf_attn2: timing-experiment bits of the kernel; 256 = the sparse V fetch without its guard on the cells behind the chunk (the old form: a control of the poison tests; its results depend on what the cells held)

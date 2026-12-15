@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "rue_bda.glsl"
+// dfl_selscore: the pair scores of the drafter's selector. For block row r (1..7), predecessor candidate a (0..15; row 1: the predecessor is the anchor token for every a)
+// and successor candidate b (0..15):   score[r][a][b] = dot( succ[cand[r][b]] , pred[pid] .* gate_r ) + logit[r][b],   pid = (r == 1) ? anchor : cand[r-1][a]
+// with gate_r = selector_hidden(hn_r) (256 floats) and pred / succ the BF16 selector tables [vocab][256]. Grid (7 rows, 16 a), 256 threads = 16 b x 16 lanes (a lane owns 16 dims).
+// The cond vector pred .* gate is rounded to float before the dot (as the reference does); the dot is a fma chain per lane + a clustered add over the 16 lanes.
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC {
+    RoU16 pred;       // [vocab][256] bf16
+    RoU16 succ;
+    RoF32 gate;       // [7][256] (row r-1)
+    RoU32 cand;       // [8][16]
+    RoF32 logit;      // [8][16]
+    RwF32 score;      // [8][16][16]
+    RoU32 ctl;        // word 8 = anchor token
+} pc;
+float bf(uint h) { return uintBitsToFloat(h << 16); }
+void main() {
+    const uint r = gl_WorkGroupID.x + 1u, a = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x, b = tid >> 4, sub = tid & 15u;
+    const uint pid = (r == 1u) ? pc.ctl.v[8] : pc.cand.v[(r - 1u) * 16u + a];
+    const uint sid = pc.cand.v[r * 16u + b];
+    RoV4 sp = RUE_PTR(RoV4, pc.succ, sid * 512u + sub * 32u);
+    RoV4 pp = RUE_PTR(RoV4, pc.pred, pid * 512u + sub * 32u);
+    uvec4 s0 = sp.v[0], s1 = sp.v[1], p0 = pp.v[0], p1 = pp.v[1];
+    RoF4 gp = RUE_PTR(RoF4, pc.gate, (r - 1u) * 1024u + sub * 64u);
+    vec4 g0 = gp.v[0], g1 = gp.v[1], g2 = gp.v[2], g3 = gp.v[3];
+    float sv[16], pv[16], gv[16];
+    uint sw[8] = uint[8](s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w);
+    uint pw[8] = uint[8](p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w);
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        sv[2u * i] = bf(sw[i] & 0xFFFFu); sv[2u * i + 1u] = bf(sw[i] >> 16);
+        pv[2u * i] = bf(pw[i] & 0xFFFFu); pv[2u * i + 1u] = bf(pw[i] >> 16);
+    }
+    gv = float[16](g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w, g2.x, g2.y, g2.z, g2.w, g3.x, g3.y, g3.z, g3.w);
+    float acc = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        const float cond = pv[i] * gv[i];
+        acc = fma(sv[i], cond, acc);
+    }
+    acc = subgroupClusteredAdd(acc, 16);
+    if (sub == 0u) pc.score.v[(r * 16u + a) * 16u + b] = acc + pc.logit.v[r * 16u + b];
+}

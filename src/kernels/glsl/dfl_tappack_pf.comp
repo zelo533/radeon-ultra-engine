@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+// dfl_tappack_pf: dfl_tappack for the BATCHED prompt read . The five tap arrays of the prefill workspace ([T][2048] f32 each: x of the attention hyper-connection read
+// of blocks 20, 24, 28, 32, 36) are read in place, row0 + r for row r of the batch, and quantised as the act32 context rows [rows][10240] (tap j at columns j * 2048 .. j * 2048 + 2047,
+// exactly the concatenation dfl_tappack reads from the tap ring [row][5][2048]): the activation of fc. Thread t quantises element t of the flat concatenation of the rows
+// (a block is 32 consecutive elements of one row: 2048 and 10240 are multiples of 32), so every act32 block equals the one dfl_tappack writes for the same values.
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC {
+    RoF32 t0;
+    RoF32 t1;
+    RoF32 t2;
+    RoF32 t3;
+    RoF32 t4;
+    RwU32 oq;
+    RwF32 od;
+    RwI32 os;
+    uint row0;   // first row of the arrays
+    uint n;      // rows * 10240
+} pc;
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    float v = 0.0;
+    if (gid < pc.n) {
+        const uint row = gid / 10240u, col = gid - row * 10240u;
+        const uint j = col >> 11, i = col & 2047u;
+        const uint src = (pc.row0 + row) * 2048u + i;
+        if (j == 0u) v = pc.t0.v[src];
+        else if (j == 1u) v = pc.t1.v[src];
+        else if (j == 2u) v = pc.t2.v[src];
+        else if (j == 3u) v = pc.t3.v[src];
+        else v = pc.t4.v[src];
+    }
+    Act32Out o = act32_block(v);
+    if ((gid >> 5) < (pc.n >> 5)) act32_store(o, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), gid >> 5);
+}

@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#include "common.glsl"
+// One thread per Q8_0 block of the whole pool. LAYOUT 0 = GGUF 34-byte blocks (fp16 scale, 32 int8), written
+// with 16-bit stores; LAYOUT 2 = "repacked": all quants first (32 B per block), then all scales (2 B per block).
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint LAYOUT = 0;
+layout(push_constant) uniform PC { uint rows; uint nb; uint matBytes; uint totalBlocks; } pc;
+layout(binding = 0, std430) writeonly buffer O32 { uint o32[]; };
+layout(binding = 0, std430) writeonly buffer O16 { uint16_t o16[]; };
+void main() {
+    uint gb = gl_GlobalInvocationID.x;
+    if (gb >= pc.totalBlocks) return;
+    uint per = pc.rows * pc.nb;
+    uint c = gb / per, local = gb - c * per;
+    uint d = sane_half(hash32(gb + SEED_SCALE));
+    uint w[8];
+    for (uint j = 0; j < 8; j++) w[j] = hash32(gb * 8u + j + SEED_Q8);
+    if (LAYOUT == 0) {
+        uint b16 = (c * pc.matBytes + local * 34u) >> 1;
+        o16[b16] = uint16_t(d);
+        for (uint j = 0; j < 8; j++) {
+            o16[b16 + 1u + 2u * j]      = uint16_t(w[j] & 0xffffu);
+            o16[b16 + 2u + 2u * j]      = uint16_t(w[j] >> 16);
+        }
+    } else {
+        uint q = (c * pc.matBytes + local * 32u) >> 2;
+        for (uint j = 0; j < 8; j++) o32[q + j] = w[j];
+        o16[(c * pc.matBytes + per * 32u + local * 2u) >> 1] = uint16_t(d);
+    }
+}

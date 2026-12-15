@@ -1,0 +1,80 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+#include "rue_q8.glsl"
+// Single-column mat-vec y = W x with W in the GGUF Q8_0 layout (34-byte blocks: fp16 scale + 32 int8) and x quantised to
+// int8 with one float scale per 32 values. Dot product: packed 8-bit dot (dot8). Ported from spike/bw/shaders/mv_q8.comp
+// (layout 1), converted to device addresses.
+//
+// The weights are read as 17 dwords per PAIR of blocks (68 bytes, always dword aligned; block 0's quants start at byte 2
+// and need a funnel shift). K must be a multiple of 64. Grid: x = row slabs of WG/LPR rows, y = matrix index: matrix y
+// starts mat_dw dwords after matrix 0 (y = 1 for a single matrix; 8 for the "8 experts in one dispatch" case); all
+// matrices multiply the same x.
+//   spec 0: workgroup size, spec 1: lanes per row (LPR), spec 2: reduction (0 xor-shuffle butterfly inside the row group,
+//   1 shared-memory tree, 2 subgroupAdd = the row group is one whole subgroup).
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint LPR = 32;
+layout(constant_id = 2) const uint RED = 0;
+layout(push_constant, std430) uniform PC {
+    RoU32 w;        // matrices, GGUF Q8_0 blocks
+    RoU32 xq;       // int8 activations, packed 4 per uint (K / 4 uints)
+    RoF32 xd;       // activation scale per 32 values (K / 32 floats)
+    RwF32 y;        // rows floats per matrix
+    uint rows;
+    uint nb;        // blocks per row = K / 32 (even)
+    uint mat_dw;    // dwords between consecutive matrices
+} pc;
+shared float sh[gl_WorkGroupSize.x];
+
+void main() {
+    const uint WG = gl_WorkGroupSize.x;
+    const uint GROUPS = WG / LPR;
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid % LPR, grp = lid / LPR;
+    uint row = gl_WorkGroupID.x * GROUPS + grp;
+    uint rows = pc.rows;
+    uint np = pc.nb / 2u;                       // block pairs
+    // Addresses are formed once per pair (RUE_PTR) and the dwords are read at constant offsets from that pointer, so the
+    // compiler merges them into 128-bit loads and does one address computation per group (see the rule in rue_bda.glsl).
+    uint64_t wbase = uint64_t(pc.w) + uint64_t(gl_WorkGroupID.y) * uint64_t(pc.mat_dw) * uint64_t(4);
+    float acc = 0.0;
+    for (uint p = lane; p < np; p += LPR) {
+        RoV4 xp = RUE_PTR(RoV4, pc.xq, p * 64u);
+        RoU32x2 dp = RUE_PTR(RoU32x2, pc.xd, p * 8u);
+        uint x[16];
+        for (uint j = 0; j < 4; j++) {
+            uvec4 t = xp.v[j];
+            x[4u * j] = t.x; x[4u * j + 1u] = t.y; x[4u * j + 2u] = t.z; x[4u * j + 3u] = t.w;
+        }
+        uvec2 dd = dp.v[0];
+        float dx0 = uintBitsToFloat(dd.x), dx1 = uintBitsToFloat(dd.y);
+        if (row < rows) {
+            RoU32 wp = RUE_PTR(RoU32, wbase, (row * np + p) * 68u);
+            uint w[17];
+            for (uint j = 0; j < 17; j++) w[j] = wp.v[j];
+            int a0 = 0, a1 = 0;
+            for (uint j = 0; j < 8; j++) {
+                a0 = dot8((w[j] >> 16) | (w[j + 1u] << 16), x[j], a0);   // block 0 quants start at byte 2
+                a1 = dot8(w[9u + j], x[8u + j], a1);                      // block 1 quants are dword aligned
+            }
+            acc += unpackHalf2x16(w[0]).x * dx0 * float(a0) + unpackHalf2x16(w[8]).y * dx1 * float(a1);
+        }
+    }
+    if (RED != 1) {
+        float s = acc;
+        if (RED == 2) s = subgroupAdd(s);                                      // only valid when LPR == subgroup size
+        else for (uint o = LPR / 2u; o > 0u; o >>= 1) s += subgroupShuffleXor(s, o);   // butterfly inside the row group
+        if (lane == 0 && row < rows) pc.y.v[gl_WorkGroupID.y * rows + row] = s;
+    } else {
+        sh[lid] = acc;
+        barrier();
+        for (uint s = LPR / 2u; s > 0u; s >>= 1) {
+            if (lane < s) sh[lid] += sh[lid + s];
+            barrier();
+        }
+        if (lane == 0 && row < rows) pc.y.v[gl_WorkGroupID.y * rows + row] = sh[lid];
+    }
+}

@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+// head_plan: turns the unsafe flags of head_guard into the work list of the fallback dispatch (one workgroup, deterministic order:
+// column-major, workgroup ascending). Output: pairs[p] = (column << 16) | wg for p = 0 .. n-1, pair_of[c * nwg + wg] = p or 0xFFFFFFFF,
+// cnt[0] = n, and the indirect dispatch arguments args = {n, 1, 1} (three uints). ncols * nwg <= 2048.
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC {
+    uint64_t uflag; uint64_t pairs; uint64_t pair_of; uint64_t cnt; uint64_t args;
+    uint nwg; uint ncols;
+} pc;
+shared uint sh_w[8];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint total = pc.nwg * pc.ncols;
+    RoU32 uf = RoU32(pc.uflag);
+    uint f[8];
+    uint local = 0u;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = tid * 8u + j;
+        f[j] = (i < total && uf.v[i] != 0u) ? 1u : 0u;
+        local += f[j];
+    }
+    uint ex = subgroupExclusiveAdd(local);
+    uint wtot = subgroupAdd(local);
+    if (gl_SubgroupInvocationID == 0u) sh_w[gl_SubgroupID] = wtot;
+    barrier();
+    uint wbase = 0u, all = 0u;
+    for (uint w = 0u; w < 8u; w++) { if (w < gl_SubgroupID) wbase += sh_w[w]; all += sh_w[w]; }
+    uint run = wbase + ex;
+    RwU32 po = RwU32(pc.pair_of);
+    RwU32 pl = RwU32(pc.pairs);
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint i = tid * 8u + j;
+        if (i < total) {
+            if (f[j] != 0u) { po.v[i] = run; pl.v[run] = ((i / pc.nwg) << 16) | (i % pc.nwg); run++; }
+            else po.v[i] = 0xFFFFFFFFu;
+        }
+    }
+    if (tid == 0u) {
+        RwU32 c = RwU32(pc.cnt);
+        c.v[0] = all;
+        RwU32 a = RwU32(pc.args);
+        a.v[0] = all; a.v[1] = 1u; a.v[2] = 1u;
+    }
+}

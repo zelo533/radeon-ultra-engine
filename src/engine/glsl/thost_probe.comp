@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+// thost_probe: experiment kernel of the host-side work. One workgroup, thread 0 does everything.
+//   1. announces itself: mail[0] = start_tag (host-visible memory: how soon does the host see a shader store, before the fence?)
+//   2. spins (bounded) until flag[0] == want, reading the flag the way spec constant POLL says (0 volatile load, 1 atomicOr(0), 2 atomicAdd(0))
+//   3. mail[1] = want (after the flag was seen), out[0] = value seen, out[1] = iterations, out[2] = 1 when the cap was hit
+// Specialisation: 0 = POLL (flag read), 1 = STORE (how the mail words are written: 0 plain, 1 volatile, 2 atomicExchange)
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint POLL = 0;
+layout(constant_id = 1) const uint STORE = 0;
+layout(buffer_reference, scalar, buffer_reference_align = 4) volatile buffer VolU32 { uint v[]; };
+layout(push_constant, std430) uniform PC {
+    VolU32 flag;    // the word the host raises
+    VolU32 mail;    // [0] start tag, [1] flag seen
+    RwU32 out_;     // [0] value seen, [1] iterations, [2] timeout
+    uint want;
+    uint cap;
+    uint start_tag;
+    uint pad;
+} pc;
+
+void put(uint i, uint x) {
+    if (STORE == 2u) atomicExchange(pc.mail.v[i], x);
+    else pc.mail.v[i] = x;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex != 0u) return;
+    put(0u, pc.start_tag);
+    uint it = 0u, v = 0u;
+    for (;;) {
+        if (POLL == 1u) v = atomicOr(pc.flag.v[0], 0u);
+        else if (POLL == 2u) v = atomicAdd(pc.flag.v[0], 0u);
+        else v = pc.flag.v[0];
+        if (v == pc.want) break;
+        if (++it >= pc.cap) break;
+    }
+    pc.out_.v[0] = v;
+    pc.out_.v[1] = it;
+    pc.out_.v[2] = (v == pc.want) ? 0u : 1u;
+    put(1u, pc.want);
+}

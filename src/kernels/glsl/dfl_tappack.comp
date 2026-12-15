@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+// dfl_tappack: the tap rows of an inject pass -> act32 of the context rows [rows][10240] (the activation of fc). Thread t quantises element t of the flat concatenation of the
+// rows (a block is 32 consecutive elements of one row: 10240 is a multiple of 32). Tap row j of the pass is row (ctl.inj_tap_row0[PASS] + j) mod ctl.tap_ring_rows of the tap buffer
+// [rows][5][2048] f32, so a ring of tap rows needs no copy (the control words: word 4 + PASS, word 10).
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint PASS = 0;
+layout(push_constant, std430) uniform PC {
+    RoF32 taps;
+    RwU32 oq;
+    RwF32 od;
+    RwI32 os;
+    RoU32 ctl;
+    uint n;      // rows * 10240
+    uint pad;
+} pc;
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    float v = 0.0;
+    if (gid < pc.n) {
+        const uint row = gid / 10240u, col = gid - row * 10240u;
+        const uint src = (pc.ctl.v[4u + PASS] + row) % pc.ctl.v[10];
+        v = pc.taps.v[src * 10240u + col];
+    }
+    Act32Out o = act32_block(v);
+    if ((gid >> 5) < (pc.n >> 5)) act32_store(o, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), gid >> 5);
+}

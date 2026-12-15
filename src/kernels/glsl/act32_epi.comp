@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+// act32_epi: micro-benchmark of the cost of act32_block() + act32_store() as an EPILOGUE. Every lane loads one float, runs WORK
+// dependent fma steps (stand-in for "the reduced row value of a mat-vec"), then either stores the float (EPI = 0) or quantises
+// and stores act32 (EPI = 1). The difference of the two timings is the epilogue's cost at that amount of other work.
+//   spec 0: workgroup size, spec 1: EPI, spec 2: WORK
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint EPI = 0;
+layout(constant_id = 2) const uint WORK = 0;
+layout(push_constant, std430) uniform PC {
+    RoF32 x;
+    RwF32 y;
+    RwU32 oq;
+    RwF32 od;
+    RwI32 os;
+    uint n;
+} pc;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    float v = (gid < pc.n) ? pc.x.v[gid] : 0.0;
+    for (uint i = 0; i < WORK; i++) v = fma(v, 0.99987, 0.0003 * float(i & 3u));
+    if (EPI == 0) {
+        if (gid < pc.n) pc.y.v[gid] = v;
+    } else {
+        Act32Out o = act32_block(v);
+        const uint fb = gid >> 5;
+        if (fb < (pc.n >> 5)) act32_store(o, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), fb);
+    }
+}

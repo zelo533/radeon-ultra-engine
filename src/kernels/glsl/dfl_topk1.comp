@@ -1,0 +1,51 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+#include "dfl_common.glsl"
+// dfl_topk1: top 16 of every chunk of 2048 logits, per column (first level of the drafter's candidate selection). Grid (chunks, columns), 256 threads = 8 waves.
+// Wave w takes 256 consecutive logits (8 per lane), peels off its 16 best in 16 rounds of wave-wide maxima (dfl_pick: no barrier, no atomics), the 8 x 16 survivors go
+// through LDS to wave 0 which does the same over 128 entries. Order: value descending, ties lower row first. Lists [(col * nchunk + chunk) * 16 + rank] = (value, row);
+// unused entries (-inf, 0xFFFFFFFF).
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC {
+    RoF32 logits;     // [cols][rows]
+    RwF32 lv;
+    RwU32 li;
+    uint rows;
+    uint nchunk;
+} pc;
+shared float lsv[8 * 16];
+shared uint lsi[8 * 16];
+void main() {
+    const uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
+    const uint chunk = gl_WorkGroupID.x, col = gl_WorkGroupID.y;
+    const uint base = chunk * 2048u + wave * 256u;
+    float v[8];
+    uint id[8];
+    [[unroll]] for (uint m = 0u; m < 8u; m++) {
+        const uint i = base + m * 32u + lane;
+        float x = (i < pc.rows) ? pc.logits.v[col * pc.rows + i] : DFL_NEG_INF;
+        if (isnan(x)) x = DFL_NEG_INF;
+        v[m] = x;
+        id[m] = (i < pc.rows) ? i : DFL_NO_ID;
+    }
+    [[unroll]] for (uint t = 0u; t < 16u; t++) {
+        float gv; uint gid;
+        dfl_pick(v, id, gv, gid);
+        if (lane == t) { lsv[wave * 16u + t] = gv; lsi[wave * 16u + t] = gid; }
+    }
+    barrier();
+    if (wave == 0u) {
+        float v2[8]; uint i2[8];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) { v2[k] = lsv[lane + 32u * k]; i2[k] = lsi[lane + 32u * k]; v2[k + 4u] = DFL_NEG_INF; i2[k + 4u] = DFL_NO_ID; }
+        const uint ob = (col * pc.nchunk + chunk) * 16u;
+        [[unroll]] for (uint t = 0u; t < 16u; t++) {
+            float gv; uint gid;
+            dfl_pick(v2, i2, gv, gid);
+            if (lane == t) { pc.lv.v[ob + t] = gv; pc.li.v[ob + t] = gid; }
+        }
+    }
+}

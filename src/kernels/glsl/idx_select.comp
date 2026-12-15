@@ -1,0 +1,138 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "rue_bda.glsl"
+
+// idx_select: the 512 best blocks of every column (docs/MODEL.md 4.7, DESIGN.md 5.4 Q3c, experiment M5).
+// One workgroup of 1024 threads per column (grid x = column). n = nv = (p+1)/4 scores (up to 1024 * EPT = 32768 blocks = 131,072
+// positions). n <= 512: every block, ascending. Otherwise exact top 512 with ties to the LOWER block index, written as block ids in
+// ASCENDING order (the order the sparse attention partitions its chunks in), by a radix select on the order-preserving integer key
+// of the score: passes narrow [lo, hi] (the key interval holding the 512th key) with a 256-bin histogram on the keys in the interval
+// (shared-memory integer atomics: the counts are exact, so the result is deterministic), then two block-wide scans place the selected
+// elements in index order. Bounded: at most 5 passes (every pass shrinks the interval at least 128-fold).
+// Output sel[c][512] (u32): block ids ascending; for n < 512 the unused entries are 0xFFFFFFFF.
+layout(local_size_x = 1024) in;
+layout(constant_id = 1) const uint EPT = 32;      // scores per thread (contiguous): n <= 1024 * EPT
+
+layout(push_constant, std430) uniform PC {
+    RoF32 score;     // [COLS][score_stride]
+    RwU32 sel;       // [COLS][512]
+    uint pos0, score_stride, pad0, pad1;
+} pc;
+
+shared uint hist[256];
+shared uint shw[32];
+shared uint sh_scan[32];
+shared uint sh_digit, sh_above, sh_lo, sh_hi, sh_n;
+
+uint to_key(float x) {
+    uint u = floatBitsToUint(x);
+    if (isnan(x)) return 0u;
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+// exclusive prefix of v over the 1024 threads of the workgroup (plus the total in `total`)
+uint block_excl(uint v, out uint total) {
+    const uint tid = gl_LocalInvocationID.x, lane = tid & 31u, wave = tid >> 5;
+    uint ex = subgroupExclusiveAdd(v);
+    uint ws = subgroupAdd(v);
+    if (lane == 0u) sh_scan[wave] = ws;
+    barrier();
+    uint off = 0u, tot = 0u;
+    for (uint w = 0; w < 32u; w++) {
+        uint x = sh_scan[w];
+        off += w < wave ? x : 0u;
+        tot += x;
+    }
+    total = tot;
+    barrier();
+    return off + ex;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, lane = tid & 31u, wave = tid >> 5;
+    const uint c = gl_WorkGroupID.x;
+    const uint p = pc.pos0 + c;
+    const uint n = (p + 1u) >> 2;
+    RwU32 out_ = RUE_PTR(RwU32, pc.sel, c * 512u * 4u);
+    if (n <= 512u) {
+        for (uint i = tid; i < 512u; i += 1024u) out_.v[i] = i < n ? i : 0xFFFFFFFFu;
+        return;
+    }
+    // ---- keys in registers ----
+    uint key[EPT];
+    const uint e0 = tid * EPT;
+    {
+        RoF4 sp = RUE_PTR(RoF4, pc.score, (c * pc.score_stride + e0) * 4u);
+        for (uint q = 0; q < EPT / 4u; q++) {
+            vec4 v = sp.v[q];
+            key[4u * q] = to_key(v.x); key[4u * q + 1u] = to_key(v.y); key[4u * q + 2u] = to_key(v.z); key[4u * q + 3u] = to_key(v.w);
+        }
+    }
+    // ---- min / max key over the valid elements ----
+    uint kmin = 0xFFFFFFFFu, kmax = 0u;
+    for (uint i = 0; i < EPT; i++)
+        if (e0 + i < n) { kmin = min(kmin, key[i]); kmax = max(kmax, key[i]); }
+    kmin = subgroupMin(kmin);
+    kmax = subgroupMax(kmax);
+    if (lane == 0u) { shw[wave] = kmin; sh_scan[wave] = kmax; }
+    barrier();
+    uint lo = 0xFFFFFFFFu, hi = 0u;
+    for (uint w = 0; w < 32u; w++) { lo = min(lo, shw[w]); hi = max(hi, sh_scan[w]); }
+    barrier();
+    uint need = 512u;
+    // ---- radix passes ----
+    for (uint pass = 0; pass < 5u && lo != hi; pass++) {
+        uint64_t range = uint64_t(hi) - uint64_t(lo) + 1ul;
+        uint s = 0u;
+        while (((range - 1ul) >> s) > 255ul) s++;
+        if (tid < 256u) hist[tid] = 0u;
+        barrier();
+        for (uint i = 0; i < EPT; i++) {
+            uint k = key[i];
+            if (e0 + i < n && k >= lo && k <= hi) atomicAdd(hist[(k - lo) >> s], 1u);
+        }
+        barrier();
+        // scan from the top bin down: thread t holds bin 255 - t
+        uint v = 0u, incl = 0u;
+        if (tid < 256u) {
+            v = hist[255u - tid];
+            incl = subgroupInclusiveAdd(v);
+            if (lane == 31u) shw[wave] = incl;
+        }
+        barrier();
+        if (tid < 256u) {
+            uint prefix = 0u;
+            for (uint w = 0; w < 8u; w++) prefix += w < wave ? shw[w] : 0u;
+            uint cum = prefix + incl;
+            if (cum >= need && cum - v < need) { sh_digit = 255u - tid; sh_above = cum - v; }
+        }
+        barrier();
+        uint d = sh_digit, ab = sh_above;
+        need -= ab;
+        uint nlo = lo + (d << s);
+        uint nhi = nlo + ((1u << s) - 1u);          // cannot overflow past hi + ...: clamp below
+        if (nhi < nlo || nhi > hi) nhi = hi;
+        lo = nlo;
+        hi = nhi;
+        barrier();
+    }
+    // lo == hi == the 512th key (the threshold); need = how many elements equal to it are taken (lowest indices first)
+    uint ngt = 0u, neq = 0u;
+    for (uint i = 0; i < EPT; i++)
+        if (e0 + i < n) { ngt += key[i] > lo ? 1u : 0u; neq += key[i] == lo ? 1u : 0u; }
+    uint tot;
+    uint eqb = block_excl(neq, tot);
+    uint take_eq = need > eqb ? min(need - eqb, neq) : 0u;
+    uint o = block_excl(ngt + take_eq, tot);
+    uint eqrank = eqb;
+    for (uint i = 0; i < EPT; i++) {
+        if (e0 + i >= n) break;
+        uint k = key[i];
+        bool take = k > lo;
+        if (k == lo) { take = eqrank < need; eqrank++; }
+        if (take && o < 512u) { out_.v[o] = e0 + i; o++; }
+    }
+}

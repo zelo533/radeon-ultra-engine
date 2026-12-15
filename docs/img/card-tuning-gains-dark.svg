@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 510" width="780" height="510" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title id="t">Tuned card against stock: gain per kind of work</title>
+<desc id="d">Radeon RX 7900 XT, Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_S, memory clock 1,300 MHz and core voltage offset -150 mV against the stock card, same answers. Plain decode: 248.6 to 260.7 tokens per second, plus 4.9 percent; Code, with drafting: 527 to 563 tokens per second, plus 6.8 percent; Thinking text, with drafting: 338 to 357 tokens per second, plus 5.6 percent; Reading a 7,810-token prompt, first request: 4,988 to 5,462 tokens per second, plus 9.5 percent; Reading a 7,810-token prompt, second request: 5,454 to 6,050 tokens per second, plus 10.9 percent; Reading a 37,224-token prompt: 5,061 to 5,611 tokens per second, plus 10.9 percent.</desc>
+<rect width="780" height="510" rx="12" fill="#191919"/>
+<text x="28" y="40" font-size="19" font-weight="600" fill="#efefef">Tuned card against stock: same answers, more tokens per second</text>
+<text x="28" y="63" font-size="13" fill="#9c9c9c">Radeon RX 7900 XT · Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_S (3-bit) · one card, 2026-12-14</text>
+<text x="28" y="82" font-size="13" fill="#9c9c9c">Memory clock 1,300 MHz and core voltage offset -150 mV, against the stock card at the same 253 W cap.</text>
+<text x="28" y="101" font-size="13" fill="#9c9c9c">Tokens per second, stock → tuned. Plain decode is the in-process benchmark.</text>
+<line x1="370" y1="126" x2="370" y2="414" stroke="#3a3a3a" stroke-width="1"/>
+<text x="28" y="150" font-size="14" fill="#efefef">Plain decode</text>
+<text x="28" y="167" font-size="12" fill="#9c9c9c">248.6 → 260.7</text>
+<path d="M370,138 h125.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-125.2 z" fill="#338ced"/>
+<text x="511.2" y="151" font-size="15" font-weight="600" fill="#efefef">+4.9 %</text>
+<text x="28" y="198" font-size="14" fill="#efefef">Code, with drafting</text>
+<text x="28" y="215" font-size="12" fill="#9c9c9c">527 → 563</text>
+<path d="M370,186 h177.3 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-177.3 z" fill="#338ced"/>
+<text x="563.3" y="199" font-size="15" font-weight="600" fill="#efefef">+6.8 %</text>
+<text x="28" y="246" font-size="14" fill="#efefef">Thinking text, with drafting</text>
+<text x="28" y="263" font-size="12" fill="#9c9c9c">338 → 357</text>
+<path d="M370,234 h145.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-145.2 z" fill="#338ced"/>
+<text x="531.2" y="247" font-size="15" font-weight="600" fill="#efefef">+5.6 %</text>
+<text x="28" y="294" font-size="14" fill="#efefef">Reading a 7,810-token prompt, first request</text>
+<text x="28" y="311" font-size="12" fill="#9c9c9c">4,988 → 5,462</text>
+<path d="M370,282 h248.2 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-248.2 z" fill="#338ced"/>
+<text x="634.2" y="295" font-size="15" font-weight="600" fill="#efefef">+9.5 %</text>
+<text x="28" y="342" font-size="14" fill="#efefef">Reading a 7,810-token prompt, second request</text>
+<text x="28" y="359" font-size="12" fill="#9c9c9c">5,454 → 6,050</text>
+<path d="M370,330 h286.0 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-286.0 z" fill="#338ced"/>
+<text x="672.0" y="343" font-size="15" font-weight="600" fill="#efefef">+10.9 %</text>
+<text x="28" y="390" font-size="14" fill="#efefef">Reading a 37,224-token prompt</text>
+<text x="28" y="407" font-size="12" fill="#9c9c9c">5,061 → 5,611</text>
+<path d="M370,378 h284.4 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-284.4 z" fill="#338ced"/>
+<text x="670.4" y="391" font-size="15" font-weight="600" fill="#efefef">+10.9 %</text>
+<text x="28" y="434" font-size="12" fill="#9c9c9c">Every answer is identical to the stock card's. Measured with this engine and this model only;</text>
+<text x="28" y="451" font-size="12" fill="#9c9c9c">another card stops at other values. Method and all runs: docs/CARD-TUNING.md</text>
+</svg>

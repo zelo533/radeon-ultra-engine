@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+
+// pf_attn_probe: the register layout of 16x16 cooperative matrices (f16 A, f16 B, f32 accumulator) on this driver and subgroup size.
+// Every lane writes, for each of the three matrices, the matrix element index (row*16 + col) of each of its register elements
+// (A and B are loaded row-major from a table holding row*16 + col; the accumulator from the same table in f32).
+// Output: out[(lane * 3 + m) * 16 + e], m = 0 A, 1 B, 2 accumulator; -1 where the matrix has fewer elements per lane.
+// It exists because the flash kernels (pf_attn.comp) rescale accumulator rows and read S elements in registers: the layout
+// is asserted by the parity test of this kernel (defs/pf_attn_probe.cpp) so a driver change cannot silently break them.
+layout(local_size_x_id = 0) in;
+layout(push_constant, std430) uniform PC { RwF32 out_; } pc;
+shared float16_t shh[256];
+shared float shf[256];
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    for (uint i = gl_LocalInvocationID.x; i < 256u; i += gl_WorkGroupSize.x) { shh[i] = float16_t(i); shf[i] = float(i); }
+    barrier();
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c;
+    coopMatLoad(a, shh, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, shh, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(c, shf, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    if (gl_SubgroupID == 0u) {
+        for (uint e = 0; e < 16u; e++) {
+            RUE_PTR(RwF32, pc.out_, ((lane * 3u + 0u) * 16u + e) * 4u).v[0] = e < uint(a.length()) ? float(a[e]) : -1.0;
+            RUE_PTR(RwF32, pc.out_, ((lane * 3u + 1u) * 16u + e) * 4u).v[0] = e < uint(b.length()) ? float(b[e]) : -1.0;
+            RUE_PTR(RwF32, pc.out_, ((lane * 3u + 2u) * 16u + e) * 4u).v[0] = e < uint(c.length()) ? c[e] : -1.0;
+        }
+    }
+}

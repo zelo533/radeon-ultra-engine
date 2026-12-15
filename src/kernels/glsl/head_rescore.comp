@@ -1,0 +1,59 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+// head_rescore: exact Q6_K logits of the candidates chosen by head_pre. Grid (nwg, ncols); workgroup (c, wg) = 8 waves, wave w takes the
+// candidates w, w + 8, ... of cand_id[(c * nwg + wg) * NC ..]; the row is gathered from the pre and low arrays (1,680 B, wave32 lane layout of
+// head_q6.glsl, the same arithmetic as head_exact, so a candidate's logit equals the full head's logit bit for bit).
+// Output: the top-K_OUT exact candidates of the workgroup as a list (id, value) in the format of head_exact: lst_id/lst_val[(c * nwg + wg) * 20 + t],
+// sorted (largest first, ties lowest id), padded with (0xFFFFFFFF, -inf). Candidates with id 0xFFFFFFFF are skipped.
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 1;    // always 1: the grid's y dimension is the column
+layout(constant_id = 2) const uint NC = 16;
+layout(constant_id = 3) const uint K_OUT = 20;
+#include "head_q6.glsl"
+layout(push_constant, std430) uniform PC {
+    uint64_t pre; uint64_t low; uint64_t xq; uint64_t xd; uint64_t xs; uint64_t cand_id; uint64_t lst_id; uint64_t lst_val;
+    uint rows; uint nwg;
+} pc;
+
+shared float sl_v[32];
+shared uint sl_i[32];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    const uint wg = gl_WorkGroupID.x, col = gl_WorkGroupID.y;
+    if (gl_LocalInvocationID.x < 32u) { sl_v[gl_LocalInvocationID.x] = HEAD_NEG_INF; sl_i[gl_LocalInvocationID.x] = HEAD_NO_ID; }
+    head_stage_x(pc.xq, pc.xd, pc.xs, col);          // ends with a barrier
+    RoU32 cid = RUE_PTR(RoU32, pc.cand_id, ((col * pc.nwg + wg) * NC) * 4u);
+    for (uint t = wave; t < NC; t += 8u) {
+        uint id = cid.v[t];
+        if (id != HEAD_NO_ID) {
+            uvec4 qh, qa, qb; uvec2 scw; uint dw;
+            uint row = min(id, pc.rows - 1u);
+            head_load_pre(pc.pre, row, qh, scw, dw);
+            head_load_low(pc.low, row, qa, qb);
+            float s = head_wave_sum(head_part_exact(qh, qa, qb, scw, dw, 0u));
+            if (lane == 0u) { sl_v[t] = head_canon(s); sl_i[t] = id; }
+        }
+    }
+    barrier();
+    if (wave == 0u) {
+        float v[8]; uint id[8];
+        v[0] = sl_v[lane]; id[0] = sl_i[lane];
+        [[unroll]] for (uint e = 1u; e < 8u; e++) { v[e] = HEAD_NEG_INF; id[e] = HEAD_NO_ID; }
+        RwU32 oi = RUE_PTR(RwU32, pc.lst_id, ((col * pc.nwg + wg) * 20u) * 4u);
+        RwF32 ov = RUE_PTR(RwF32, pc.lst_val, ((col * pc.nwg + wg) * 20u) * 4u);
+        for (uint t = 0u; t < K_OUT; t++) {
+            float gv; uint gid;
+            head_wave_pick(v, id, gv, gid);
+            if (lane == t) { oi.v[t] = gid; ov.v[t] = gv; }
+        }
+        if (lane >= K_OUT && lane < 20u) { oi.v[lane] = HEAD_NO_ID; ov.v[lane] = HEAD_NEG_INF; }
+    }
+}

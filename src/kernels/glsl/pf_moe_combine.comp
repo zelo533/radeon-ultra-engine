@@ -1,0 +1,59 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// pf_moe_combine: the end of the routed-expert FFN of prompt reading (docs/DESIGN-prefill.md section 4 item 6, DESIGN-windows 0.1 item 3).
+// Per token t, per element i of the 2048 outputs, in the CANONICAL order of the decode kernel moe_down:
+//
+//     acc = 0;  for s = 0..7 (slot order):  acc = fma(w[t][s], pair[t][s][i], acc)          pair = the UNWEIGHTED routed dot product of slot s
+//     y   = acc + shared[t][i] * sigmoid(sgate[t])            (SHG = 1: the raw shared-expert output times its scalar gate;
+//                                                              SHG = 0: `shared` is already gated, plain add; SHG = 2: no shared expert)
+//     R'[t][s4][i] = fma(y, 2 * sigmoid(lo[t][256 + s4] / 4), R[t][s4][i])     the residual write-back of hc_write.glsl, 4 streams
+//
+// Layout (all token-major, DESIGN-prefill conventions): pair f32 [T*8][2048] (row token*8+slot, written by pf_moe_down),
+// sel_w f32 [T*8] (written by pf_moe_book), shared f32 [T][2048], sgate f32 [T] (logit), R f32 [T][4][2048] (read and written in place),
+// lo f32 [T][lo_stride] (hc_down output; entries 256..259 are the raw injection logits).
+// Grid: (2048 / (4 * WG) = 4 with WG = 128, T). Memory bound: reads 64 KB of pair rows + 8 KB shared + 32 KB R, writes 32 KB R per token.
+#include "rue_bda.glsl"
+#include "hc_write.glsl"
+
+layout(local_size_x_id = 0) in;                 // 128
+layout(constant_id = 1) const uint SHG = 1;
+layout(push_constant, std430) uniform PC {
+    uint64_t pair;       // f32 [T*8][2048]
+    uint64_t sel_w;      // f32 [T*8]
+    uint64_t shared_out; // f32 [T][2048]
+    uint64_t sgate;      // f32 [T]
+    uint64_t R;          // f32 [T][4][2048], in place
+    uint64_t lo;         // f32 [T][lo_stride]
+    uint T;
+    uint lo_stride;
+} pc;
+
+void main() {
+    const uint t = gl_WorkGroupID.y;
+    if (t >= pc.T) return;
+    const uint v = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;     // vec4 index 0..511
+    vec4 rr[4];
+    [[unroll]] for (uint s4 = 0u; s4 < 4u; s4++) rr[s4] = RUE_PTR(RoF4, pc.R, ((t * 4u + s4) * 2048u + v * 4u) * 4u).v[0];
+    vec4 acc = vec4(0.0);
+    [[unroll]] for (uint s = 0u; s < 8u; s++) {
+        const float w = RUE_PTR(RoF32, pc.sel_w, (t * 8u + s) * 4u).v[0];
+        const vec4 p = RUE_PTR(RoF4, pc.pair, ((t * 8u + s) * 2048u + v * 4u) * 4u).v[0];
+        acc = vec4(fma(w, p.x, acc.x), fma(w, p.y, acc.y), fma(w, p.z, acc.z), fma(w, p.w, acc.w));
+    }
+    if (SHG != 2u) {
+        precise vec4 sh = RUE_PTR(RoF4, pc.shared_out, (t * 2048u + v * 4u) * 4u).v[0];
+        if (SHG == 1u) {
+            const float g = hc_sigmoid(RUE_PTR(RoF32, pc.sgate, t * 4u).v[0]);
+            sh = sh * g;         // precise: one rounding of the gated shared output, THEN the add (the decode kernels add an already gated sh[row])
+        }
+        acc += sh;
+    }
+    // all four R vectors are read before the first write (R is read and written through two reference types, so the compiler may not move a load above a store)
+    [[unroll]] for (uint s4 = 0u; s4 < 4u; s4++) {
+        const float w = hc_inject_weight(RUE_PTR(RoF32, pc.lo, (t * pc.lo_stride + 256u + s4) * 4u).v[0]);
+        RwF32 rp = RUE_PTR(RwF32, pc.R, ((t * 4u + s4) * 2048u + v * 4u) * 4u);
+        const vec4 o = hc_write_vec4(rr[s4], acc, w);
+        rp.v[0] = o.x; rp.v[1] = o.y; rp.v[2] = o.z; rp.v[3] = o.w;
+    }
+}

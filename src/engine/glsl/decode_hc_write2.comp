@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_write.glsl"
+// decode_hc_write2: the residual write of a block whose output is the sum of two vectors (the FFN: routed experts y + shared expert y2),
+//   R'[c][s][i] = R[c][s][i] + (y[c][i] + y2[c][i]) * 2 * sigmoid(lo_raw[c][256 + s] / 4)
+// = hc_write with the add of moe_down's "SH = 1" hook moved here (the same float operations in the same order: (y + y2), then one fma), so
+// the shared expert's down projection can run in the SAME stage as the routed down projection (one stage less per layer).
+// rin and rout may be the same buffer. Grid: x = ceil(2048 / WG), y = column.   spec 0: workgroup size.
+layout(local_size_x_id = 0) in;
+layout(push_constant, std430) uniform PC {
+    RoF4 rin;       // [COLS][4][2048]
+    RoF4 y;         // [COLS][2048]
+    RoF4 y2;        // [COLS][2048]
+    RoF32 lo;       // [COLS][lo_stride]
+    RwF32 rout;     // [COLS][4][2048]
+    uint lo_stride;
+    uint pad;
+} pc;
+
+void main() {
+    const uint t = gl_GlobalInvocationID.x;       // 0 .. 2047: s * 512 + i4
+    const uint c = gl_WorkGroupID.y;
+    if (t >= 2048u) return;
+    const uint s = t >> 9u, i4 = t & 511u;
+    const float w = hc_inject_weight(pc.lo.v[c * pc.lo_stride + 256u + s]);
+    vec4 r = pc.rin.v[(c * 4u + s) * 512u + i4];
+    vec4 yv = pc.y.v[c * 512u + i4] + pc.y2.v[c * 512u + i4];
+    vec4 o = hc_write_vec4(r, yv, w);
+    RwF32 op = RUE_PTR(RwF32, pc.rout, ((c * 4u + s) * 2048u + i4 * 4u) * 4u);
+    op.v[0] = o.x; op.v[1] = o.y; op.v[2] = o.z; op.v[3] = o.w;
+}

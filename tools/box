@@ -1,0 +1,208 @@
+#!/bin/bash
+# tools/box: build and test Radeon Ultra Engine on the development machine ("the box") from a laptop.
+#
+# The link to the box may be slow and may drop idle connections, so every remote call made here is short.
+# Long work runs detached on the box and is polled. Work on the graphics card goes only through the box's
+# job queue (one job at a time for the whole box), so several people can share the card.
+# It expects a build machine with a lab directory, a build container wrapper and a queue as described in tools/box.conf.example;
+# it is a helper for developers of this repository, not something the engine needs.
+#
+#   tools/box sync KEY [--clean]             copy this source tree to dev/KEY/src on the box (KEY = your own area)
+#   tools/box build KEY [TARGET...]          configure + build dev/KEY/src into dev/KEY/build (in the container)
+#                                            BOX_CMAKE_ARGS='-DRUE_COMPONENTS=common,gguf -DX=$RUE_LLAMACPP' adds cmake
+#                                            arguments (single-quote it: variables then expand on the box)
+#   tools/box run KEY [-t SEC] [-f SCRIPT] [-- 'COMMAND']
+#                                            CPU-only command in the container, cwd dev/KEY; detached, waits
+#   tools/box gpu KEY [-t SEC] [-n NAME] [-f SCRIPT] [-- 'COMMAND']
+#                                            command on the graphics card: queued job + card-state sampler, waits
+#   tools/box wait KEY ID [MAXWAIT]          re-attach to a run or gpu job that is still going (ID is printed at start)
+#   tools/box sh KEY -- 'COMMAND'            quick host-shell command (no container); must end within 50 s
+#   tools/box put KEY LOCAL REMOTE           copy a small local file to dev/KEY/REMOTE
+#   tools/box get KEY REMOTE LOCAL           copy a small file (under 5 MB) from dev/KEY/REMOTE
+#   tools/box status                         job queue, model server, card memory
+#
+# Configuration: the machine-specific values (how to reach the box, where the lab and the model files are) are NOT in this
+# script. They are read from a shell-syntax file: $BOX_CONF, else tools/box.conf, else ~/.config/rue/box.conf (the first that
+# exists). tools/box.conf.example lists every setting; tools/box.conf is ignored by git.
+#
+# COMMAND is ONE quoted string (it is run by bash on the box); for anything longer use -f SCRIPT.
+# Inside run/gpu commands these variables are set (all real paths, valid inside the container):
+#   RUE_LAB  RUE_DEV (=dev/KEY)  RUE_SRC  RUE_BUILD  RUE_MODEL (weights GGUF)  RUE_NGRAM (n-gram table GGUF)
+#   RUE_LLAMACPP (a built llama.cpp tree, read-only reference)  RUE_DRAFTER_DIR (DFlash2 drafter GGUFs)
+#   RUE_ORACLE (llama.cpp reference tools and fixture dumps, read-only; see tools/oracle/README.md)
+# Results: dev/KEY/runs/ID.log (output), ID.rc (exit code), ID.card (card state, gpu only). The exit code of
+# this tool is the command's exit code. Environment knobs: BOX_TAIL (log lines shown, default 60),
+# BOX_GPU_WAIT (seconds to wait for a queued gpu job, default 3000), BOX_QUIET=1 (no progress dots).
+set -u
+REPO=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+TAIL=${BOX_TAIL:-60}
+
+die() { echo "box: $*" >&2; exit 2; }
+
+# ---- configuration (see tools/box.conf.example) ----------------------------------------------------------------------
+BOX_CONF_USED=""
+for c in "${BOX_CONF:-}" "$REPO/tools/box.conf" "${XDG_CONFIG_HOME:-$HOME/.config}/rue/box.conf"; do
+  if [ -n "$c" ] && [ -r "$c" ]; then BOX_CONF_USED=$c; . "$c"; break; fi
+done
+case "${1:-}" in sync|build|run|gpu|wait|sh|put|get|status)
+  [ -n "$BOX_CONF_USED" ] || die "no configuration found: copy tools/box.conf.example to tools/box.conf and edit it (or set BOX_CONF)"
+  [ -n "${BOX_SSH:-}" ] && [ -n "${BOX_LAB:-}" ] && [ -n "${BOX_MODEL:-}" ] && [ -n "${BOX_NGRAM:-}" ] \
+    || die "$BOX_CONF_USED must set BOX_SSH, BOX_LAB, BOX_MODEL and BOX_NGRAM (see tools/box.conf.example)" ;;
+esac
+LABREL=${BOX_LAB:-}                                    # lab directory on the box, relative to the remote home (or absolute)
+BOX_LLAMACPP=${BOX_LLAMACPP:-llamacpp/src}             # relative to the lab, or absolute
+BOX_DRAFTER_DIR=${BOX_DRAFTER_DIR:-drafter}
+BOX_ORACLE=${BOX_ORACLE:-oracle}
+BOX_ENV_WRAPPER=${BOX_ENV_WRAPPER:-bin/rue-env}        # relative to the lab: runs a command in the build container
+BOX_CARD_SYSFS=${BOX_CARD_SYSFS:-/sys/class/drm/card0/device}
+# On the box, "lab dir" and file settings may be relative to the remote home or absolute; this prints the shell expression for one.
+rpath() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s' "~/$1" ;; esac; }
+LABX=$(rpath "$LABREL")
+labpath() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s' "\$L/$1" ;; esac; }   # an expression valid inside the generated scripts (L = the lab dir)
+rsh() { timeout "${BOX_SSH_TIMEOUT:-55}" $BOX_SSH "$@"; }      # one short remote call
+rsh_retry() { local i; for i in 1 2 3; do rsh "$@" && return 0; sleep 3; done; return 1; }
+key_ok() { [[ "${1:-}" =~ ^[a-z0-9][a-z0-9-]{0,23}$ ]] || die "KEY must be lowercase letters, digits and dashes (got '${1:-}')"; }
+dot() { [ -n "${BOX_QUIET:-}" ] || printf '.' >&2; }
+
+envgen() {   # prints a script that, run on the box HOST, writes dev/KEY/env.sh with literal real paths
+  # (the container has another HOME, so nothing in env.sh may depend on ~ or on realpath at use time)
+  cat <<EOF
+L=\$(realpath $LABX); D=\$L/dev/$1; mkdir -p "\$D/runs"
+M=\$(realpath $(rpath "$BOX_MODEL"))
+N=\$(realpath $(rpath "$BOX_NGRAM"))
+cat > "\$D/env.sh" <<ENV
+# written by tools/box sync; literal real paths, valid on the host and inside the rue-dev container
+export RUE_LAB=\$L
+export RUE_DEV=\$D
+export RUE_SRC=\$D/src
+export RUE_BUILD=\$D/build
+export RUE_MODEL=\$M
+export RUE_NGRAM=\$N
+export RUE_LLAMACPP=$(labpath "$BOX_LLAMACPP")
+export RUE_DRAFTER_DIR=$(labpath "$BOX_DRAFTER_DIR")
+export RUE_ORACLE=$(labpath "$BOX_ORACLE")
+ENV
+EOF
+}
+
+cmd_sync() {
+  local key=$1 clean=${2:-}
+  local pre=":"; [ "$clean" = "--clean" ] && pre="rm -rf \$D/src"
+  { envgen "$key" > /tmp/.box-env.$$; } || die "cannot write temp file"
+  tar -C "$REPO" --exclude=./.git --exclude=./tools/box.conf --exclude='./build*' --exclude='*.spv' \
+      --exclude='./spike/*/build' --exclude=__pycache__ -czf - . |
+    timeout 180 $BOX_SSH "set -e; D=\$(realpath $LABX)/dev/$key; $pre; mkdir -p \$D/src \$D/runs; tar -xzf - -C \$D/src; echo \"synced \$(find \$D/src -type f | wc -l) files to \$D/src\"" \
+    || { rm -f /tmp/.box-env.$$; die "sync failed"; }
+  rsh_retry "bash -s" < /tmp/.box-env.$$ || { rm -f /tmp/.box-env.$$; die "env setup failed"; }
+  rm -f /tmp/.box-env.$$
+}
+
+# start_job KIND KEY TIMEOUT NAME SCRIPTFILE  -> echoes the run id
+start_job() {
+  local kind=$1 key=$2 tmo=$3 name=$4 script=$5
+  local id; id="$(date +%m%d-%H%M%S)-$$"
+  local t; t=$(mktemp -d)
+  { echo 'set -o pipefail'; echo '. "$RUE_ENVFILE"'; echo 'cd "$RUE_DEV"'; cat "$script"; } > "$t/$id.sh"
+  {
+    echo '#!/bin/bash'
+    echo "L=\$(realpath $LABX); D=\$L/dev/$key; cd \"\$D\" || exit 97"
+    if [ "$kind" = gpu ]; then
+      cat <<'EOF'
+card=__CARD__
+( while :; do
+    printf '%s mclk=%s sclk=%s busy=%s vram=%s pw=%s t2=%s lvl=%s\n' "$(date +%T)" \
+      "$(grep -h '\*' $card/pp_dpm_mclk 2>/dev/null | tr -d ' \n*')" "$(grep -h '\*' $card/pp_dpm_sclk 2>/dev/null | tr -d ' \n*')" \
+      "$(cat $card/gpu_busy_percent 2>/dev/null)" "$(cat $card/mem_info_vram_used 2>/dev/null)" \
+      "$(cat $card/hwmon/hwmon*/power1_average 2>/dev/null | head -1)" "$(cat $card/hwmon/hwmon*/temp2_input 2>/dev/null | head -1)" \
+      "$(cat $card/power_dpm_force_performance_level 2>/dev/null)"
+    sleep 1
+  done ) > "$D/runs/__ID__.card" 2>/dev/null &
+samp=$!
+EOF
+    fi
+    echo "timeout $tmo \"\$L/$BOX_ENV_WRAPPER\" env RUE_ENVFILE=\"\$D/env.sh\" bash \"\$D/runs/$id.sh\" > \"\$D/runs/$id.log\" 2>&1"
+    echo 'rc=$?'
+    [ "$kind" = gpu ] && echo 'kill $samp 2>/dev/null'
+    echo "echo \$rc > \"\$D/runs/$id.rc\"; exit \$rc"
+  } | sed "s/__ID__/$id/g; s#__CARD__#$BOX_CARD_SYSFS#g" > "$t/$id.wrap.sh"
+  local launch
+  if [ "$kind" = gpu ] && [ -n "${BOX_GPU_SUBMIT:-}" ]; then
+    # a job queue in front of the card: $BOX_GPU_SUBMIT --name NAME --dir DIR -- COMMAND...  (see tools/box.conf.example)
+    launch="$BOX_GPU_SUBMIT --name rue-$key-$name --dir \$D -- bash \$D/runs/$id.wrap.sh > \$D/runs/$id.job"
+  else
+    launch="systemd-run --user --quiet --collect --unit rue-$key-$id bash \$D/runs/$id.wrap.sh"
+  fi
+  tar -C "$t" -cf - "$id.sh" "$id.wrap.sh" |
+    rsh "set -e; D=\$(realpath $LABX)/dev/$key; [ -f \$D/env.sh ] || { echo 'no env.sh: run tools/box sync first' >&2; exit 96; }; mkdir -p \$D/runs; tar -xf - -C \$D/runs; rm -f \$D/runs/$id.rc; $launch" >&2 \
+    || { rm -rf "$t"; die "could not start the job on the box"; }
+  rm -rf "$t"
+  echo "$id"
+}
+
+# wait_job KIND KEY ID MAXWAIT
+wait_job() {
+  local kind=$1 key=$2 id=$3 maxw=$4 t0 rc="" out n=0
+  t0=$(date +%s)
+  while :; do
+    sleep "${BOX_POLL:-7}"
+    out=$(rsh "cat \$(realpath $LABX)/dev/$key/runs/$id.rc 2>/dev/null" 2>/dev/null) && rc=$(printf '%s' "$out" | tr -dc '0-9' | head -c 4)
+    [ -n "$rc" ] && break
+    dot; n=$((n+1))
+    if [ "$kind" = gpu ] && [ -n "${BOX_QUEUE_STATUS:-}" ] && [ $((n % 12)) = 0 ] && [ -z "${BOX_QUIET:-}" ]; then
+      rsh "$BOX_QUEUE_STATUS | sed -n '1p;/queued\|running/p' | head -6" >&2 2>/dev/null || true
+    fi
+    if [ $(( $(date +%s) - t0 )) -gt "$maxw" ]; then
+      echo >&2; echo "box: still not finished after ${maxw}s (run id $id); it keeps going on the box. Later: tools/box sh $key -- 'cat runs/$id.rc; tail -30 runs/$id.log'" >&2
+      return 98
+    fi
+  done
+  [ -n "${BOX_QUIET:-}" ] || echo >&2
+  rsh_retry "D=\$(realpath $LABX)/dev/$key; tail -n $TAIL \$D/runs/$id.log; if [ -s \$D/runs/$id.card ]; then awk '{for(i=2;i<=NF;i++){split(\$i,a,\"=\"); if(a[1]==\"mclk\"&&a[2]!=\"\")m[a[2]]++; if(a[1]==\"t2\"&&a[2]+0>t)t=a[2]+0; if(a[1]==\"pw\"&&a[2]+0>p)p=a[2]+0}} END{printf \"[card] seconds per memory-clock level:\"; for(k in m)printf \" %s=%d\",k,m[k]; printf \" | max hot spot %.0f C | max power %.0f W\\n\",t/1000,p/1e6}' \$D/runs/$id.card; fi" || echo "box: could not fetch the log tail (run id $id)" >&2
+  echo "[box] run $id exit $rc ($(( $(date +%s) - t0 )) s)  log: dev/$key/runs/$id.log" >&2
+  return "$rc"
+}
+
+run_like() {   # KIND KEY args...
+  local kind=$1 key=$2; shift 2
+  local tmo=900 name=job script="" cmd=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -t) tmo=$2; shift 2 ;;
+      -n) name=$2; shift 2 ;;
+      -f) script=$2; shift 2 ;;
+      --) shift; cmd="$*"; break ;;
+      *) die "unknown option $1 (see the header of tools/box)" ;;
+    esac
+  done
+  [[ "$name" =~ ^[a-z0-9-]{1,20}$ ]] || die "NAME: lowercase letters, digits, dashes"
+  local f; f=$(mktemp)
+  if [ -n "$script" ]; then [ -r "$script" ] || die "cannot read $script"; cat "$script" > "$f"; else [ -n "$cmd" ] || die "give -f SCRIPT or -- 'COMMAND'"; printf '%s\n' "$cmd" > "$f"; fi
+  local id; id=$(start_job "$kind" "$key" "$tmo" "$name" "$f") || { rm -f "$f"; exit 2; }
+  rm -f "$f"
+  echo "[box] run $id started ($kind, limit ${tmo}s); if this call is cut off: tools/box wait $key $id" >&2
+  local maxw=$((tmo + 90)); [ "$kind" = gpu ] && maxw=${BOX_GPU_WAIT:-3000}
+  wait_job "$kind" "$key" "$id" "$maxw"
+}
+
+sub=${1:-}; [ $# -gt 0 ] && shift
+case "$sub" in
+  sync)   key_ok "${1:-}"; cmd_sync "$1" "${2:-}" ;;
+  build)  key_ok "${1:-}"; key=$1; shift
+          tg=""; [ $# -gt 0 ] && tg="--target $*"
+          f=$(mktemp)
+          printf '%s\n' "cmake -S \"\$RUE_SRC\" -B \"\$RUE_BUILD\" -G Ninja -DCMAKE_BUILD_TYPE=Release ${BOX_CMAKE_ARGS:-} > \"\$RUE_DEV/runs/cmake.last.log\" 2>&1 || { tail -40 \"\$RUE_DEV/runs/cmake.last.log\"; exit 1; }" \
+                        "cmake --build \"\$RUE_BUILD\" $tg -j 16 2>&1 | tail -n 200" > "$f"
+          run_like run "$key" -t 1500 -f "$f"; rc=$?; rm -f "$f"; exit $rc ;;
+  run)    key_ok "${1:-}"; key=$1; shift; run_like run "$key" "$@" ;;
+  gpu)    key_ok "${1:-}"; key=$1; shift; run_like gpu "$key" "$@" ;;
+  wait)   key_ok "${1:-}"; [ $# -ge 2 ] || die "wait KEY ID [MAXWAIT_SECONDS]"
+          wait_job run "$1" "$2" "${3:-3000}" ;;
+  sh)     key_ok "${1:-}"; key=$1; shift; [ "${1:-}" = -- ] && shift
+          rsh "cd \$(realpath $LABX)/dev/$key && . ./env.sh && $*" ;;
+  put)    key_ok "${1:-}"; [ $# = 3 ] || die "put KEY LOCAL REMOTE"
+          rsh "D=\$(realpath $LABX)/dev/$1; mkdir -p \"\$(dirname \"\$D/$3\")\" && cat > \"\$D/$3\"" < "$2" ;;
+  get)    key_ok "${1:-}"; [ $# = 3 ] || die "get KEY REMOTE LOCAL"
+          rsh "cat \$(realpath $LABX)/dev/$1/$2" > "$3" ;;
+  status) rsh "${BOX_STATUS_CMD:-uptime; free -g | sed -n 2p}" ;;
+  *)      sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

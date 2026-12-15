@@ -1,0 +1,10 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Same as inc but the buffers are reached by device address through push constants.
+layout(local_size_x = 32) in;
+layout(buffer_reference, std430) buffer UBuf { uint v[]; };
+layout(push_constant) uniform PC { UBuf inp; UBuf outp; } pc;
+void main() {
+    if (gl_LocalInvocationID.x == 0u) pc.outp.v[0] = pc.inp.v[0] + 1u;
+}

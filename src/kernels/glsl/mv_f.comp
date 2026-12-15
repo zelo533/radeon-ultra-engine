@@ -1,0 +1,107 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+// mv_f: dense mat-vec y = W x for BF16 or F32 weights with float activations, COLS columns, up to 8 matrices of the same type
+// and K per dispatch (rows concatenated; they read the same x), output to a row array or a position-chosen ring slot, per-row
+// epilogue hook (mv_epilogue.glsl). Decoders: include/dec_f.glsl. Same grid/table conventions as mv_k.comp.
+// spec 0 WG, 1 LPR (lanes per row, power of two, may exceed the subgroup size), 2 TYPE (0 BF16, 1 F32), 3 COLS, 4 UNR,
+//      6 NMAT, 8 SG (subgroup size, must equal the pipeline's required subgroup size)
+// Reduction (fixed order): butterfly over min(LPR, SG) lanes, then, when LPR > SG, the LPR/SG partials added in index order by the row's first lane.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint LPR = 64;
+layout(constant_id = 2) const uint TYPE = 0;
+layout(constant_id = 3) const uint COLS = 1;
+layout(constant_id = 4) const uint UNR = 1;
+layout(constant_id = 6) const uint NMAT = 1;
+layout(constant_id = 8) const uint SG = 32;
+#include "dec_f.glsl"
+#include "mv_epilogue.glsl"
+
+struct Mat {
+    RoU32 w;
+    RwF32 y;
+    uint row_begin;
+    uint rows;
+};
+layout(push_constant, std430) uniform PC {
+    RoU32 x;            // float activations of column 0 (K floats)
+    uint nunits;        // K / 8
+    uint row_bytes;
+    uint pos;
+    uint ring_len;
+    uint ystride;
+    uint x_cs;          // bytes between the activation arrays of consecutive columns
+    uint pad;
+    Mat m[8];
+} pc;
+
+const uint RG = (LPR > SG) ? LPR / SG : 1u;
+shared float sh[(RG > 1u) ? (gl_WorkGroupSize.x / SG) * COLS : 1u];
+
+void main() {
+    const uint RPW = gl_WorkGroupSize.x / LPR;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint lane = lid & (LPR - 1u);
+    const uint grp = lid / LPR;
+    const uint slab_row0 = gl_WorkGroupID.x * RPW;
+    const uint grow = slab_row0 + grp;
+
+    uint mi = 0u;
+    [[unroll]] for (uint i = 1u; i < NMAT; i++) if (slab_row0 >= pc.m[i].row_begin) mi = i;
+    const uint64_t wbase = uint64_t(pc.m[mi].w);
+    const uint64_t ybase = uint64_t(pc.m[mi].y);
+    const uint row = grow - pc.m[mi].row_begin;
+    const bool valid = row < pc.m[mi].rows;
+    const uint64_t rowaddr = wbase + uint64_t(row * pc.row_bytes);
+    const uint nunits = min(pc.nunits, 8192u);
+
+    float acc[COLS];
+    [[unroll]] for (uint c = 0; c < COLS; c++) acc[c] = 0.0;
+
+    for (uint u0 = lane; u0 < nunits; u0 += LPR * UNR) {
+        DfW w[UNR];
+        [[unroll]] for (uint i = 0; i < UNR; i++) {
+            uint u = u0 + i * LPR;
+            if (valid && u < nunits) w[i] = (TYPE == 0u) ? df_load_bf16(rowaddr, u) : df_load_f32(rowaddr, u);
+        }
+        [[unroll]] for (uint i = 0; i < UNR; i++) {
+            uint u = u0 + i * LPR;
+            if (valid && u < nunits) {
+                [[unroll]] for (uint c = 0; c < COLS; c++) {
+                    DfX x = df_x(uint64_t(pc.x) + uint64_t(c) * uint64_t(pc.x_cs), u);
+                    acc[c] = (TYPE == 0u) ? df_dot_bf16(w[i], x, acc[c]) : df_dot_f32(w[i], x, acc[c]);
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint c = 0; c < COLS; c++) {
+        float s = acc[c];
+        for (uint o = min(LPR, SG) / 2u; o > 0u; o >>= 1) s += subgroupShuffleXor(s, o);
+        acc[c] = s;
+    }
+    if (RG > 1u) {
+        if ((lid & (SG - 1u)) == 0u) {
+            [[unroll]] for (uint c = 0; c < COLS; c++) sh[(lid / SG) * COLS + c] = acc[c];
+        }
+        barrier();
+        if (lane == 0u) {
+            [[unroll]] for (uint c = 0; c < COLS; c++) {
+                float s = sh[(lid / SG) * COLS + c];
+                for (uint r = 1u; r < RG; r++) s = s + sh[(lid / SG + r) * COLS + c];
+                acc[c] = s;
+            }
+        }
+    }
+    if (lane == 0u && valid) {
+        [[unroll]] for (uint c = 0; c < COLS; c++) {
+            uint slot = (pc.ring_len != 0u) ? ((pc.pos + c) % pc.ring_len) : c;
+            uint64_t yaddr = ybase + uint64_t(slot) * uint64_t(pc.ystride) + uint64_t(row) * uint64_t(4);
+            mv_epilogue(mi, row, c, acc[c], yaddr);
+        }
+    }
+}

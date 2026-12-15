@@ -1,0 +1,37 @@
+Hybrid recurrent models keep a fixed-size state for most layers and a growing key-value cache for a few. During decoding the cost per token is dominated by reading weights from memory, so a mixture of experts that activates only eight of two hundred and fifty-six experts reads far less than a dense model of the same size would. The router scores every expert for the current token, keeps the top eight, and normalises their weights; the shared expert always runs.
+
+```python
+import numpy as np
+
+def softmax(x, axis=-1):
+    x = x - x.max(axis=axis, keepdims=True)
+    e = np.exp(x)
+    return e / e.sum(axis=axis, keepdims=True)
+
+def topk_route(logits, k=8):
+    idx = np.argpartition(-logits, k, axis=-1)[..., :k]
+    w = softmax(np.take_along_axis(logits, idx, axis=-1))
+    return idx, w
+```
+
+Measured on 2026-12-12: 129.2 tok/s plain, 218.9 tok/s with a three-token draft, 2,194 tok/s prompt reading at 8,192 tokens; the memory roofline is 791 GB/s and one token reads 2.41 GB (18 % routed experts, 82 % everything else). Ratio check: 2.41 / 791 = 0.003047 s, i.e. about 328 tokens per second if nothing else costs time.
+
+| layer kind | count | weights per token |
+|------------|-------|-------------------|
+| linear attention | 30 | 31.5 MB |
+| full attention + indexer | 10 | 24.0 MB |
+| MoE (8 of 256) | 40 | 28.7 MB |
+
+In German: Die Geschwindigkeit hängt vom Speicher ab, nicht von den Rechenwerken. En français : le débit mémoire décide de tout. 中文：模型的速度取决于内存带宽。 日本語：メモリ帯域が連度を決める。
+
+Question: if a kernel moves 1.2 GB in 1.9 ms, what bandwidth is that? Answer: 1.2e9 / 1.9e-3 = 6.3e11 bytes per second, which is 631 GB/s, or 80 % of the roofline. Then compile with `gcc -O2 -march=native -o bench bench.c -lm && ./bench --iters 1000` and compare the checksum 0x9E3779B97F4A7C15 against the reference.
+
+```c
+static inline float silu(float x) { return x / (1.0f + expf(-x)); }
+
+void swiglu(const float *gate, const float *up, float *out, int n) {
+    for (int i = 0; i < n; ++i) out[i] = silu(gate[i]) * up[i];
+}
+```
+
+Notes for the reader: every number above was typed by hand, so check the arithmetic yourself before you rely on it. The tokenizer splits "2,194" into pieces, keeps "GB/s" together or apart depending on context, and treats leading spaces as part of the word that follows. Short words such as "of", "the" and "a" are single tokens; rare identifiers like softmax_route_topk are broken into several.

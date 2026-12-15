@@ -1,0 +1,71 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+// mtp_in: the input stage of the MTP block (blk.40), docs/MODEL.md section 5, for ROWS draft rows (1 in the draft chain, 1..8 in the catch-up):
+//   h_n  = rms(h; all 8192 at once) * nextn.hnorm[8192]            e_n = rms(token_embd[x]) * nextn.enorm[2048]
+//   column c = r * 4 + s (row r, stream s):  [ e_n ; h_n[s*2048 .. s*2048+2047] ]  as act32 (4096 values = 128 blocks) = the input of eh_proj
+//   (mv_k COLS = 4 per row, Q4_K, K = 4096; the four columns of a row are consecutive: xq at c * 4096, xd at c * 512, xs at c * 1024 bytes).
+// The embedding row (BF16) comes from  emb + r * emb_stride  (GATHER = 0: the host wrote the token's row; the first step of a chain and the
+// catch-up rows) or from  table + idx[0] * 4096  (GATHER = 1: a drafted token, row of the compact BF16 table of the shortlist, slot idx[0]
+// written by mtp_pick of the previous step: the chain never goes to the host). h is f32, row r at h + r * h_stride bytes.
+// Arithmetic (the CPU reference is ggml_math rms_norm with a float tree sum): scale = 1 / sqrt(sumsq / n + 1e-6), y = (x * scale) * gamma.
+// Grid: x = ROWS * 4 workgroups of 1024 threads (every workgroup recomputes the two sums of its row: 40 KB of L2 reads, no second pass).
+layout(local_size_x = 1024) in;
+layout(constant_id = 1) const uint ROWS = 1;
+layout(constant_id = 2) const uint GATHER = 0;
+layout(push_constant, std430) uniform PC {
+    RoF32 h;            // [ROWS] rows of 8192 f32 at h_stride bytes
+    RoU16 emb;          // GATHER 0: BF16 rows of 2048 at emb_stride bytes;  GATHER 1: the compact table [S][2048] BF16
+    RoU32 idx;          // GATHER 1: u32 slot of the (single) row
+    RoF32 hnorm;        // [8192]
+    RoF32 enorm;        // [2048]
+    RwU32 xq;           // int8 [ROWS * 4][4096]
+    RwF32 xd;           // [ROWS * 4][128]
+    RwI32 xs;           // [ROWS * 4][256]
+    uint h_stride;      // bytes between rows of h
+    uint emb_stride;    // bytes between rows of emb (GATHER 0)
+} pc;
+
+shared float sh_w[64];
+
+float bf16f(uint16_t b) { return uintBitsToFloat(uint(b) << 16u); }
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint col = gl_WorkGroupID.x;
+    const uint r = col >> 2u, s = col & 3u;
+    RoF32 hp = RUE_PTR(RoF32, pc.h, r * pc.h_stride);
+    RoU16 ep;
+    if (GATHER == 0u) ep = RUE_PTR(RoU16, pc.emb, r * pc.emb_stride);
+    else ep = RUE_PTR(RoU16, pc.emb, pc.idx.v[0] * 4096u);
+    // sums of squares: thread t owns h[t + 1024 k] (k < 8) and e[t + 1024 k] (k < 2); tree: sequential per thread, subgroupAdd, 32 waves in order
+    float sh = 0.0, se = 0.0;
+    [[unroll]] for (uint k = 0; k < 8u; ++k) { float v = hp.v[t + 1024u * k]; sh = fma(v, v, sh); }
+    [[unroll]] for (uint k = 0; k < 2u; ++k) { float v = bf16f(ep.v[t + 1024u * k]); se = fma(v, v, se); }
+    sh = subgroupAdd(sh);
+    se = subgroupAdd(se);
+    if (gl_SubgroupInvocationID == 0u) { sh_w[gl_SubgroupID] = sh; sh_w[32u + gl_SubgroupID] = se; }
+    barrier();
+    float th = sh_w[0], te = sh_w[32];
+    [[unroll]] for (uint i = 1; i < 32u; ++i) { th += sh_w[i]; te += sh_w[32u + i]; }
+    const float hscale = 1.0 / sqrt(th * (1.0 / 8192.0) + 9.999999974752427e-07);
+    const float escale = 1.0 / sqrt(te * (1.0 / 2048.0) + 9.999999974752427e-07);
+    const uint wave = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    [[unroll]] for (uint b = 0; b < 4u; ++b) {
+        const uint blk = wave + 32u * b;                    // 0..63: e_n, 64..127: h_n[s]
+        float v;
+        if (blk < 64u) {
+            const uint i = blk * 32u + lane;
+            v = (bf16f(ep.v[i]) * escale) * pc.enorm.v[i];
+        } else {
+            const uint i = s * 2048u + (blk - 64u) * 32u + lane;
+            v = (hp.v[i] * hscale) * pc.hnorm.v[i];
+        }
+        Act32Out o = act32_block(v);
+        act32_store(o, uint64_t(pc.xq), uint64_t(pc.xd), uint64_t(pc.xs), col * 128u + blk);
+    }
+}

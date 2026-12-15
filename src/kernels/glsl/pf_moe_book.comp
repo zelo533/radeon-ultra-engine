@@ -1,0 +1,149 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// pf_moe_book: the bookkeeping of the routed experts in prompt reading (docs/DESIGN-prefill.md section 4, items 1 and 2).
+// One shader, three stages selected by the push constant `stage`, all with 256 threads:
+//
+//   stage 0  ROUTE    grid (ceil(T / 32)):  per token the top-8 of the 256 router logits with EXACTLY the decode semantics
+//                     (top8.glsl: descending logit, ties to the lowest index, NaN = -inf, weights = softmax over the selected 8),
+//                     written to sel_id[t*8+s] / sel_w[t*8+s] (slot s = rank); and per partition of 32 tokens the histogram of
+//                     the 256 experts: cnt[part][e].
+//   stage 1  SCAN     grid (1):  per expert the exclusive prefix over the partitions (cnt[part][e] := number of pairs of e in the
+//                     partitions before `part`), expert_start[e] (exclusive prefix over experts, expert_start[256] = number of
+//                     pairs), the ranks of the experts by pair count (descending, ties to the lowest index) and the WORK ITEM list:
+//                     for each expert groups of at most GRP pairs, items ordered by expert rank (largest experts first, so the
+//                     tail of the queue is short): items[i] = uvec4(expert, first pair, count, 0); ctrl[0] = number of items,
+//                     ctrl[1] = number of pairs.
+//   stage 2  SCATTER  grid (ceil(T / 32)):  the stable placement: pair_flat[expert_start[e] + position] = token * 8 + slot,
+//                     in ascending (token, slot) order inside an expert. NO atomics anywhere: the result is a pure function of
+//                     the logits (deterministic), a counting sort by partition.
+//
+// Push-constant block: see PC. Grid sizes of the three launches are the only thing the host decides (T is data).
+#include "rue_bda.glsl"
+#include "top8.glsl"
+
+layout(local_size_x_id = 0) in;                 // 256
+layout(constant_id = 1) const uint GRP = 64;    // pairs per work item (= the token tile TN of the expert GEMM kernels)
+layout(push_constant, std430) uniform PC {
+    uint64_t logits;        // f32 [T][256]
+    uint64_t sel_id;        // u32 [T*8]
+    uint64_t sel_w;         // f32 [T*8]
+    uint64_t cnt;           // u32 [NPART][256]: stage 0 writes counts, stage 1 turns them into per-expert partition offsets
+    uint64_t estart;        // u32 [257]
+    uint64_t items;         // u32 [(P / GRP + 256)][4]
+    uint64_t ctrl;          // u32 [4]
+    uint64_t pair;          // u32 [T*8]: sorted pair -> token * 8 + slot
+    uint T;
+    uint stage;
+} pc;
+
+const uint PART = 32u;                          // tokens per partition
+shared uint lid[PART * 8u];                     // the expert ids of the partition's pairs (0xFFFFFFFF = none)
+shared uint tot[256];
+shared uint rnk[256];
+shared uint nit[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = tid >> 5;
+    const uint T = pc.T;
+    const uint npart = (T + PART - 1u) / PART;
+
+    if (pc.stage == 0u) {
+        const uint part = gl_WorkGroupID.x;
+        // 8 waves, 4 tokens each
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            const uint tl = wave * 4u + i;
+            const uint t = part * PART + tl;
+            const bool valid = t < T;
+            uint ids[8];
+            float vals[8], w[8];
+            if (valid) {
+                float lv[8];
+                RoF4 lp = RUE_PTR(RoF4, pc.logits, t * 1024u + lane * 32u);
+                vec4 la = lp.v[0], lb = lp.v[1];
+                lv[0] = la.x; lv[1] = la.y; lv[2] = la.z; lv[3] = la.w; lv[4] = lb.x; lv[5] = lb.y; lv[6] = lb.z; lv[7] = lb.w;
+                top8_select(lv, 8u, ids, vals);
+                top8_weights(vals, w);
+            } else {
+                [[unroll]] for (uint r = 0u; r < 8u; r++) { ids[r] = 0xFFFFFFFFu; w[r] = 0.0; }
+            }
+            [[unroll]] for (uint r = 0u; r < 8u; r++) {
+                if (lane == r) {
+                    lid[tl * 8u + r] = ids[r];
+                    if (valid) {
+                        RUE_PTR(RwU32, pc.sel_id, (t * 8u + r) * 4u).v[0] = ids[r];
+                        RUE_PTR(RwF32, pc.sel_w, (t * 8u + r) * 4u).v[0] = w[r];
+                    }
+                }
+            }
+        }
+        barrier();
+        uint c = 0u;
+        [[unroll]] for (uint k = 0u; k < PART * 8u; k++) c += (lid[k] == tid) ? 1u : 0u;
+        RUE_PTR(RwU32, pc.cnt, (part * 256u + tid) * 4u).v[0] = c;
+    } else if (pc.stage == 1u) {
+        if (gl_WorkGroupID.x != 0u) return;
+        // per expert: exclusive prefix over the partitions (loads batched 8 at a time)
+        uint run = 0u;
+        for (uint p0 = 0u; p0 < npart; p0 += 8u) {
+            uint v[8];
+            [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = (p0 + j < npart) ? RUE_PTR(RoU32, pc.cnt, ((p0 + j) * 256u + tid) * 4u).v[0] : 0u;
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                if (p0 + j < npart) RUE_PTR(RwU32, pc.cnt, ((p0 + j) * 256u + tid) * 4u).v[0] = run;
+                run += v[j];
+            }
+        }
+        tot[tid] = run;
+        barrier();
+        uint before = 0u, rank = 0u;
+        for (uint i = 0u; i < 256u; i++) {
+            const uint ti = tot[i];
+            if (i < tid) before += ti;
+            if (ti > run || (ti == run && i < tid)) rank++;
+        }
+        rnk[tid] = rank;
+        const uint n_items = (run + GRP - 1u) / GRP;
+        nit[tid] = n_items;
+        barrier();
+        uint ioff = 0u, all_items = 0u;
+        for (uint i = 0u; i < 256u; i++) {
+            const uint ni = nit[i];
+            all_items += ni;
+            if (rnk[i] < rank) ioff += ni;
+        }
+        RUE_PTR(RwU32, pc.estart, tid * 4u).v[0] = before;
+        for (uint i = 0u; i < n_items; i++) {
+            RwU32 ip = RUE_PTR(RwU32, pc.items, (ioff + i) * 16u);
+            ip.v[0] = tid;
+            ip.v[1] = before + i * GRP;
+            ip.v[2] = min(GRP, run - i * GRP);
+            ip.v[3] = 0u;
+        }
+        if (tid == 255u) {
+            RUE_PTR(RwU32, pc.estart, 256u * 4u).v[0] = before + run;
+            RUE_PTR(RwU32, pc.ctrl, 0u).v[0] = all_items;
+            RUE_PTR(RwU32, pc.ctrl, 4u).v[0] = before + run;
+        }
+    } else {
+        const uint part = gl_WorkGroupID.x;
+        {
+            const uint t = part * PART + (tid >> 3);
+            lid[tid] = (t < T) ? RUE_PTR(RoU32, pc.sel_id, (part * PART * 8u + tid) * 4u).v[0] : 0xFFFFFFFFu;
+        }
+        barrier();
+        uint off = RUE_PTR(RoU32, pc.estart, tid * 4u).v[0] + RUE_PTR(RoU32, pc.cnt, (part * 256u + tid) * 4u).v[0];
+        const uint base = part * PART * 8u;
+        [[unroll]] for (uint k = 0u; k < PART * 8u; k++) {
+            if (lid[k] == tid) {
+                RUE_PTR(RwU32, pc.pair, off * 4u).v[0] = base + k;
+                off++;
+            }
+        }
+    }
+}

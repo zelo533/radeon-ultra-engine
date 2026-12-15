@@ -1,0 +1,262 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+
+// attn_part: attention over one chunk of 64 cells, for the 8-head GQA group's heads (HPW of them) and the COLS columns, f16 K/V cache
+// (docs/MODEL.md 4.7, DESIGN.md 5.3 Q4 / 5.4, DESIGN-windows 3 rule R.4, review F6.4).
+//   scores s = (q . k) / 16 with q rounded to f16 (the reference's flash attention converts q to f16), K f16, f32 accumulation;
+//   per (row, chunk): m = max s, p = exp(s - m), l = sum p, o = sum p v  (unnormalised partial, written to `part`);
+//   attn_merge combines the chunk partials of a row IN CHUNK ORDER, so the words of a row never depend on COLS, HPW or the other rows.
+// Dense (SPARSE = 0): chunk ch = cells 64*ch .. 64*ch+63 of the absolute position; a workgroup serves CE = CG columns (CG = 0: all COLS; grid y =
+// ceil(COLS / CG): more workgroups, the K/V chunk is read once per workgroup); column c sees the cells <= pos0 + c. Chunks beyond a column's position are not
+// written (merge ignores them). The cells are known arithmetically, so the K / V loads are issued before anything else.
+// Sparse (SPARSE = 1): grid y = column. The row's selection `sel` (512 block ids in ascending order, 4 cells each) is partitioned into
+// chunks of 16 blocks = 64 cells in its own order (chunks 0..31); chunk 32 = the incomplete tail cells 4*nv .. p (0..3 cells).
+// Layout per workgroup: x = group * 33 + chunk (group = HPW heads), 256 threads = 8 waves. K phase: wave w handles cells 8w..8w+7, a
+// lane holds 8 dims (one 16-byte load per cell); V phase: thread = 2 dims, the two halves of the workgroup take cells 0..31 / 32..63.
+// A workgroup holds R = HPW * CE query rows; R <= 8 keeps the weighted-values phase in one row group (R > 8 repeats it: much slower). The scores of a row and
+// of the 8 cells of a wave are summed over the 32 lanes with the tree of subgroupAdd (RSC = 1: all 8 together, a reduce-scatter with the same tree), so the
+// words of a (row, head, chunk) partial are bit-identical for every COLS, HPW, CG, RSC (defs/attn_part.cpp hashes them, `RUE_PART_HASH=1 rue-kbench parity`).
+// The probabilities are stored as one vec4 per cell (4 rows), the weighted-values phase reads them with 16-byte LDS loads.
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint HPW = 8;       // q heads per workgroup (1, 2, 4, 8)
+layout(constant_id = 3) const uint SPARSE = 0;
+layout(constant_id = 5) const uint RSC = 0;       // scores: 1 = reduce the 8 cell sums of a wave together (reduce-scatter, the same tree as subgroupAdd), 0 = one subgroupAdd per cell
+layout(constant_id = 4) const uint CG = 0;        // dense: columns per workgroup (0 or >= COLS: all of them); the grid's y = ceil(COLS / CG)
+layout(constant_id = 15) const uint DBGM = 0;    // PROFILING ONLY (bit 0 skip score reductions, 1 skip softmax, 2 skip weighted values, 3 skip V loads, 4 skip K loads, 5 no selection load)
+
+layout(push_constant, std430) uniform PC {
+    RoF32 qn;        // [COLS][16][256] normalised + roped queries
+    RoV4 kc;         // K cache f16 [pos][2][256]
+    RoV4 vc;         // V cache
+    RwF32 part;      // [COLS][16][33][260]: o[256], m, l, 2 pad
+    RoU32 sel;       // sparse: [COLS][512] block ids ascending
+    uint pos0;
+    uint pad0;
+} pc;
+
+const uint CE = SPARSE != 0u ? 1u : ((CG == 0u || CG > COLS) ? COLS : CG);   // columns served by one workgroup
+const uint R = CE * HPW;                          // query rows of the workgroup
+const bool FULLC = (COLS % CE) == 0u;             // every workgroup of the column split has CE columns (then the row count is a compile-time constant)
+const uint NRG = (R + 7u) / 8u;                   // row groups of 8 for the V phase
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+
+shared uvec4 shq[R * 32u];                        // q rows as f16 pairs: row rr, dims 8*lane .. 8*lane+7
+shared float shs[R * 64u];                        // scores [row][cell]
+const uint NQ = (R + 3u) / 4u;                    // row quads
+shared vec4 shp4[64u * NQ];                       // probabilities [cell][row quad]: the weighted-values phase reads 4 rows of one cell with one 16-byte LDS load
+shared uint shcell[64];                           // absolute cell index of chunk cell i, 0xFFFFFFFF = not part of the chunk
+shared float shred[8 * 256];
+
+uint pack_h2(float a, float b) { return uint(float16BitsToUint16(float16_t(a))) | (uint(float16BitsToUint16(float16_t(b))) << 16); }
+
+// absolute cell index of chunk cell idx (0..63), 0xFFFFFFFF = not part of the chunk. Dense: arithmetic (no LDS, no barrier: the K / V loads can start at once);
+// sparse: from the selection, written to LDS by the first 64 threads
+uint cell_at(uint idx, uint ch, uint pmax) {
+    if (SPARSE != 0u) return shcell[idx];
+    const uint cc = ch * 64u + idx;
+    return cc <= pmax ? cc : 0xFFFFFFFFu;
+}
+
+// K rows of this lane (8 cells, 8 dims each) and V words of this thread (2 dims of 32 cells): unconditional loads (cell 0 for cells outside the chunk, the data
+// is then replaced by 0), so that all of them are in flight together; the K loads (needed first) first
+void load_kv(uint ch, uint pmax, uint g, uint wave, uint lane, uint half_, uint dd, out uvec4 kr[8], out uint vw[32]) {
+    [[unroll]] for (uint k = 0; k < 8u; k++) {
+        const uint cell = cell_at(wave * 8u + k, ch, pmax);
+        const bool valid = cell != 0xFFFFFFFFu;
+        const uvec4 w = (DBGM & 16u) != 0u ? uvec4(cell) : RUE_PTR(RoV4, pc.kc, (valid ? cell : 0u) * 1024u + g * 512u + lane * 16u).v[0];
+        kr[k] = valid ? w : uvec4(0u);
+    }
+    [[unroll]] for (uint i = 0; i < 32u; i++) {
+        const uint cell = cell_at(half_ * 32u + i, ch, pmax);
+        const bool valid = cell != 0xFFFFFFFFu;
+        const uint w = (DBGM & 8u) != 0u ? 0u : RUE_PTR(RoU32, pc.vc, (valid ? cell : 0u) * 1024u + g * 512u + dd * 4u).v[0];
+        vw[i] = valid ? w : 0u;
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u, wave = tid >> 5;
+    const uint hg = gl_WorkGroupID.x / 33u, ch = gl_WorkGroupID.x % 33u;
+    const uint h0 = hg * HPW, g = h0 / 8u;
+    const uint colbase = gl_WorkGroupID.y * CE;
+    const uint nrows = FULLC ? R : min(CE, COLS - colbase) * HPW;   // rows of this workgroup (the last workgroup of a column split may be short)
+    uint pmax, nv = 0u, ntail = 0u;
+    if (SPARSE != 0u) {
+        const uint p = pc.pos0 + colbase;
+        nv = (p + 1u) >> 2;
+        ntail = (p + 1u) & 3u;
+        if (ch == 32u && ntail == 0u) return;
+        pmax = p;
+    } else {
+        pmax = pc.pos0 + colbase + nrows / HPW - 1u;
+        if (ch * 64u > pmax) return;
+    }
+
+    const uint half_ = tid >> 7, dd = tid & 127u;
+    uvec4 kr[8];
+    uint vw[32];
+    if (SPARSE == 0u) load_kv(ch, pmax, g, wave, lane, half_, dd, kr, vw);   // dense: the cells are known at once
+
+    // ---- cells of the chunk (sparse) ----
+    if (SPARSE != 0u && tid < 64u) {
+        uint cell = 0xFFFFFFFFu;
+        if (ch < 32u) {
+            uint blk = (DBGM & 32u) != 0u ? (ch * 16u + (tid >> 2)) * 2u : pc.sel.v[colbase * 512u + ch * 16u + (tid >> 2)];
+            cell = blk * 4u + (tid & 3u);
+        } else if (tid < ntail) {
+            cell = 4u * nv + tid;
+        }
+        shcell[tid] = cell;
+    }
+    // ---- q rows as f16 ----
+    for (uint idx = tid; idx < nrows * 32u; idx += 256u) {
+        uint rr = idx >> 5, v4 = idx & 31u;
+        uint col = colbase + rr / HPW, hl = rr % HPW;
+        RoF32 qp = RUE_PTR(RoF32, pc.qn, ((col * 16u + h0 + hl) * 256u + v4 * 8u) * 4u);
+        shq[idx] = uvec4(pack_h2(qp.v[0], qp.v[1]), pack_h2(qp.v[2], qp.v[3]), pack_h2(qp.v[4], qp.v[5]), pack_h2(qp.v[6], qp.v[7]));
+    }
+    barrier();
+
+    if (SPARSE != 0u) load_kv(ch, pmax, g, wave, lane, half_, dd, kr, vw);   // sparse: after the selection is in LDS
+
+    // ---- scores ----
+    {
+        const uint mycell = cell_at(wave * 8u + (lane & 7u), ch, pmax);   // RSC: this lane's cell for the final write
+        for (uint rr = 0; rr < nrows; rr++) {
+            uvec4 qv = shq[rr * 32u + lane];
+            const uint col = colbase + rr / HPW;
+            const uint pcol = pc.pos0 + col;
+            vec2 q0 = unpackHalf2x16(qv.x), q1 = unpackHalf2x16(qv.y), q2 = unpackHalf2x16(qv.z), q3 = unpackHalf2x16(qv.w);
+            float a[8];
+            [[unroll]] for (uint k = 0; k < 8u; k++) {
+                vec2 k0 = unpackHalf2x16(kr[k].x), k1 = unpackHalf2x16(kr[k].y), k2 = unpackHalf2x16(kr[k].z), k3 = unpackHalf2x16(kr[k].w);
+                precise float x = q0.x * k0.x;
+                x = fma(q0.y, k0.y, x);
+                x = fma(q1.x, k1.x, x); x = fma(q1.y, k1.y, x);
+                x = fma(q2.x, k2.x, x); x = fma(q2.y, k2.y, x);
+                x = fma(q3.x, k3.x, x); x = fma(q3.y, k3.y, x);
+                a[k] = x;
+            }
+            if (RSC != 0u) {
+                // the 8 sums of the wave (8 cells) are reduced together: lane l ends with the total of cell l & 7. Every level pairs the lanes l and l ^ mask
+                // exactly as the tree of subgroupAdd (xor 1, xor 2, 4, 8, 16: neighbours first), so each total has the same bits.
+                const bool b0 = (lane & 1u) != 0u, b1 = (lane & 2u) != 0u, b2 = (lane & 4u) != 0u;
+                float n1[4];
+                [[unroll]] for (uint m = 0; m < 4u; m++) {
+                    const float keep = b0 ? a[2u * m + 1u] : a[2u * m];
+                    const float send = b0 ? a[2u * m] : a[2u * m + 1u];
+                    precise float t = keep + subgroupShuffleXor(send, 1u);
+                    n1[m] = t;
+                }
+                float n2[2];
+                [[unroll]] for (uint m = 0; m < 2u; m++) {
+                    const float keep = b1 ? n1[2u * m + 1u] : n1[2u * m];
+                    const float send = b1 ? n1[2u * m] : n1[2u * m + 1u];
+                    precise float t = keep + subgroupShuffleXor(send, 2u);
+                    n2[m] = t;
+                }
+                precise float v3;
+                {
+                    const float keep = b2 ? n2[1] : n2[0];
+                    const float send = b2 ? n2[0] : n2[1];
+                    v3 = keep + subgroupShuffleXor(send, 4u);
+                }
+                precise float v4 = v3 + subgroupShuffleXor(v3, 8u);
+                precise float v5 = v4 + subgroupShuffleXor(v4, 16u);
+                precise float sc = v5 * 0.0625;
+                if (lane < 8u) {
+                    bool ok = mycell != 0xFFFFFFFFu && (SPARSE != 0u || mycell <= pcol);
+                    shs[rr * 64u + wave * 8u + lane] = ok ? sc : NEG_INF;
+                }
+            } else {
+                [[unroll]] for (uint k = 0; k < 8u; k++) {
+                    precise float s = ((DBGM & 1u) != 0u ? a[k] : subgroupAdd(a[k])) * 0.0625;
+                    if (lane == 0u) {
+                        uint cell = cell_at(wave * 8u + k, ch, pmax);
+                        bool ok = cell != 0xFFFFFFFFu && (SPARSE != 0u || cell <= pcol);
+                        shs[rr * 64u + wave * 8u + k] = ok ? s : NEG_INF;
+                    }
+                }
+            }
+        }
+    }
+    barrier();
+
+    // ---- chunk softmax, a wave per quad of rows (the probabilities of a quad are stored as one vec4 per cell) ----
+    for (uint rq = wave; (DBGM & 2u) == 0u && rq < NQ; rq += 8u) {
+        vec4 pa = vec4(0.0), pb = vec4(0.0);          // probabilities of cell lane and cell 32 + lane for the 4 rows of the quad
+        [[unroll]] for (uint j = 0; j < 4u; j++) {
+            const uint rr = rq * 4u + j;
+            if (rr < nrows) {
+                float s0 = shs[rr * 64u + lane], s1 = shs[rr * 64u + 32u + lane];
+                precise float m = subgroupMax(max(s0, s1));
+                float p0 = 0.0, p1 = 0.0;
+                if (m != NEG_INF) {
+                    p0 = exp(s0 - m);
+                    p1 = exp(s1 - m);
+                }
+                precise float l = subgroupAdd(p0 + p1);
+                pa[j] = p0;
+                pb[j] = p1;
+                const uint col = colbase + rr / HPW;
+                if (lane == 0u && m != NEG_INF) {
+                    RwF32 pp = RUE_PTR(RwF32, pc.part, ((((col * 16u + h0 + rr % HPW) * 33u) + ch) * 260u + 256u) * 4u);
+                    pp.v[0] = m;
+                    pp.v[1] = l;
+                }
+            }
+        }
+        shp4[lane * NQ + rq] = pa;
+        shp4[(32u + lane) * NQ + rq] = pb;
+    }
+    barrier();
+
+    // ---- weighted values ----
+    for (uint rg = 0; (DBGM & 4u) == 0u && rg < NRG; rg++) {
+        float ax[8], ay[8];
+        for (uint r = 0; r < 8u; r++) { ax[r] = 0.0; ay[r] = 0.0; }
+        [[unroll]] for (uint ii = 0; ii < 32u; ii++) {
+            const uint i = half_ * 32u + ii;
+            const vec2 v = unpackHalf2x16(vw[ii]);    // cells outside the chunk have v = 0 and probability 0
+            const vec4 pa = shp4[i * NQ + 2u * rg];
+            const vec4 pb = (2u * rg + 1u < NQ) ? shp4[i * NQ + 2u * rg + 1u] : vec4(0.0);
+            [[unroll]] for (uint r = 0; r < 8u; r++) {
+                if (rg * 8u + r < nrows) {
+                    const float pv = r < 4u ? pa[r] : pb[r - 4u];
+                    ax[r] = fma(pv, v.x, ax[r]);
+                    ay[r] = fma(pv, v.y, ay[r]);
+                }
+            }
+        }
+        if (half_ == 1u) {
+            for (uint r = 0; r < 8u; r++) { shred[r * 256u + dd * 2u] = ax[r]; shred[r * 256u + dd * 2u + 1u] = ay[r]; }
+        }
+        barrier();
+        if (half_ == 0u) {
+            for (uint r = 0; r < 8u; r++) {
+                uint rr = rg * 8u + r;
+                if (rr < nrows) {
+                    const uint col = colbase + rr / HPW;
+                    const uint pcol = pc.pos0 + col;
+                    bool vis = SPARSE != 0u || ch * 64u <= pcol;
+                    if (vis) {
+                        precise float ox = ax[r] + shred[r * 256u + dd * 2u];
+                        precise float oy = ay[r] + shred[r * 256u + dd * 2u + 1u];
+                        RwF32 pp = RUE_PTR(RwF32, pc.part, (((col * 16u + h0 + rr % HPW) * 33u + ch) * 260u + dd * 2u) * 4u);
+                        pp.v[0] = ox;
+                        pp.v[1] = oy;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+}

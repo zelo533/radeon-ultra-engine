@@ -1,0 +1,85 @@
+#!/bin/bash
+# rue-card-root: the few card settings the tuning guide uses (docs/CARD-TUNING.md). Run as root:
+#
+#   sudo tools/card/rue-card-root status                    what the card allows and what is set now
+#   sudo tools/card/rue-card-root mclk MHZ                  top memory clock, inside the card's own range
+#   sudo tools/card/rue-card-root volt MV                   core voltage offset, 0 down to -300 mV
+#   sudo tools/card/rue-card-root profile default|compute   power profile
+#   sudo tools/card/rue-card-root reset                     clocks, voltage, profile and level back to the card's defaults
+#
+# It writes to the amdgpu driver's own files (pp_od_clk_voltage, pp_power_profile_mode,
+# power_dpm_force_performance_level) and nothing else. Every value is checked against the range the card itself
+# prints. Nothing is kept over a reboot. The card must be awake (under load) for its clock file to exist, and the
+# kernel must have overdrive on (amdgpu.ppfeaturemask with bit 0x4000 set), or every command says so and stops.
+# reset keeps a custom fan curve: the driver's clock reset clears it, so the script reads it first and writes it back.
+#
+# These are the same lines the measurements in docs/CARD-TUNING.md were made with; there they ran through a separate
+# privileged helper that is not part of this repository. RUE_CARD_DEV=<dir> points the script at another directory (used to test its parsing).
+set -u
+
+dev() {    # the sysfs directory of the card that has a memory clock control (not a CPU's built-in graphics)
+  local f
+  if [ -n "${RUE_CARD_DEV:-}" ]; then echo "$RUE_CARD_DEV"; return 0; fi
+  for f in /sys/class/drm/card*/device/pp_od_clk_voltage; do
+    grep -q '^OD_MCLK' "$f" 2>/dev/null && { dirname "$f"; return 0; }
+  done
+  echo "no clock control: the card is asleep (put a load on it) or overdrive is off (amdgpu.ppfeaturemask)" >&2; return 1
+}
+odw() { echo "$2" > "$1/pp_od_clk_voltage" || { echo "the card refused: $2"; exit 1; }; }   # one line into the overdrive file
+profile_index() { awk -v w="$2" '$1 ~ /^[0-9]+$/ {n=$2; gsub(/[*:]/,"",n); if (n==w) {print $1; exit}}' "$1/pp_power_profile_mode"; }
+mclk_range() { awk '/^OD_RANGE/{r=1} r && $1=="MCLK:"{gsub(/[A-Za-z]/,"",$2); gsub(/[A-Za-z]/,"",$3); print $2, $3}' "$1/pp_od_clk_voltage"; }
+
+case "${1:-}" in
+  status|mclk|volt|profile|reset) ;;
+  *) echo "usage: rue-card-root status | mclk MHZ | volt MV | profile default|compute | reset"; exit 2 ;;
+esac
+[ "$1" = status ] || [ -n "${RUE_CARD_DEV:-}" ] || [ "$(id -u)" = 0 ] || { echo "run as root: sudo $0 $*"; exit 1; }
+d=$(dev) || exit 1
+
+case "$1" in
+  status)
+    cat "$d/pp_od_clk_voltage"
+    awk '$1 ~ /^[0-9]+$/ && $2 ~ /\*/ {n=$2; gsub(/[*:]/,"",n); print "profile: " n}' "$d/pp_power_profile_mode"
+    echo "level: $(cat "$d/power_dpm_force_performance_level")"
+    echo "memory clock now: $(grep '\*' "$d/pp_dpm_mclk")" ;;
+  mclk)
+    [[ "${2:-}" =~ ^[0-9]{3,5}$ ]] || { echo "need MHz as a whole number"; exit 2; }
+    read -r lo hi < <(mclk_range "$d")
+    [[ "${hi:-}" =~ ^[0-9]+$ ]] || { echo "the card names no memory clock range"; exit 1; }
+    [ "$lo" -lt 1000 ] && lo=1000          # the range's lower end is the idle clock; nothing useful is down there
+    [ "$2" -ge "$lo" ] && [ "$2" -le "$hi" ] || { echo "$lo to $hi MHz"; exit 2; }
+    odw "$d" "m 1 $2"; odw "$d" c
+    awk '/^OD_MCLK/{m=1; next} /^OD_/{m=0} m && $1=="1:"{print "card top memory clock: " $2}' "$d/pp_od_clk_voltage" ;;
+  volt)
+    [[ "${2:-}" =~ ^-?[0-9]{1,3}$ ]] || { echo "need millivolts, 0 to -300"; exit 2; }
+    [ "$2" -le 0 ] && [ "$2" -ge -300 ] || { echo "0 to -300 mV"; exit 2; }   # the card would take more; this script does not
+    grep -q '^OD_VDDGFX_OFFSET' "$d/pp_od_clk_voltage" || { echo "the card has no voltage offset control"; exit 1; }
+    odw "$d" "vo $2"; odw "$d" c
+    awk '/^OD_VDDGFX_OFFSET/{getline; print "card voltage offset: " $1}' "$d/pp_od_clk_voltage" ;;
+  profile)
+    case "${2:-}" in default) want=BOOTUP_DEFAULT ;; compute) want=COMPUTE ;; *) echo "need default|compute"; exit 2 ;; esac
+    i=$(profile_index "$d" "$want")
+    [[ "$i" =~ ^[0-9]+$ ]] || { echo "the card has no $want profile"; exit 1; }
+    echo "$i" > "$d/pp_power_profile_mode" || { echo "the card refused profile $want"; exit 1; }
+    awk '$1 ~ /^[0-9]+$/ && $2 ~ /\*/ {n=$2; gsub(/[*:]/,"",n); print "card power profile: " n}' "$d/pp_power_profile_mode" ;;
+  reset)
+    # The clock reset also clears a custom fan curve and the fan-stop setting (seen on our card: the fan stood
+    # still at 46 C afterwards). Read both first and write them back after the reset.
+    fan="$d/gpu_od/fan_ctrl"; curve=; zero=
+    if [ -r "$fan/fan_curve" ]; then
+      curve=$(awk '/^OD_RANGE/{exit} $1 ~ /^[0-4]:$/ {i=$1; t=$2; q=$3; sub(":","",i); gsub(/[^0-9]/,"",t); gsub(/[^0-9]/,"",q); if (t+0 > 0 || q+0 > 0) print i, t, q}' "$fan/fan_curve")
+      [ -r "$fan/fan_zero_rpm_enable" ] && zero=$(awk '/^OD_RANGE/{exit} /^[01]$/ {print $1}' "$fan/fan_zero_rpm_enable")
+    fi
+    echo r > "$d/pp_od_clk_voltage" && echo c > "$d/pp_od_clk_voltage" || echo "clock reset refused"
+    if [ -n "$curve" ]; then
+      ok=1
+      while read -r i t q; do echo "$i $t $q" > "$fan/fan_curve" 2>/dev/null || ok=0; done <<< "$curve"
+      echo c > "$fan/fan_curve" 2>/dev/null || ok=0
+      if [ -n "$zero" ]; then echo "$zero" > "$fan/fan_zero_rpm_enable" 2>/dev/null && echo c > "$fan/fan_zero_rpm_enable" 2>/dev/null || ok=0; fi
+      [ $ok = 1 ] && echo "fan curve put back ($(echo "$curve" | wc -l) points)" || echo "the fan curve could not be put back: set yours again"
+    fi
+    i=$(profile_index "$d" BOOTUP_DEFAULT)
+    [[ "$i" =~ ^[0-9]+$ ]] && { echo "$i" > "$d/pp_power_profile_mode" || echo "profile reset refused"; }
+    echo auto > "$d/power_dpm_force_performance_level" || echo "level reset refused"
+    "$0" status ;;
+esac

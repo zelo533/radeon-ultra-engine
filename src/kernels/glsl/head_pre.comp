@@ -1,0 +1,700 @@
+#version 450
+// rue:base
+// rue:variant head_pre_k KM_BUILD=1
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "rue_bda.glsl"
+// head_pre: the preselector of the two-stage head (docs/DESIGN.md 6.1) for COLS columns. Scores every row from the "pre" array only
+// (the 2 high bits of each Q6_K quant, PB = 2; or 3 high bits with the b3 plane, PB = 3), with the per-16 scales and d, against the act32
+// activation, and keeps the NC best rows of every workgroup of 1,024 rows (8 waves x 128 rows, wave32 per row as in head_exact).
+//
+// SAMPLING NOISE (both forms). pc.samp != 0 points at the per-column sampling records (word layout in the step buffer, state.hpp step::kSamp*:
+// [0] flags (bit 0 = noise on), [1] a = 1/T (float), [2] pos, [3] seed_lo, [4] seed_hi ...; column c at samp + c * samp_stride). With the noise
+// bit set every row's score is replaced by  q = fma(s, a, g(seed, pos + 0, row))  (include/head_gumbel.glsl) BEFORE the selection; the exact
+// rescoring adds the same noise to the exact logit, and the error bound of the guard is multiplied by a. Noise off (or samp = 0): q = s.
+//
+// FUSE = 0 (the unfused chain, used by the top-20 form and by the tests): output per (column c, workgroup wg): cand_id[(c * nwg + wg) * NC + t]
+// and cand_sc[...] sorted by score (largest first, ties: lowest id), t = 0..NC-1; the NC-th score is tau of the workgroup (-inf and id
+// 0xFFFFFFFF when the workgroup has fewer valid rows). No atomics.
+//
+// FUSE = 1 (greedy / Gumbel-max, K = 1; the production form): the whole front of the head in ONE dispatch.
+//   1. selection on packed 32-bit keys (order-preserving transform of q, low 10 bits replaced by 1023 - local row id, so that every key is
+//      unique and ties go to the lowest id): every wave keeps its NCW best, wave 0 keeps the NC best of those 8 NCW survivors.
+//      Candidate keys are ranked by the key, so rows whose q differs only below 2^-13 relative may rank in either order; the BOUND covers it:
+//      tau = the largest float whose key lies at or below the key bound B = max(NC-th key, every wave's NCW-th key) (low 10 bits all ones),
+//      an upper bound of q of every row that is not a candidate.
+//   2. every candidate is rescored exactly (rows gathered from the pre + low arrays, the arithmetic of head_exact) and the best exact q of
+//      the workgroup is written: wgtop[(c * nwg + wg) * 2] = id, +1 = float bits of q; tau[c * nwg + wg].
+//   3. the LAST workgroup to finish (counter ctrl[0], reset by it) runs the guard for every column (wave c = column c, COLS <= 8):
+//      L* = best wgtop, ||x'||, unsafe flag of every workgroup (tau + kappa[wg] * a * ||x'|| >= L*, tau finite), the compacted list of unsafe
+//      workgroups pairs[c * nwg + p] = (c << 16) | wg and cnt[c]; with cnt[c] = 0 it writes the final result of the column (token = id of L*).
+// Outputs of the last workgroup: uflag[c * nwg + wg], pairs, cnt[c]; result (48 words per column): token, q bits, flags, n unsafe (when none).
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint NC = 16;
+layout(constant_id = 3) const uint PB = 2;
+layout(constant_id = 5) const uint RPW = 4;
+layout(constant_id = 6) const uint FUSE = 0;
+layout(constant_id = 7) const uint NCW = 16;
+layout(constant_id = 8) const uint XP = 0;      // experiments (timing only, results wrong): 1 = no selection, 2 = no score arithmetic, 3 = load only the hi2 words, 4 = load only scales + d
+layout(constant_id = 11) const uint LD = 0;     // 1: the scales (128 B) and d (16 B) of a row are loaded as one coalesced word per lane and distributed by subgroup shuffles
+layout(constant_id = 12) const uint RED = 0;    // 1: the scoring loop of PB = 2 with a transposed row reduction (see "RED = 1" below); bit-identical scores
+layout(constant_id = 10) const uint IL = 0;     // 1: the 8 waves of a workgroup take adjacent 32-row groups (group m of wave w = group m * 8 + w): the workgroup streams its 672 KB
+                                                // as one front instead of 8 separate 84 KB streams (DRAM page locality); the set of rows of a workgroup is the same
+#include "head_q6.glsl"
+#include "head_gumbel.glsl"
+#include "head_pen.glsl"
+#include "head_krec.glsl"
+// KM = 1 (build head_pre_k.comp: -DKM_BUILD): the K-LIST form of the fused front for truncated sampling with penalties. Same selection and exact
+// rescoring as FUSE = 1, but the quantity ranked is the PENALISED logit (no noise: the Gumbel draw happens in head_ksel over the survivors) and the head delivers the K best exact
+// values, not one:
+//   * the penalties (head_pen.glsl, counts[row] of the tokens generated so far; record head_krec.glsl) are applied to the approximate score of every row (Lipschitz-bounded, the
+//     guard multiplies the preselector's bound by `lip`) and to the exact logit of every candidate (exactly: the rule of serve_sampler.hpp step 1);
+//   * the approximate (penalised) scores of all rows are stored in sq[c][row] for the gather of head_kfb;
+//   * every workgroup writes its candidates SORTED by exact penalised value: wl[(c * nwg + wg) * NC + t] = (id, value bits), t = 0..NC-1 (padding: id 0xFFFFFFFF, -inf);
+//   * the last workgroup computes, per column, Lk = the Kp-th largest of the workgroups' best exact values (a lower bound of the Kp-th best value of the whole vocabulary:
+//     the Kp values are distinct rows), writes kthr[c] = {Lk, ||x'||, 0, 0}, and marks workgroup g UNSAFE when tau_g + lip * kappa_g * ||x'|| + margin >= Lk (some row outside the
+//     candidates may belong to the Kp best); the pairs list names them for head_kfb. It never writes a result: head_ksel does.
+#ifdef KM_BUILD
+const uint KM = 1u;
+#else
+const uint KM = 0u;
+#endif
+layout(push_constant, std430) uniform PC {
+    uint64_t pre; uint64_t b3; uint64_t xq; uint64_t xd; uint64_t xs; uint64_t cand_id; uint64_t cand_sc;
+    uint64_t low; uint64_t kappa; uint64_t uflag; uint64_t pairs; uint64_t cnt; uint64_t ctrl; uint64_t result; uint64_t samp;
+    uint rows; uint nwg; uint samp_stride; uint pad0;
+#ifdef KM_BUILD
+    uint64_t counts; uint64_t sq; uint64_t wl; uint64_t kthr;
+#endif
+} pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CoU32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CoF32 { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) coherent buffer CoU32x2 { uvec2 v[]; };
+
+shared float sl_v[(FUSE == 0u ? COLS * 256u : 1u)];
+shared uint sl_i[(FUSE == 0u ? COLS * 256u : 1u)];
+shared uint sk[(FUSE == 1u ? COLS * 8u * NCW : 1u)];      // wave survivors (keys)
+shared uint sbw[(FUSE == 1u ? COLS * 8u : 1u)];           // per wave: key of its NCW-th survivor
+shared uint ck[(FUSE == 1u ? COLS * 32u : 1u)];           // candidate keys
+shared uint cbound[(FUSE == 1u ? COLS : 1u)];             // key bound B
+shared float rq[(FUSE == 1u ? COLS * 32u : 1u)];          // exact perturbed values of the candidates
+shared uint sh_last;
+#ifdef KM_BUILD
+// KM: the exact candidate values >= L_A of a column (the last workgroup's refinement of the threshold) live in head_xs (the activation slices: idle by then): 256 slots per column
+// = 64 of the 192 uvec4 of the column's slice (a separate array would cost 8 KB of LDS at COLS 8 and tip the occupancy of the whole kernel)
+#define KPOOL(c, i) head_xs[(c) * 192u + ((i) >> 2)][(i) & 3u]
+shared uint kpool_n[COLS];
+shared float kla[COLS];            // KM: L_A of a column
+#endif
+// RED = 1: reduction groups. A group is RG = 32 / CP consecutive rows of the 32-row block m, for CP = COLS rounded up to 1, 2, 4 or 8 padded columns, so that it holds
+// 32 (row, column) partial sums per lane; ONE reduce-scatter over the 32 lanes (the butterfly's steps in the butterfly's order) leaves the total of (column lane / RG,
+// row lane % RG of the group) in lane `lane`: no redundant lanes, about 4 instructions per (row, column) instead of the 10 of a butterfly per sum.
+const uint CP = COLS <= 1u ? 1u : (COLS <= 2u ? 2u : (COLS <= 4u ? 4u : 8u));
+const uint RG = 32u / CP;
+const uint RB = RPW < RG ? RPW : RG;   // rows in flight (one batch); a group is BN batches
+const uint BN = RG / RB;
+
+// ---- packed keys (FUSE = 1)
+uint okey(float v) { uint u = floatBitsToUint(v); return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u); }
+float unokey(uint o) { uint u = (o & 0x80000000u) != 0u ? (o & 0x7FFFFFFFu) : ~o; return uintBitsToFloat(u); }
+
+// sampling record of column c
+void samp_rec(uint c, out bool noise, out float a, out uint pos, out uvec2 seed) {
+    noise = false; a = 1.0; pos = 0u; seed = uvec2(0u);
+    if (KM == 0u && pc.samp != uint64_t(0)) {
+        RoU32 r = RUE_PTR(RoU32, pc.samp, c * pc.samp_stride);
+        noise = (r.v[0] & 1u) != 0u;
+        if (noise) { a = uintBitsToFloat(r.v[1]); pos = r.v[2]; seed = uvec2(r.v[3], r.v[4]); }
+    }
+}
+
+struct CandRow { uvec4 qh, qa, qb; uvec2 scw; uint dw; uint rowc; uint cnt; };
+#ifdef KM_BUILD
+bool kpen_on(uint c) { RoU32 kf = RUE_PTR(RoU32, pc.samp, KREC_OFF + c * pc.samp_stride); return (kf.v[0] & 2u) != 0u; }
+#endif
+// the candidate rows of column c that this wave rescores (t = wave + 8 j, j * 8 < NC) into cr[off + j]
+void load_cands(uint c, uint wg, uint wave, inout CandRow cr[3u * 4u], uint off) {
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        if (j * 8u < NC) {
+            uint t = wave + 8u * j;
+            uint key = t < NC ? ck[c * 32u + t] : 0u;
+            uint lid = 1023u - (key & 1023u);
+            cr[off + j].rowc = key != 0u ? wg * 1024u + lid : HEAD_NO_ID;
+            cr[off + j].cnt = 0u;
+#ifdef KM_BUILD
+            if (key != 0u && kpen_on(c)) { RoU32 cp = RUE_PTR(RoU32, pc.counts, (wg * 1024u + lid) * 4u); cr[off + j].cnt = cp.v[0]; }
+#endif
+            uint row = min(key != 0u ? wg * 1024u + lid : 0u, pc.rows - 1u);
+            head_load_pre(pc.pre, row, cr[off + j].qh, cr[off + j].scw, cr[off + j].dw);
+            head_load_low(pc.low, row, cr[off + j].qa, cr[off + j].qb);
+        }
+    }
+}
+
+// the loads of the pre part of one row (hi2 words, scales, d) for the calling lane (the variants of XP and LD as in the loop of RED = 0)
+void pre_row(uint row, out uvec4 qh, out uvec2 scw, out uint dw) {
+    const uint lane = gl_SubgroupInvocationID;
+    if (XP == 3u) { RoV4 ph = RUE_PTR(RoV4, pc.pre, row * HEAD_PRE_ROW + lane * 16u); qh = ph.v[0]; scw = uvec2(0u); dw = 0u; }
+    else if (XP == 4u) { qh = uvec4(0u); RoU32x2 ps = RUE_PTR(RoU32x2, pc.pre, row * HEAD_PRE_ROW + 512u + (lane >> 2) * 16u + 8u * ((lane & 3u) >> 1)); scw = ps.v[0]; RoU32 pd = RUE_PTR(RoU32, pc.pre, row * HEAD_PRE_ROW + 640u + (lane >> 3) * 4u); dw = pd.v[0]; }
+    else if (LD == 1u) {
+        RoV4 ph = RUE_PTR(RoV4, pc.pre, row * HEAD_PRE_ROW + lane * 16u);
+        RoU32 pw = RUE_PTR(RoU32, pc.pre, row * HEAD_PRE_ROW + 512u + lane * 4u);
+        RoU32 pq = RUE_PTR(RoU32, pc.pre, row * HEAD_PRE_ROW + 640u + (lane & 3u) * 4u);
+        qh = ph.v[0];
+        uint sw = pw.v[0], dq = pq.v[0];
+        const uint wi = 4u * (lane >> 2) + 2u * ((lane & 3u) >> 1);
+        scw = uvec2(subgroupShuffle(sw, wi), subgroupShuffle(sw, wi + 1u));
+        dw = subgroupShuffle(dq, (lane >> 2) >> 1);
+    }
+    else head_load_pre(pc.pre, row, qh, scw, dw);
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    const uint wg = gl_WorkGroupID.x;
+    head_stage_x(pc.xq, pc.xd, pc.xs, 0u);
+    const uint rows = pc.rows;
+    const uint rbase = wg * 1024u + wave * 128u;
+    // first row of the 32-row group m of this wave
+    #define GBASE(m) (IL == 1u ? wg * 1024u + ((m) * 8u + wave) * 32u : rbase + (m) * 32u)
+    float keep[COLS * 4u];
+    for (uint i = 0u; i < COLS * 4u; i++) keep[i] = HEAD_NEG_INF;
+    if (RED >= 1u) {
+        // ---- RED = 1 (PB = 2): the same scores, bit for bit, with the reduction over the lanes moved out of the (row, column) loop.
+        // Per (row, column) the lane computes its partial as head_part_pre_a does (int8 dot products with the high-bit plane, per-16 scale, per-block float accumulation in
+        // the order k = 0..3, times d, times 0.5) but with the integer algebra of the row hoisted: the high-bit word of the row is shifted to 32 * hi once per row (not per column),
+        // the term -49 * s of the column is the start value of the integer accumulator (u = 32 * sum(hi x) - 49 s is the same integer as before), and the float of the product
+        // scale * u is formed by a float multiplication of two exactly represented integers (the same correctly rounded value as the conversion of the integer product).
+        // Then one reduce-scatter per group (CP columns x RG rows) replaces 5 butterfly steps per sum: the adds are the butterfly's adds in the butterfly's order
+        // (xor 16, 8, 4, 2, 1), only the operand pairs are formed once for a whole group; float addition is commutative, so every sum has the same bits.
+        const uint sbq = lane >> 2, lhq = lane & 1u;
+        for (uint m = 0u; m < 4u; m++) {
+        float gs[CP];
+        [[unroll]] for (uint q = 0u; q < CP; q++) gs[q] = 0.0;
+        for (uint gi = 0u; gi < CP; gi++) {
+            const uint gbase = GBASE(m) + gi * RG;
+            float p[32];
+            [[unroll]] for (uint u = 0u; u < 32u; u++) p[u] = 0.0;      // padded columns stay 0
+            [[unroll]] for (uint bt = 0u; bt < BN; bt++) {
+                uvec4 qh[RB];
+                uvec2 scw[RB];
+                uint dw[RB];
+                [[unroll]] for (uint i = 0u; i < RB; i++) {
+                    uint row = min(gbase + bt * RB + i, rows - 1u);
+                    pre_row(row, qh[i], scw[i], dw[i]);
+                }
+                // per row, independent of the column
+                float scf[RB * 4u];      // [i][k]: float of the int8 scale of block k
+                float dsb[RB];
+                [[unroll]] for (uint i = 0u; i < RB; i++) {
+                    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                        const uint bi = lhq + 2u * k;
+                        scf[i * 4u + k] = float(bitfieldExtract(int(scw[i][bi >> 2]), int(8u * (bi & 3u)), 8));
+                    }
+                    dsb[i] = unpackHalf2x16(dw[i])[sbq & 1u];
+                }
+                if (RED == 1u) {
+                    // column-major: the 16 shifted high-bit words of a row are made once, then every column runs its 4 blocks
+                    uint hw[RB * 16u];       // [i][k][word]: 32 * (the 2 high bits of the quant) in every byte
+                    [[unroll]] for (uint i = 0u; i < RB; i++)
+                        [[unroll]] for (uint w = 0u; w < 4u; w++) {
+                            hw[i * 16u + 0u * 4u + w] = (qh[i][w] << 5) & 0x60606060u;
+                            hw[i * 16u + 1u * 4u + w] = (qh[i][w] << 3) & 0x60606060u;
+                            hw[i * 16u + 2u * 4u + w] = (qh[i][w] << 1) & 0x60606060u;
+                            hw[i * 16u + 3u * 4u + w] = (qh[i][w] >> 1) & 0x60606060u;
+                        }
+                    [[unroll]] for (uint c = 0u; c < COLS; c++) {
+                        const HeadAct act = head_act(c);   // the lane's slice of column c (6 LDS reads) for the RB rows in flight
+                        int nt[4];
+                        [[unroll]] for (uint k = 0u; k < 4u; k++) nt[k] = -49 * int(act.sxu[k]);
+                        [[unroll]] for (uint i = 0u; i < RB; i++) {
+                            precise float acc = 0.0;
+                            [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                                int u = nt[k];
+                                [[unroll]] for (uint w = 0u; w < 4u; w++) u = dotPacked4x8AccSatEXT(int(hw[i * 16u + k * 4u + w]), int(act.xw[k][w]), u);
+                                precise float v = scf[i * 4u + k] * float(u);
+                                acc = fma(v, uintBitsToFloat(act.dxu[k]), acc);
+                            }
+                            float r = XP == 2u ? float(qh[i].x ^ scw[i].x ^ dw[i]) : (dsb[i] * acc) * 0.5;
+                            p[c * RG + bt * RB + i] = r;
+                        }
+                    }
+                } else {
+                    // block-major (RED = 2): for k, for column, for the RB rows: the RB * COLS accumulators are the only state that lives across blocks
+                    uvec4 dxs[COLS], sxs[COLS];
+                    [[unroll]] for (uint c = 0u; c < COLS; c++) { dxs[c] = head_xs[(c * 32u + lane) * 6u + 4u]; sxs[c] = head_xs[(c * 32u + lane) * 6u + 5u]; }
+                    precise float acc[RB * COLS];
+                    [[unroll]] for (uint e = 0u; e < RB * COLS; e++) acc[e] = 0.0;
+                    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                        uint hk[RB * 4u];
+                        [[unroll]] for (uint i = 0u; i < RB; i++)
+                            [[unroll]] for (uint w = 0u; w < 4u; w++) hk[i * 4u + w] = k == 0u ? ((qh[i][w] << 5) & 0x60606060u) : (k == 1u ? ((qh[i][w] << 3) & 0x60606060u) : (k == 2u ? ((qh[i][w] << 1) & 0x60606060u) : ((qh[i][w] >> 1) & 0x60606060u)));
+                        [[unroll]] for (uint c = 0u; c < COLS; c++) {
+                            const uvec4 xw = head_xs[(c * 32u + lane) * 6u + k];
+                            const int nt = -49 * int(sxs[c][k]);
+                            const float dx = uintBitsToFloat(dxs[c][k]);
+                            [[unroll]] for (uint i = 0u; i < RB; i++) {
+                                int u = nt;
+                                [[unroll]] for (uint w = 0u; w < 4u; w++) u = dotPacked4x8AccSatEXT(int(hk[i * 4u + w]), int(xw[w]), u);
+                                precise float v = scf[i * 4u + k] * float(u);
+                                acc[i * COLS + c] = fma(v, dx, acc[i * COLS + c]);
+                            }
+                        }
+                    }
+                    [[unroll]] for (uint c = 0u; c < COLS; c++)
+                        [[unroll]] for (uint i = 0u; i < RB; i++)
+                            p[c * RG + bt * RB + i] = XP == 2u ? float(qh[i].x ^ scw[i].x ^ dw[i]) : (dsb[i] * acc[i * COLS + c]) * 0.5;
+                }
+            }
+            // reduce-scatter: after the step of distance h the lane holds the sums of the half of the values its bit h selects
+            [[unroll]] for (uint h = 16u; h >= 1u; h >>= 1) {
+                const bool hb = (lane & h) != 0u;
+                [[unroll]] for (uint j = 0u; j < h; j++) {
+                    const float a0 = p[j], a1 = p[j + h];
+                    const float kp = hb ? a1 : a0;
+                    const float sd = hb ? a0 : a1;
+                    p[j] = kp + subgroupShuffleXor(sd, h);
+                }
+            }
+            // group gi of the block is done: lane holds the total of (column lane / RG, row gi * RG + lane % RG); keep it in register gs[gi] (selects: the loop index is dynamic)
+            [[unroll]] for (uint q = 0u; q < CP; q++) gs[q] = (gi == q) ? p[0] : gs[q];
+        }
+        // the 32 rows of the block m of every column, lane = row: row lane = (group lane / RG, rg lane % RG) comes from register gs[group] of lane c * RG + rg
+        [[unroll]] for (uint c = 0u; c < COLS; c++) {
+            float sv = 0.0;
+            [[unroll]] for (uint q = 0u; q < CP; q++) {
+                const float t = subgroupShuffle(gs[q], c * RG + (lane % RG));
+                sv = ((lane / RG) == q) ? t : sv;
+            }
+            [[unroll]] for (uint mm = 0u; mm < 4u; mm++) keep[c * 4u + mm] = (m == mm) ? sv : keep[c * 4u + mm];
+        }
+        }
+    } else {
+        [[unroll]] for (uint m = 0u; m < 4u; m++) {
+            for (uint rr = 0u; rr < 32u; rr += RPW) {
+                uvec4 qh[RPW];
+                uvec2 scw[RPW], b3[RPW];
+                uint dw[RPW];
+                for (uint i = 0u; i < RPW; i++) {
+                    uint row = min(GBASE(m) + rr + i, rows - 1u);
+                    if (XP == 3u) { RoV4 ph = RUE_PTR(RoV4, pc.pre, row * HEAD_PRE_ROW + lane * 16u); qh[i] = ph.v[0]; scw[i] = uvec2(0u); dw[i] = 0u; }
+                    else if (XP == 4u) { qh[i] = uvec4(0u); RoU32x2 ps = RUE_PTR(RoU32x2, pc.pre, row * HEAD_PRE_ROW + 512u + (lane >> 2) * 16u + 8u * ((lane & 3u) >> 1)); scw[i] = ps.v[0]; RoU32 pd = RUE_PTR(RoU32, pc.pre, row * HEAD_PRE_ROW + 640u + (lane >> 3) * 4u); dw[i] = pd.v[0]; }
+                    else if (LD == 1u) {
+                        RoV4 ph = RUE_PTR(RoV4, pc.pre, row * HEAD_PRE_ROW + lane * 16u);
+                        RoU32 pw = RUE_PTR(RoU32, pc.pre, row * HEAD_PRE_ROW + 512u + lane * 4u);
+                        RoU32 pq = RUE_PTR(RoU32, pc.pre, row * HEAD_PRE_ROW + 640u + (lane & 3u) * 4u);
+                        qh[i] = ph.v[0];
+                        uint sw = pw.v[0], dq = pq.v[0];
+                        const uint wi = 4u * (lane >> 2) + 2u * ((lane & 3u) >> 1);
+                        scw[i] = uvec2(subgroupShuffle(sw, wi), subgroupShuffle(sw, wi + 1u));
+                        dw[i] = subgroupShuffle(dq, (lane >> 2) >> 1);
+                    }
+                    else head_load_pre(pc.pre, row, qh[i], scw[i], dw[i]);
+                    if (PB == 3u) { RoU32x2 bp = RUE_PTR(RoU32x2, pc.b3, row * HEAD_B3_ROW + lane * 8u); b3[i] = bp.v[0]; }
+                    else b3[i] = uvec2(0u);
+                }
+                for (uint c = 0u; c < COLS; c++) {
+                    const HeadAct hact = head_act(c);   // the lane's activation slice of column c, read from LDS once for the RPW rows in flight
+                    for (uint i = 0u; i < RPW; i++) {
+                        float s = XP == 2u ? float(qh[i].x ^ scw[i].x ^ dw[i]) : head_wave_sum(head_part_pre_a(qh[i], b3[i], scw[i], dw[i], hact, PB));
+                        if (lane == rr + i) keep[c * 4u + m] = s;
+                    }
+                }
+            }
+        }
+    }
+    if (FUSE == 0u) {
+        for (uint c = 0u; c < COLS; c++) {
+            bool noise; float a; uint pos; uvec2 seed;
+            samp_rec(c, noise, a, pos, seed);
+            float v[8]; uint id[8];
+            [[unroll]] for (uint m = 0u; m < 4u; m++) {
+                uint row = GBASE(m) + lane;
+                float s = keep[c * 4u + m];
+                bool ok = row < rows;
+                if (noise && ok) s = fma(s, a, rue_gumbel(seed, pos, row));
+                v[m] = ok ? head_canon(s) : HEAD_NEG_INF;
+                id[m] = ok ? row : HEAD_NO_ID;
+                v[m + 4u] = HEAD_NEG_INF; id[m + 4u] = HEAD_NO_ID;
+            }
+            float lv = HEAD_NEG_INF; uint li = HEAD_NO_ID;
+            for (uint t = 0u; t < NC; t++) {
+                float gv; uint gid;
+                head_wave_pick(v, id, gv, gid);
+                if (lane == t) { lv = gv; li = gid; }
+            }
+            sl_v[c * 256u + wave * 32u + lane] = lv;
+            sl_i[c * 256u + wave * 32u + lane] = li;
+        }
+        barrier();
+        if (wave == 0u) {
+            for (uint c = 0u; c < COLS; c++) {
+                float v[8]; uint id[8];
+                [[unroll]] for (uint e = 0u; e < 8u; e++) { v[e] = sl_v[c * 256u + e * 32u + lane]; id[e] = sl_i[c * 256u + e * 32u + lane]; }
+                RwU32 oi = RUE_PTR(RwU32, pc.cand_id, ((c * pc.nwg + wg) * NC) * 4u);
+                RwF32 os = RUE_PTR(RwF32, pc.cand_sc, ((c * pc.nwg + wg) * NC) * 4u);
+                for (uint t = 0u; t < NC; t++) {
+                    float gv; uint gid;
+                    head_wave_pick(v, id, gv, gid);
+                    if (lane == t) { oi.v[t] = gid; os.v[t] = gv; }
+                }
+            }
+        }
+        return;
+    }
+
+    // ================================ FUSE = 1 ================================
+    // ---- 1. wave-level survivors: the keys of every column first, then the NCW selection rounds with the COLS columns side by side (independent chains)
+    uint kk[COLS * 4u];
+#ifdef KM_BUILD
+    uint cm[4];      // the counts of the 4 rows of this lane (penalties on)
+    [[unroll]] for (uint m = 0u; m < 4u; m++) {
+        uint row = GBASE(m) + lane;
+        cm[m] = 0u;
+        if (row < rows && kpen_on(0u)) { RoU32 cp = RUE_PTR(RoU32, pc.counts, row * 4u); cm[m] = cp.v[0]; }
+    }
+#endif
+    [[unroll]] for (uint c = 0u; c < COLS; c++) {
+        bool noise; float a; uint pos; uvec2 seed;
+        samp_rec(c, noise, a, pos, seed);
+#ifdef KM_BUILD
+        const KRec kr = krec_load(pc.samp, c, pc.samp_stride);
+#endif
+        [[unroll]] for (uint m = 0u; m < 4u; m++) {
+            uint lid = GBASE(m) + lane - wg * 1024u;
+            uint row = wg * 1024u + lid;
+            float s = keep[c * 4u + m];
+            bool ok = row < rows;
+            if (noise && ok) s = fma(s, a, rue_gumbel(seed, pos, row));
+#ifdef KM_BUILD
+            if (ok) {
+                if ((kr.flags & 2u) != 0u) s = rue_pen_approx(s, cm[m], kr.rep, kr.inv_rep, kr.freq, kr.pres);
+                s = head_canon(s);
+                RwF32 sqp = RUE_PTR(RwF32, pc.sq, (uint64_t(c) * pc.nwg * 1024u + row) * 4u);
+                sqp.v[0] = s;
+            }
+#endif
+            kk[c * 4u + m] = ok ? ((okey(head_canon(s)) & 0xFFFFFC00u) | (1023u - lid)) : 0u;
+        }
+    }
+    uint lkv[COLS];
+    [[unroll]] for (uint c = 0u; c < COLS; c++) lkv[c] = 0u;
+    if (XP != 1u) {
+        for (uint t = 0u; t < NCW; t++) {
+            [[unroll]] for (uint c = 0u; c < COLS; c++) {
+                uint gk = subgroupMax(max(max(kk[c * 4u], kk[c * 4u + 1u]), max(kk[c * 4u + 2u], kk[c * 4u + 3u])));
+                if (lane == t) lkv[c] = gk;
+                [[unroll]] for (uint m = 0u; m < 4u; m++) if (kk[c * 4u + m] == gk) kk[c * 4u + m] = 0u;
+            }
+        }
+    } else {
+        [[unroll]] for (uint c = 0u; c < COLS; c++) lkv[c] = max(max(kk[c * 4u], kk[c * 4u + 1u]), max(kk[c * 4u + 2u], kk[c * 4u + 3u]));
+    }
+    [[unroll]] for (uint c = 0u; c < COLS; c++) {
+        if (lane < NCW) sk[(c * 8u + wave) * NCW + lane] = lkv[c];
+        if (lane == NCW - 1u) sbw[c * 8u + wave] = lkv[c];
+    }
+    barrier();
+    // ---- 2. workgroup candidates
+    if (wave < COLS) {      // wave c merges the survivors of column c (COLS <= 8 = the number of waves)
+        {
+            const uint c = wave;
+            uint k[8];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) k[e] = (e * 32u + lane < 8u * NCW) ? sk[c * 8u * NCW + e * 32u + lane] : 0u;
+            uint ckey = 0u, gk_last = 0u;
+            if (XP != 1u) {
+                for (uint t = 0u; t < NC; t++) {
+                    uint gk = subgroupMax(max(max(max(k[0], k[1]), max(k[2], k[3])), max(max(k[4], k[5]), max(k[6], k[7]))));
+                    if (lane == t) ckey = gk;
+                    gk_last = gk;
+                    [[unroll]] for (uint e = 0u; e < 8u; e++) if (k[e] == gk) k[e] = 0u;
+                }
+            }
+            uint bw = lane < 8u ? sbw[c * 8u + lane] : 0u;
+            uint B = max(gk_last, subgroupMax(bw));
+            if (lane < NC) ck[c * 32u + lane] = ckey;
+            if (lane == 0u) cbound[c] = B;
+        }
+    }
+    barrier();
+    // ---- 3. exact rescoring of the candidates: wave w takes t = w, w + 8, ...; software pipeline: the rows of the next PFD columns are in flight while a column is computed
+    const uint PFD = 3u;
+    CandRow ring[PFD * 4u];
+    [[unroll]] for (uint c = 0u; c < PFD; c++) if (c < COLS) load_cands(c, wg, wave, ring, c * 4u);
+    [[unroll]] for (uint c = 0u; c < COLS; c++) {
+        bool noise; float a; uint pos; uvec2 seed;
+        samp_rec(c, noise, a, pos, seed);
+#ifdef KM_BUILD
+        const KRec krc = krec_load(pc.samp, c, pc.samp_stride);
+#endif
+        const uint rb = (c % PFD) * 4u;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            if (j * 8u < NC) {
+                uint t = wave + 8u * j;
+                float z = XP == 5u ? 0.0 : head_wave_sum(head_part_exact(ring[rb + j].qh, ring[rb + j].qa, ring[rb + j].qb, ring[rb + j].scw, ring[rb + j].dw, c));
+                float q = z;
+                if (noise && ring[rb + j].rowc != HEAD_NO_ID) q = fma(z, a, rue_gumbel(seed, pos, ring[rb + j].rowc));
+#ifdef KM_BUILD
+                if (ring[rb + j].cnt != 0u) q = rue_pen_exact(z, ring[rb + j].cnt, krc.rep, krc.inv_rep, krc.freq, krc.pres);
+#endif
+                q = ring[rb + j].rowc != HEAD_NO_ID ? head_canon(q) : HEAD_NEG_INF;
+                if (lane == 0u && t < NC) rq[c * 32u + t] = q;
+            }
+        }
+        if (c + PFD < COLS) load_cands(c + PFD, wg, wave, ring, rb);
+    }
+    barrier();
+    // ---- 4. the workgroup's best exact value, tau
+    if (wave < COLS) {
+        {
+            const uint c = wave;
+            float v = HEAD_NEG_INF; uint id = HEAD_NO_ID;
+            if (lane < NC) {
+                v = rq[c * 32u + lane];
+                uint key = ck[c * 32u + lane];
+                id = key != 0u ? wg * 1024u + (1023u - (key & 1023u)) : HEAD_NO_ID;
+                if (v == HEAD_NEG_INF) id = HEAD_NO_ID;
+            }
+            float gv = subgroupMax(v);
+            uint gid = subgroupMin(v == gv ? id : HEAD_NO_ID);
+            if (gv == HEAD_NEG_INF) gid = HEAD_NO_ID;
+#ifdef KM_BUILD
+            if (lane < NC) {
+                // the workgroup's candidates sorted by (exact penalised value desc, id asc): wl[(c * nwg + wg) * NC + rank] = (id, value bits)
+                uint rank = 0u;
+                for (uint u = 0u; u < NC; u++) {
+                    float vu = rq[c * 32u + u];
+                    uint ku = ck[c * 32u + u];
+                    uint idu = ku != 0u ? wg * 1024u + (1023u - (ku & 1023u)) : HEAD_NO_ID;
+                    if (vu == HEAD_NEG_INF) idu = HEAD_NO_ID;
+                    if (vu > v || (vu == v && (idu < id || (idu == id && u < lane)))) rank++;
+                }
+                RwU32 wlp = RUE_PTR(RwU32, pc.wl, (uint64_t((c * pc.nwg + wg) * NC + rank)) * 8u);
+                wlp.v[0] = id; wlp.v[1] = floatBitsToUint(v);
+            }
+#endif
+            if (lane == 0u) {
+                uint B = cbound[c];
+                float tau = B == 0u ? HEAD_NEG_INF : unokey((B & 0xFFFFFC00u) | 0x3FFu);
+                CoU32 wt = RUE_PTR(CoU32, pc.cand_id, ((c * pc.nwg + wg) * 2u) * 4u);
+                wt.v[0] = gid; wt.v[1] = floatBitsToUint(gv);
+                CoF32 tp = RUE_PTR(CoF32, pc.cand_sc, (c * pc.nwg + wg) * 4u);
+                tp.v[0] = tau;
+            }
+        }
+    }
+    // ---- 5. the last workgroup finishes the guard
+    memoryBarrierBuffer();
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        CoU32 ct = CoU32(pc.ctrl);
+        uint old = atomicAdd(ct.v[0], 1u);
+        sh_last = (old + 1u == gl_NumWorkGroups.x) ? 1u : 0u;
+    }
+    barrier();
+    if (sh_last == 0u) return;
+    memoryBarrierBuffer();
+    const uint nwg = pc.nwg;
+#ifdef KM_BUILD
+    {
+        // ---- the last workgroup, K-list form: three phases (the pool of the threshold refinement is built by ALL the threads of the workgroup)
+        //   1. wave c: L_A of column c = the Kp-th largest of the workgroup winners (-inf when there are fewer)
+        //   2. every thread: the KD best entries of every workgroup list of every column; those >= L_A go to the pool of their column (LDS, 256 slots per column)
+        //   3. wave c: Lk = the Kp-th largest pool value (the Kp-th largest exact value among the candidates of the column: still a lower bound of the Kp-th best value of the
+        //      vocabulary, and much closer to it than L_A: the true top entries cluster in a few workgroups, related tokens have neighbouring ids; with more than 256 pool entries
+        //      L_A stays), ||x'||, the unsafe workgroups and their list, kthr[c] = {Lk, ||x'||}
+        if (wave < COLS) {
+            const uint c = wave;
+            const KRec kr0 = krec_load(pc.samp, c, pc.samp_stride);
+            float v[8]; uint id[8];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                uint g = lane + 32u * e;
+                v[e] = HEAD_NEG_INF; id[e] = HEAD_NO_ID;
+                if (g < nwg) {
+                    CoU32 wt = RUE_PTR(CoU32, pc.cand_id, ((c * nwg + g) * 2u) * 4u);
+                    uint wid = wt.v[0];
+                    float wv = uintBitsToFloat(wt.v[1]);
+                    v[e] = wid != HEAD_NO_ID ? wv : HEAD_NEG_INF;
+                    id[e] = wid;
+                }
+            }
+            float gv; uint gid;
+            head_wave_pick(v, id, gv, gid);
+            for (uint t = 1u; t < kr0.Kp; t++) head_wave_pick(v, id, gv, gid);
+            if (lane == 0u) { kla[c] = gv; kpool_n[c] = 0u; }
+        }
+        barrier();
+        {
+            const uint KD = NC < 8u ? NC : 8u;
+            const uint nent = nwg * KD;
+            const uint total = COLS * nent;
+            for (uint k0 = 0u; k0 < total; k0 += 256u * 8u) {
+                float evs[8]; uint cc[8];
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    const uint i = k0 + gl_LocalInvocationID.x + 256u * j;
+                    evs[j] = HEAD_NEG_INF; cc[j] = 0u;
+                    if (i < total) {
+                        const uint col = i / nent, r = i - col * nent;
+                        CoU32x2 ep = RUE_PTR(CoU32x2, pc.wl, ((uint64_t(col) * pc.nwg + uint64_t(r / KD)) * NC + uint64_t(r % KD)) * 8u);
+                        const uvec2 en = ep.v[0];
+                        if (en.x != HEAD_NO_ID) evs[j] = uintBitsToFloat(en.y);
+                        cc[j] = col;
+                    }
+                }
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    const float la = kla[cc[j]];
+                    if (evs[j] != HEAD_NEG_INF && la != HEAD_NEG_INF && evs[j] >= la) {
+                        const uint sl = atomicAdd(kpool_n[cc[j]], 1u);
+                        if (sl < 256u) KPOOL(cc[j], sl) = floatBitsToUint(evs[j]);
+                    }
+                }
+            }
+        }
+        barrier();
+        if (wave < COLS) {
+            const uint c = wave;
+            const KRec kr = krec_load(pc.samp, c, pc.samp_stride);
+            float gv = kla[c];
+            const uint np = kpool_n[c];
+            if (gv != HEAD_NEG_INF && np <= 256u && np >= kr.Kp && kr.Kp >= 1u) {
+                float pv[8];
+                [[unroll]] for (uint e = 0u; e < 8u; e++) { const uint idx = lane + 32u * e; pv[e] = idx < np ? uintBitsToFloat(KPOOL(c, idx)) : HEAD_NEG_INF; }
+                float lk = HEAD_NEG_INF;
+                for (uint t = 0u; t < kr.Kp; t++) {
+                    const float m = max(max(max(pv[0], pv[1]), max(pv[2], pv[3])), max(max(pv[4], pv[5]), max(pv[6], pv[7])));
+                    const float g = subgroupMax(m);
+                    const uint lo = findLSB(subgroupBallot(m == g).x);
+                    if (lane == lo) {
+                        bool done = false;
+                        [[unroll]] for (uint e = 0u; e < 8u; e++) if (!done && pv[e] == g) { pv[e] = HEAD_NEG_INF; done = true; }
+                    }
+                    lk = g;
+                }
+                gv = lk;
+            }
+            // ||x'||
+            float t2[2];
+            [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                uint b = lane + 32u * h;
+                RoU32 qp = RUE_PTR(RoU32, pc.xq, c * 2048u + b * 32u);
+                RoF32 dp = RUE_PTR(RoF32, pc.xd, c * 256u + b * 4u);
+                int sq = 0;
+                [[unroll]] for (uint i = 0u; i < 8u; i++) { uint w = qp.v[i]; sq = dotPacked4x8AccSatEXT(int(w), int(w), sq); }
+                float d = dp.v[0];
+                precise float t = float(sq) * d;
+                precise float tt = t * d;
+                t2[h] = tt;
+            }
+            precise float part = t2[0] + t2[1];
+            precise float tot = head_wave_sum(part);
+            precise float xn = sqrt(tot);
+            uint total = 0u;
+            [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                uint g = lane + 32u * e;
+                bool unsafe = false;
+                if (g < nwg) {
+                    CoF32 tp = RUE_PTR(CoF32, pc.cand_sc, (c * nwg + g) * 4u);
+                    float tau = tp.v[0];
+                    RoF32 kp = RUE_PTR(RoF32, pc.kappa, g * 4u);
+                    precise float ka = kp.v[0] * kr.lip;
+                    precise float th0 = fma(ka, xn, tau);
+                    precise float th = th0 + 0.002;      // margin: rounding of the penalised approximations (|values| < 1e3)
+                    unsafe = !isinf(tau) && !isnan(tau) && (th >= gv);
+                    CoU32 uf = RUE_PTR(CoU32, pc.uflag, (c * nwg + g) * 4u);
+                    uf.v[0] = unsafe ? 1u : 0u;
+                }
+                uvec4 bal = subgroupBallot(unsafe);
+                uint prefix = bitCount(bal.x & ((1u << lane) - 1u));
+                if (unsafe) {
+                    CoU32 pl = RUE_PTR(CoU32, pc.pairs, (c * nwg + total + prefix) * 4u);
+                    pl.v[0] = (c << 16) | g;
+                }
+                total += bitCount(bal.x);
+            }
+            if (lane == 0u) {
+                CoU32 cn = RUE_PTR(CoU32, pc.cnt, c * 4u);
+                cn.v[0] = total;
+                RwF32 kt = RUE_PTR(RwF32, pc.kthr, c * 16u);
+                kt.v[0] = gv; kt.v[1] = xn;
+            }
+        }
+    }
+#else
+    if (wave < COLS) {
+        const uint c = wave;
+        bool noise; float a; uint pos; uvec2 seed;
+        samp_rec(c, noise, a, pos, seed);
+        // L*
+        float v[8]; uint id[8];
+        [[unroll]] for (uint e = 0u; e < 8u; e++) {
+            uint g = lane + 32u * e;
+            v[e] = HEAD_NEG_INF; id[e] = HEAD_NO_ID;
+            if (g < nwg) {
+                CoU32 wt = RUE_PTR(CoU32, pc.cand_id, ((c * nwg + g) * 2u) * 4u);
+                uint wid = wt.v[0];
+                float wv = uintBitsToFloat(wt.v[1]);
+                v[e] = wid != HEAD_NO_ID ? wv : HEAD_NEG_INF;
+                id[e] = wid;
+            }
+        }
+        float gv; uint gid;
+        head_wave_pick(v, id, gv, gid);
+        // ||x'||
+        float t2[2];
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            uint b = lane + 32u * h;
+            RoU32 qp = RUE_PTR(RoU32, pc.xq, c * 2048u + b * 32u);
+            RoF32 dp = RUE_PTR(RoF32, pc.xd, c * 256u + b * 4u);
+            int sq = 0;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) { uint w = qp.v[i]; sq = dotPacked4x8AccSatEXT(int(w), int(w), sq); }
+            float d = dp.v[0];
+            precise float t = float(sq) * d;
+            precise float tt = t * d;
+            t2[h] = tt;
+        }
+        precise float part = t2[0] + t2[1];
+        precise float tot = head_wave_sum(part);
+        precise float xn = sqrt(tot);
+        // unsafe flags and the compacted list
+        uint total = 0u;
+        [[unroll]] for (uint e = 0u; e < 8u; e++) {
+            uint g = lane + 32u * e;
+            bool unsafe = false;
+            if (g < nwg) {
+                CoF32 tp = RUE_PTR(CoF32, pc.cand_sc, (c * nwg + g) * 4u);
+                float tau = tp.v[0];
+                RoF32 kp = RUE_PTR(RoF32, pc.kappa, g * 4u);
+                precise float ka = noise ? kp.v[0] * a : kp.v[0];
+                precise float th = fma(ka, xn, tau);
+                unsafe = !isinf(tau) && !isnan(tau) && (th >= gv);
+                CoU32 uf = RUE_PTR(CoU32, pc.uflag, (c * nwg + g) * 4u);
+                uf.v[0] = unsafe ? 1u : 0u;
+            }
+            uvec4 bal = subgroupBallot(unsafe);
+            uint prefix = bitCount(bal.x & ((1u << lane) - 1u));
+            if (unsafe) {
+                CoU32 pl = RUE_PTR(CoU32, pc.pairs, (c * nwg + total + prefix) * 4u);
+                pl.v[0] = (c << 16) | g;
+            }
+            total += bitCount(bal.x);
+        }
+        if (lane == 0u) {
+            CoU32 cn = RUE_PTR(CoU32, pc.cnt, c * 4u);
+            cn.v[0] = total;
+            if (total == 0u) {
+                RwU32 rp = RUE_PTR(RwU32, pc.result, c * 192u);
+                rp.v[0] = gid; rp.v[1] = floatBitsToUint(gv); rp.v[2] = 0u; rp.v[3] = 0u;
+            }
+        }
+    }
+#endif
+    if (gl_LocalInvocationID.x == 0u) { CoU32 ct = CoU32(pc.ctrl); ct.v[0] = 0u; }
+}

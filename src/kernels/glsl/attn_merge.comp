@@ -1,0 +1,61 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+
+// attn_merge: combine the chunk partials of every (column, head) IN CHUNK ORDER, divide by the softmax sum, multiply by sigmoid(gate)
+// and write the act32 input of attn_output (docs/DESIGN.md 5.3 Q5; MODEL.md 4.7: attn_pregate, gate_sigmoid, attn_gated).
+//   M = max_i m_i;  w_i = exp(m_i - M);  L = sum w_i l_i;  o = (sum w_i o_i) / L;  u = o * sigmoid(gate)
+// Dense: the chunks 0 .. p/64 of the row; sparse: chunks 0..31 plus the tail chunk 32 when (p+1) mod 4 != 0.
+// Grid: x = head (16), y = column; 256 threads = one head's 256 dims; wave w = act32 block w of the head (flat block c*128 + h*8 + w).
+layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint SPARSE = 0;
+
+layout(push_constant, std430) uniform PC {
+    RoF32 part;      // [COLS][16][33][260]
+    RoF32 qraw;      // [COLS][16][512]: gate at +256
+    uint64_t oq, od, os_;
+    RwF32 opre;      // [COLS][4096] attn_pregate (0 = skip)
+    RwF32 ogated;    // [COLS][4096] attn_gated   (0 = skip)
+    uint pos0;
+    uint pad0;
+} pc;
+
+void main() {
+    const uint d = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.x, c = gl_WorkGroupID.y;
+    const uint p = pc.pos0 + c;
+    uint nch;
+    if (SPARSE != 0u) nch = 32u + (((p + 1u) & 3u) != 0u ? 1u : 0u);
+    else nch = (p >> 6) + 1u;
+    RoF32 base = RUE_PTR(RoF32, pc.part, (c * 16u + h) * 33u * 260u * 4u);
+    // all 33 chunk slots exist in the buffer: read them all up front (independent loads, one latency) and ignore the unused ones
+    float mm[33], ll[33], oo[33];
+    for (uint i = 0; i < 33u; i++) {
+        mm[i] = base.v[i * 260u + 256u];
+        ll[i] = base.v[i * 260u + 257u];
+        oo[i] = base.v[i * 260u + d];
+    }
+    float M = mm[0];
+    for (uint i = 1; i < 33u; i++) if (i < nch) M = max(M, mm[i]);
+    precise float L = 0.0;
+    precise float o = 0.0;
+    for (uint i = 0; i < 33u; i++) {
+        if (i < nch) {
+            precise float w = exp(mm[i] - M);
+            L = fma(w, ll[i], L);
+            o = fma(w, oo[i], o);
+        }
+    }
+    precise float ov = o / L;
+    float gate = pc.qraw.v[(c * 16u + h) * 512u + 256u + d];
+    precise float u = ov * (1.0 / (1.0 + exp(-gate)));
+    if (uint64_t(pc.opre) != 0ul) pc.opre.v[c * 4096u + h * 256u + d] = ov;
+    if (uint64_t(pc.ogated) != 0ul) pc.ogated.v[c * 4096u + h * 256u + d] = u;
+    Act32Out ao = act32_block(u);
+    act32_store(ao, pc.oq, pc.od, pc.os_, c * 128u + h * 8u + (d >> 5));
+}

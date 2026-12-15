@@ -1,0 +1,203 @@
+#version 460
+// pf_mm_f.comp: FLOAT-class GEMM of prompt reading (BF16 / F32 weights x float activations): router, attn k / v, indexer q / k, ssm beta_alpha,
+// ple_key / ple_value.   Y[t][i] = sum_k W[i][k] * x[t][k], x float [T][K], Y float [T][ldy].
+//
+// f16 matrix cores (VK_KHR_cooperative_matrix f16 x f16 -> f32, 16x16x16): activations are split in two f16 pieces  x = hi + lo
+// (hi = f16(x), lo = f16(x - hi), exact to 22 bits), weights are converted to f16 exactly (BF16 / F32-holding-BF16 values times 2^8,
+// every value with 2^-22 <= |w| <= 255 is exact; the tile scale 2^8 is removed from the accumulator at the end), two products
+// into ONE f32 accumulator: acc = hi * W + lo * W.  Result = the f32 dot product to within the f32 accumulation order.
+// Several matrices that read the same activations run in one dispatch (up to 4; row tiles are numbered consecutively over the matrices).
+//
+// Tile: PF_BT tokens x PF_BW rows x 32 k, double-buffered LDS, register prefetch (as pf_mm.comp). PF_WM x PF_WN waves of PF_WAVE lanes.
+// rue:variant pf_mm_f_cfg0 PF_BT=128 PF_BW=64 PF_WM=2 PF_WN=2 PF_WAVE=64
+// rue:variant pf_mm_f_cfg1 PF_BT=64 PF_BW=64 PF_WM=2 PF_WN=2 PF_WAVE=64
+// rue:variant pf_mm_f_cfg2 PF_BT=128 PF_BW=128 PF_WM=2 PF_WN=2 PF_WAVE=64
+// rue:variant pf_mm_f_cfg3 PF_BT=64 PF_BW=128 PF_WM=2 PF_WN=2 PF_WAVE=64
+// rue:variant pf_mm_f_cfg4 PF_BT=128 PF_BW=64 PF_WM=2 PF_WN=4 PF_WAVE=32
+// rue:variant pf_mm_f_cfg5 PF_BT=64 PF_BW=64 PF_WM=2 PF_WN=4 PF_WAVE=32
+// rue:variant pf_mm_f_cfg6 PF_BT=32 PF_BW=64 PF_WM=2 PF_WN=2 PF_WAVE=64
+// rue:variant pf_mm_f_cfg7 PF_BT=64 PF_BW=32 PF_WM=2 PF_WN=2 PF_WAVE=64
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+
+#ifndef PF_BT
+#define PF_BT 128
+#endif
+#ifndef PF_BW
+#define PF_BW 64
+#endif
+#ifndef PF_WM
+#define PF_WM 2
+#endif
+#ifndef PF_WN
+#define PF_WN 2
+#endif
+#ifndef PF_WAVE
+#define PF_WAVE 64
+#endif
+
+const uint NT = uint(PF_WM * PF_WN * PF_WAVE);
+const uint TMW = uint(PF_BT / (PF_WM * 16));
+const uint TNW = uint(PF_BW / (PF_WN * 16));
+const uint PER = uint(PF_WAVE / 16);
+const uint ELEMS = uint(256 / PF_WAVE);
+const uint RS = 20u;                       // uints per LDS row: 32 halves + 8 halves pad
+const uint ASZ = uint(PF_BT) * RS, WSZ = uint(PF_BW) * RS;
+const float WSCALE = 256.0, WUNSCALE = 1.0 / 256.0;
+
+layout(local_size_x = PF_WM * PF_WN * PF_WAVE) in;
+
+struct Mat { uint64_t w; uint64_t y; uint rows; uint type; uint ldy; uint tile0; };   // type 0 BF16, 1 F32; tile0 = first row tile of the matrix
+layout(push_constant, std430) uniform PC {
+    uint64_t x;       // float [T][K]
+    Mat m[4];
+    uint K, T, nmat, ntiles;     // ntiles = total row tiles
+} pc;
+
+shared uint sh_hi[2u * ASZ];
+shared uint sh_lo[2u * ASZ];
+shared uint sh_w[2u * WSZ];
+
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MF coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// activations: BT tokens x 32 floats per step = BT * 8 float4; thread unit = (token, float4 index)
+const uint XU = uint(PF_BT * 8) / NT;     // float4 per thread (>= 1 required)
+vec4 rx[XU];
+// weights: BW rows x 32 k; unit = (row, 8 k); BF16: one uvec4; F32: two uvec4
+const uint WU = (uint(PF_BW * 4) + NT - 1u) / NT;
+uvec4 rw0[WU], rw1[WU];
+
+void x_load(uint ks, uint t0) {
+    [[unroll]] for (uint u = 0u; u < XU; u++) {
+        uint unit = gl_LocalInvocationIndex + u * NT;
+        uint tok = unit >> 3, q = unit & 7u;
+        uint t = min(t0 + tok, pc.T - 1u);
+        rx[u] = RUE_PTR(RoF4, pc.x, (t * pc.K + ks * 32u + q * 4u) * 4u).v[0];
+    }
+}
+void x_store(uint buf) {
+    [[unroll]] for (uint u = 0u; u < XU; u++) {
+        uint unit = gl_LocalInvocationIndex + u * NT;
+        uint tok = unit >> 3, q = unit & 7u;
+        vec4 v = rx[u];
+        vec2 h01 = unpackHalf2x16(packHalf2x16(v.xy)), h23 = unpackHalf2x16(packHalf2x16(v.zw));
+        uint hi0 = packHalf2x16(v.xy), hi1 = packHalf2x16(v.zw);
+        uint lo0 = packHalf2x16(v.xy - h01), lo1 = packHalf2x16(v.zw - h23);
+        uint at = buf * ASZ + tok * RS + q * 2u;
+        sh_hi[at] = hi0; sh_hi[at + 1u] = hi1;
+        sh_lo[at] = lo0; sh_lo[at + 1u] = lo1;
+    }
+}
+
+// matrix lookup of a row tile: returns the matrix index
+uint mat_of(uint tile) {
+    uint m = 0u;
+    [[unroll]] for (uint i = 1u; i < 4u; i++) if (i < pc.nmat && tile >= pc.m[i].tile0) m = i;
+    return m;
+}
+
+void w_load(uint ks, uint tile, uint mi) {
+    [[unroll]] for (uint u = 0u; u < WU; u++) {
+        uint unit = gl_LocalInvocationIndex + u * NT;
+        if (unit < uint(PF_BW * 4)) {
+            uint row = unit >> 2, q = unit & 3u;
+            uint gr = min((tile - pc.m[mi].tile0) * uint(PF_BW) + row, pc.m[mi].rows - 1u);
+            if (pc.m[mi].type == 0u) {
+                rw0[u] = RUE_PTR(RoV4, pc.m[mi].w, (gr * pc.K + ks * 32u + q * 8u) * 2u).v[0];
+                rw1[u] = uvec4(0u);
+            } else {
+                RoV4 p = RUE_PTR(RoV4, pc.m[mi].w, (gr * pc.K + ks * 32u + q * 8u) * 4u);
+                rw0[u] = p.v[0]; rw1[u] = p.v[1];
+            }
+        }
+    }
+}
+void w_store(uint buf, uint mi) {
+    [[unroll]] for (uint u = 0u; u < WU; u++) {
+        uint unit = gl_LocalInvocationIndex + u * NT;
+        if (unit < uint(PF_BW * 4)) {
+            uint row = unit >> 2, q = unit & 3u;
+            uvec4 o;
+            if (pc.m[mi].type == 0u) {   // BF16: bits << 16 (low half of a word: element 2j, high half: element 2j+1)
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    float a = uintBitsToFloat(rw0[u][j] << 16) * WSCALE, b = uintBitsToFloat(rw0[u][j] & 0xFFFF0000u) * WSCALE;
+                    o[j] = packHalf2x16(vec2(a, b));
+                }
+            } else {
+                [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                    o[j] = packHalf2x16(vec2(uintBitsToFloat(rw0[u][2u * j]), uintBitsToFloat(rw0[u][2u * j + 1u])) * WSCALE);
+                    o[2u + j] = packHalf2x16(vec2(uintBitsToFloat(rw1[u][2u * j]), uintBitsToFloat(rw1[u][2u * j + 1u])) * WSCALE);
+                }
+            }
+            uint at = buf * WSZ + row * RS + q * 4u;
+            sh_w[at] = o.x; sh_w[at + 1u] = o.y; sh_w[at + 2u] = o.z; sh_w[at + 3u] = o.w;
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint wid = gl_SubgroupID, wm = wid / uint(PF_WN), wn = wid % uint(PF_WN);
+    const uint lane = gl_SubgroupInvocationID, lane16 = lane & 15u, hl = lane >> 4;
+    const uint tile = gl_WorkGroupID.x, t0 = gl_WorkGroupID.y * uint(PF_BT);
+    const uint mi = mat_of(tile);
+    const uint rt = tile - pc.m[mi].tile0;
+    const uint nsteps = pc.K >> 5;
+
+    // The matrix unit adds its 16-term dot products into the accumulator with truncation (measured: integer sums are off by 1-2 ulp), so the bias grows with
+    // the number of accumulations into one big accumulator. `acc` therefore only collects FLUSH steps (128 k) and is added to the total `tot` with an exact f32 add.
+    MF acc[TMW * TNW], tot[TMW * TNW];
+    [[unroll]] for (uint x = 0u; x < TMW * TNW; x++) { acc[x] = MF(0.0); tot[x] = MF(0.0); }
+
+    x_load(0u, t0);
+    w_load(0u, tile, mi);
+    x_store(0u);
+    w_store(0u, mi);
+    barrier();
+    for (uint s = 0u; s < nsteps; s++) {
+        const uint buf = s & 1u;
+        if (s + 1u < nsteps) {
+            x_load(s + 1u, t0);
+            w_load(s + 1u, tile, mi);
+        }
+        [[unroll]] for (uint kk = 0u; kk < 2u; kk++) {
+            MA fh[TMW], fl[TMW];
+            MB fb[TNW];
+            [[unroll]] for (uint tm = 0u; tm < TMW; tm++) {
+                coopMatLoad(fh[tm], sh_hi, buf * ASZ + (wm * TMW * 16u + tm * 16u) * RS + kk * 8u, RS, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(fl[tm], sh_lo, buf * ASZ + (wm * TMW * 16u + tm * 16u) * RS + kk * 8u, RS, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint tn = 0u; tn < TNW; tn++)
+                coopMatLoad(fb[tn], sh_w, buf * WSZ + (wn * TNW * 16u + tn * 16u) * RS + kk * 8u, RS, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint tm = 0u; tm < TMW; tm++)
+                [[unroll]] for (uint tn = 0u; tn < TNW; tn++) {
+                    acc[tm * TNW + tn] = coopMatMulAdd(fh[tm], fb[tn], acc[tm * TNW + tn]);
+                    acc[tm * TNW + tn] = coopMatMulAdd(fl[tm], fb[tn], acc[tm * TNW + tn]);
+                }
+        }
+        if ((s & 3u) == 3u || s + 1u == nsteps) {
+            [[unroll]] for (uint x = 0u; x < TMW * TNW; x++) { tot[x] = tot[x] + acc[x]; acc[x] = MF(0.0); }
+        }
+        if (s + 1u < nsteps) {
+            x_store(buf ^ 1u);
+            w_store(buf ^ 1u, mi);
+        }
+        barrier();
+    }
+    const uint64_t yb = pc.m[mi].y;
+    [[unroll]] for (uint tm = 0u; tm < TMW; tm++)
+        [[unroll]] for (uint tn = 0u; tn < TNW; tn++) {
+            const uint i = rt * uint(PF_BW) + wn * TNW * 16u + tn * 16u + lane16;
+            [[unroll]] for (uint e = 0u; e < ELEMS; e++) {
+                const uint t = t0 + wm * TMW * 16u + tm * 16u + e * PER + hl;
+                if (t < pc.T && i < pc.m[mi].rows) RUE_PTR(RwF32, yb, (t * pc.m[mi].ldy + i) * 4u).v[0] = tot[tm * TNW + tn][e] * WUNSCALE;
+            }
+        }
+}

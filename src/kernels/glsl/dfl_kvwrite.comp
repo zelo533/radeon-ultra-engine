@@ -1,0 +1,62 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+#include "dfl_common.glsl"
+// dfl_kvwrite: the second half of the drafter's inject. For one injected row j (grid x) and one layer l (grid y) the raw projections
+//   k = wk_l g, v = wv_l g  (2 kv heads of 128, from mv_k) become the ring cells of position pos0 + j:
+//     K = RoPE( rms_128(k_head) * k_norm_l ) at the row's absolute position, rounded to f16 (the F16 cache of llama.cpp)
+//     V = v rounded to f16 (no norm, no rope)
+//   written to ring slot (pos mod 2048) of the layer: kring/vring [layer][2048 slots][2 heads][128] f16.
+// One workgroup = 64 threads = 2 waves (wave = kv head); a lane owns the 4 values d = lane + 32 m of its head (the RoPE pairs (i, i+64) are in one lane).
+// pos0 comes from the control block (word PASS of `inj_pos0[4]`), so the recorded command buffer never changes.
+// spec 1: PASS (which pos0 word of the control block this pass uses).
+layout(local_size_x = 64) in;
+layout(constant_id = 1) const uint PASS = 0;
+layout(push_constant, std430) uniform PC {
+    RoF32 kraw;      // [layer][8 rows][kstride floats]: the first 256 values of a row are the 2 heads
+    RoF32 vraw;
+    RoF32 kgamma;    // [layer][128]
+    RwU16 kring;     // [layer][2048][2][128] f16
+    RwU16 vring;
+    RoU32 ctl;
+    uint kstride;    // floats per row of kraw / vraw
+    uint layer_rows; // rows per layer in kraw / vraw (8)
+    uint ring_layer; // f16 elements per layer in the rings (2048 * 256)
+    uint pad;
+} pc;
+
+uint16_t f16bits(float x) { return float16BitsToUint16(float16_t(x)); }
+
+void main() {
+    const uint j = gl_WorkGroupID.x, l = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID, g = gl_SubgroupID;
+    const uint pos = pc.ctl.v[PASS] + j;
+    const uint slot = pos & 2047u;
+    const uint src = (l * pc.layer_rows + j) * pc.kstride + g * 128u;
+    float k[4], v[4];
+    float ss = 0.0;
+    [[unroll]] for (uint m = 0u; m < 4u; m++) {
+        k[m] = pc.kraw.v[src + lane + 32u * m];
+        v[m] = pc.vraw.v[src + lane + 32u * m];
+        ss = fma(k[m], k[m], ss);
+    }
+    ss = subgroupAdd(ss);
+    const float scale = 1.0 / sqrt(ss * (1.0 / 128.0) + 1e-6);
+    float e[4];
+    [[unroll]] for (uint m = 0u; m < 4u; m++) e[m] = (k[m] * scale) * pc.kgamma.v[l * 128u + lane + 32u * m];
+    float c0, s0, c1, s1;
+    dfl_rope_cs(pos, lane, c0, s0);
+    dfl_rope_cs(pos, lane + 32u, c1, s1);
+    const float o0 = e[0] * c0 - e[2] * s0, o2 = e[0] * s0 + e[2] * c0;
+    const float o1 = e[1] * c1 - e[3] * s1, o3 = e[1] * s1 + e[3] * c1;
+    const uint dst = l * pc.ring_layer + slot * 256u + g * 128u;
+    pc.kring.v[dst + lane] = f16bits(o0);
+    pc.kring.v[dst + lane + 32u] = f16bits(o1);
+    pc.kring.v[dst + lane + 64u] = f16bits(o2);
+    pc.kring.v[dst + lane + 96u] = f16bits(o3);
+    [[unroll]] for (uint m = 0u; m < 4u; m++) pc.vring.v[dst + lane + 32u * m] = f16bits(v[m]);
+}

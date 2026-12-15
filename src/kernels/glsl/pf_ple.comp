@@ -1,0 +1,126 @@
+#version 450
+// pf_ple: the n-gram (PLE) injection of block 1 for a whole chunk (docs/MODEL.md 4.5, DESIGN-prefill 7.2). Phases (push `phase`):
+//   phase 0 emb   : decode the 16 Q8_0 n-gram rows of every token (16 x 136 bytes, host-gathered) to the f32 embedding emb[T][2048]
+//                   (d * q exactly; RNDBF = 1 rounds it to bf16 as llama.cpp does before the BF16 matmuls). Input of the two projections
+//                   (ple_key 8192 x 2048, ple_value 2048 x 2048: the float kernels pf_mm_f) which produce key [T][8192], value [T][2048].
+//   phase 1 stats : per (token, stream): the four sums over 2048 channels (R^2, key^2, key gk R gq, value^2) -> gate[t][s], rg[t][s].
+//                   grid ceil(T * 4 / (wg / 32)): one wave per (token, stream).
+//   phase 2 mix   : R'[t] = R[t] + (gv + conv),  gv = value * gate,  cin = (gv * rg) * g_conv,  conv = silu(w0 cin(t-9) + w1 cin(t-6) + w2 cin(t-3) + w3 cin(t)).
+//                   Fully parallel over (token, channel): cin of the four taps is recomputed from value / gate / rg (cheap), the history before
+//                   the chunk comes from the ring [42][8192] (slot = position mod 42, positions < 0 read 0). grid (8192/4/wg, T).
+//   phase 3 ring  : writes cin of the last min(T, 42) positions into the ring (a dispatch of its own: phase 2 reads old slots). grid (ceil(nrows*2048/wg)).
+// Same formulas as ple_mix.comp (decode); only the float summation order differs (prefill: lane-strided, subgroupAdd).
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint RNDBF = 0;
+const uint RING = 42u;
+const uint WG = gl_WorkGroupSize.x;
+layout(push_constant, std430) uniform PC {
+    RoU16 rows;      // phase 0: Q8_0 rows [T][16 * 136 bytes]
+    RwF32 emb;       // phase 0 out: [T][2048]
+    RoF4 rin;        // [T][4][2048]
+    RoF4 key;        // [T][8192]
+    RoF4 value;      // [T][2048]
+    RoF4 g_key;      // [8192]
+    RoF4 g_query;    // [8192]
+    RoF4 g_conv;     // [8192]
+    RoU32x2 conv_w;  // BF16 [8192][4]
+    RwF32 ring;      // [42][8192]
+    RwF32 gs;        // [T][4][2]  gate, rg
+    RwV4 rout;       // [T][4][2048]
+    uint T, pos0, phase, rows_stride;
+    uint nrows, pad0, pad1, pad2;
+} pc;
+
+
+// cin of channel ch (stream s, index i) at chunk token tt (negative: ring); 4 channels at once (vec4)
+vec4 cin4(int tt, uint c4, vec4 gconv) {
+    const uint ch = c4 * 4u, s = ch >> 11u, i4 = (ch & 2047u) >> 2u;
+    if (tt >= 0) {
+        const vec4 vv = pc.value.v[uint(tt) * 512u + i4];
+        const float gate = pc.gs.v[(uint(tt) * 4u + s) * 2u], rg = pc.gs.v[(uint(tt) * 4u + s) * 2u + 1u];
+        return ((vv * gate) * rg) * gconv;
+    }
+    const int p = int(pc.pos0) + tt;
+    if (p < 0) return vec4(0.0);
+    return RUE_PTR(RoF4, pc.ring, ((uint(p) % RING) * 8192u + ch) * 4u).v[0];
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (pc.phase == 0u) {
+        // one thread per element; the grid is x = ceil(2048 / WG), y = token
+        const uint e = gl_WorkGroupID.x * WG + tid;
+        if (e >= 2048u) return;
+        const uint t = gl_WorkGroupID.y;
+        const uint hh = e >> 7, i = e & 127u, b = i >> 5;
+        const uint boff = t * pc.rows_stride + hh * 136u + b * 34u;                  // byte offset of the Q8_0 block (2-byte aligned)
+        const float d = unpackHalf2x16(uint(RUE_PTR(RoU16, pc.rows, boff).v[0])).x;
+        const int q = int(RUE_PTR(RoI8, pc.rows, boff + 2u + (i & 31u)).v[0]);
+        float v = d * float(q);
+        if (RNDBF != 0u) v = hc_round_bf16(v);
+        pc.emb.v[t * 2048u + e] = v;
+    } else if (pc.phase == 1u) {
+        const uint lane = tid & 31u, wv = tid >> 5;
+        const uint gw = gl_WorkGroupID.x * (WG / 32u) + wv;
+        if (gw >= pc.T * 4u) return;
+        const uint t = gw >> 2, s = gw & 3u;
+        float sr = 0.0, sk = 0.0, st = 0.0, sv = 0.0;
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+            const uint k4 = lane + 32u * j;
+            const vec4 r = pc.rin.v[(t * 4u + s) * 512u + k4];
+            const vec4 kk = pc.key.v[t * 2048u + s * 512u + k4];
+            const vec4 gk = pc.g_key.v[s * 512u + k4], gq = pc.g_query.v[s * 512u + k4];
+            const vec4 vv = pc.value.v[t * 512u + k4];
+            sr = fma(r.x, r.x, sr); sr = fma(r.y, r.y, sr); sr = fma(r.z, r.z, sr); sr = fma(r.w, r.w, sr);
+            sk = fma(kk.x, kk.x, sk); sk = fma(kk.y, kk.y, sk); sk = fma(kk.z, kk.z, sk); sk = fma(kk.w, kk.w, sk);
+            sv = fma(vv.x, vv.x, sv); sv = fma(vv.y, vv.y, sv); sv = fma(vv.z, vv.z, sv); sv = fma(vv.w, vv.w, sv);
+            const vec4 p = (kk * gk) * (r * gq);
+            st += p.x; st += p.y; st += p.z; st += p.w;
+        }
+        sr = subgroupAdd(sr); sk = subgroupAdd(sk); st = subgroupAdd(st); sv = subgroupAdd(sv);
+        const float rq = 1.0 / sqrt(sr * (1.0 / 2048.0) + HC_EPS);
+        const float rk = 1.0 / sqrt(sk * (1.0 / 2048.0) + HC_EPS);
+        const float a = rk * rq * st * 0.022097086912079608;
+        const float sg = a > 0.0 ? 1.0 : (a < 0.0 ? -1.0 : 0.0);
+        const float gate = hc_sigmoid(sg * sqrt(max(abs(a), 1e-6)));
+        const float ms = gate * gate * sv * (1.0 / 2048.0);
+        const float rg = 1.0 / sqrt(ms + HC_EPS);
+        if (lane == 0u) { pc.gs.v[(t * 4u + s) * 2u] = gate; pc.gs.v[(t * 4u + s) * 2u + 1u] = rg; }
+    } else if (pc.phase == 2u) {
+        const uint c4 = gl_WorkGroupID.x * WG + tid;                // 0 .. 2047
+        if (c4 >= 2048u) return;
+        const uint t = gl_WorkGroupID.y;
+        const uint ch = c4 * 4u, s = ch >> 11u, i4 = (ch & 2047u) >> 2u;
+        const vec4 gconv = pc.g_conv.v[c4];
+        const uvec2 w01 = pc.conv_w.v[ch], w23 = pc.conv_w.v[ch + 1u], w45 = pc.conv_w.v[ch + 2u], w67 = pc.conv_w.v[ch + 3u];
+        // taps: w[k] of channel ch + j: bf16 pairs
+        const vec4 wa = vec4(hc_bf16(w01.x & 0xFFFFu), hc_bf16(w23.x & 0xFFFFu), hc_bf16(w45.x & 0xFFFFu), hc_bf16(w67.x & 0xFFFFu));   // tap 0 of 4 channels
+        const vec4 wb = vec4(hc_bf16(w01.x >> 16u), hc_bf16(w23.x >> 16u), hc_bf16(w45.x >> 16u), hc_bf16(w67.x >> 16u));
+        const vec4 wc = vec4(hc_bf16(w01.y & 0xFFFFu), hc_bf16(w23.y & 0xFFFFu), hc_bf16(w45.y & 0xFFFFu), hc_bf16(w67.y & 0xFFFFu));
+        const vec4 wd = vec4(hc_bf16(w01.y >> 16u), hc_bf16(w23.y >> 16u), hc_bf16(w45.y >> 16u), hc_bf16(w67.y >> 16u));
+        const int ti = int(t);
+        const vec4 h0 = cin4(ti - 9, c4, gconv), h1 = cin4(ti - 6, c4, gconv), h2 = cin4(ti - 3, c4, gconv), h3 = cin4(ti, c4, gconv);
+        precise vec4 cs = vec4(0.0);
+        cs = vec4(fma(wa.x, h0.x, cs.x), fma(wa.y, h0.y, cs.y), fma(wa.z, h0.z, cs.z), fma(wa.w, h0.w, cs.w));
+        cs = vec4(fma(wb.x, h1.x, cs.x), fma(wb.y, h1.y, cs.y), fma(wb.z, h1.z, cs.z), fma(wb.w, h1.w, cs.w));
+        cs = vec4(fma(wc.x, h2.x, cs.x), fma(wc.y, h2.y, cs.y), fma(wc.z, h2.z, cs.z), fma(wc.w, h2.w, cs.w));
+        cs = vec4(fma(wd.x, h3.x, cs.x), fma(wd.y, h3.y, cs.y), fma(wd.z, h3.z, cs.z), fma(wd.w, h3.w, cs.w));
+        const vec4 conv = vec4(hc_silu(cs.x), hc_silu(cs.y), hc_silu(cs.z), hc_silu(cs.w));
+        const float gate = pc.gs.v[(t * 4u + s) * 2u];
+        const vec4 gv = pc.value.v[t * 512u + i4] * gate;
+        const vec4 r = pc.rin.v[t * 2048u + c4];
+        pc.rout.v[t * 2048u + c4] = floatBitsToUint(r + (gv + conv));
+    } else {
+        const uint c4 = gl_WorkGroupID.x * WG + tid;                // float4 index over nrows * 2048
+        const uint row = c4 / 2048u, cc = c4 % 2048u;
+        if (row >= pc.nrows) return;
+        const uint tt = pc.T - pc.nrows + row;
+        const vec4 gconv = pc.g_conv.v[cc];
+        const vec4 c = cin4(int(tt), cc, gconv);
+        RUE_PTR(RwV4, pc.ring, (((pc.pos0 + tt) % RING) * 8192u + cc * 4u) * 4u).v[0] = floatBitsToUint(c);
+    }
+}

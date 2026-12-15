@@ -1,0 +1,105 @@
+#version 450
+// ple_mix: the n-gram injection at block 1, from the two projections to the residual (docs/MODEL.md 4.5, DESIGN 5.6 "ple_mix"):
+//   query[s]  = rms(R[s]) * g_query[s];   keyn[s] = rms(key[s]) * g_key[s]            (per stream, eps 1e-6)
+//   a[s]      = sum_i keyn[s][i] * query[s][i] / sqrt(2048)
+//   gate[s]   = sigmoid( sgn(a) * sqrt(max(|a|, 1e-6)) )                               (sgn(0) = 0)
+//   gv[s][i]  = value[i] * gate[s]
+//   cin[ch]   = rms(gv[s]) * g_conv[ch]            ch = s*2048 + i   (the conv input, kept in a ring indexed by absolute position)
+//   conv[ch]  = silu( w0*cin(t-9) + w1*cin(t-6) + w2*cin(t-3) + w3*cin(t) )          (taps 0..3 of ple_conv1d, BF16; cin before the
+//                                                                                     start of the sequence = 0)
+//   R'[ch]    = R[ch] + (gv + conv)
+// Column c of a window sits at absolute position pos0 + c. The history is a ring of RING = 9 + 33 = 42 columns [42][8192] f32
+// indexed by (position mod 42), never shifted (DESIGN-windows 0.1); a rejected draft only overwrites a slot that is never read
+// again. Positions < 0 read 0 whatever the ring holds. The ring is read and written by the same thread (channel-local), columns
+// in order, so rows of one window see the cin of the earlier rows of the window.
+// A workgroup owns 256 channels of ONE stream (8 workgroups per stream): its prologue needs only that stream's R, key and the
+// gammas (reads 32 KB from L2), plus value[c][0..2047] for the sum of squares of gv.
+// Taps: gate_out [COLS][4] (written by the first workgroup of each stream), cin_out [COLS][8192] when TAP = 1.
+//   spec 0: workgroup size (256), spec 1: COLS, spec 2: TAP
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint TAP = 0;
+const uint RING = 42u;
+layout(push_constant, std430) uniform PC {
+    RoF4 rin;       // [COLS][4][2048]
+    RoF4 key;       // [COLS][8192] raw ple_key . emb
+    RoF4 value;     // [COLS][2048] raw ple_value . emb
+    RoF4 g_key;     // [8192]
+    RoF4 g_query;   // [8192]
+    RoF32 g_conv;   // [8192]
+    RoU32x2 conv_w; // BF16 [8192][4]
+    RwF32 ring;     // [42][8192]
+    RoU32 pos0;     // u32: position of column 0
+    RwF32 rout;     // [COLS][4][2048]
+    RwF32 gate_out; // [COLS][4]
+    RwF32 cin_out;  // [COLS][8192] (TAP)
+} pc;
+
+const uint WGS = gl_WorkGroupSize.x;
+shared float s_part[4u * (WGS / 32u)];   // per wave: sum R^2, sum key^2, T = sum key*gk*R*gq, sum value^2
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint ch = gl_WorkGroupID.x * WGS + t;       // channel, 0..8191
+    const uint s = ch >> 11u, i = ch & 2047u;
+    const uint lane = t & 31u, wv = t >> 5u;
+    const uint pos0 = pc.pos0.v[0];
+    // conv weights of this channel (4 bf16 = 8 bytes)
+    uvec2 cw = pc.conv_w.v[ch];
+    const float w0 = hc_bf16(cw.x & 0xFFFFu), w1 = hc_bf16(cw.x >> 16u), w2 = hc_bf16(cw.y & 0xFFFFu), w3 = hc_bf16(cw.y >> 16u);
+    const float gconv = pc.g_conv.v[ch];
+
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        const uint pos = pos0 + c;
+        // 1. stream sums over the 2048 channels of stream s (each thread: WGS-strided float4s: 2048 / 4 / WGS iterations)
+        float sr = 0.0, sk = 0.0, st = 0.0, sv = 0.0;
+        for (uint k4 = t; k4 < 512u; k4 += WGS) {
+            vec4 r = pc.rin.v[(c * 4u + s) * 512u + k4];
+            vec4 kk = pc.key.v[c * 2048u + s * 512u + k4];
+            vec4 gk = pc.g_key.v[s * 512u + k4], gq = pc.g_query.v[s * 512u + k4];
+            vec4 vv = pc.value.v[c * 512u + k4];
+            sr = fma(r.x, r.x, sr); sr = fma(r.y, r.y, sr); sr = fma(r.z, r.z, sr); sr = fma(r.w, r.w, sr);
+            sk = fma(kk.x, kk.x, sk); sk = fma(kk.y, kk.y, sk); sk = fma(kk.z, kk.z, sk); sk = fma(kk.w, kk.w, sk);
+            sv = fma(vv.x, vv.x, sv); sv = fma(vv.y, vv.y, sv); sv = fma(vv.z, vv.z, sv); sv = fma(vv.w, vv.w, sv);
+            vec4 p = (kk * gk) * (r * gq);
+            st += p.x; st += p.y; st += p.z; st += p.w;
+        }
+        sr = subgroupAdd(sr); sk = subgroupAdd(sk); st = subgroupAdd(st); sv = subgroupAdd(sv);
+        if (lane == 0u) { s_part[wv * 4u + 0u] = sr; s_part[wv * 4u + 1u] = sk; s_part[wv * 4u + 2u] = st; s_part[wv * 4u + 3u] = sv; }
+        barrier();
+        float tr = 0.0, tk = 0.0, tt = 0.0, tv = 0.0;
+        [[unroll]] for (uint w = 0; w < WGS / 32u; ++w) {
+            tr += s_part[w * 4u]; tk += s_part[w * 4u + 1u]; tt += s_part[w * 4u + 2u]; tv += s_part[w * 4u + 3u];
+        }
+        barrier();                                   // s_part is reused by the next column
+        const float rq = 1.0 / sqrt(tr * (1.0 / 2048.0) + HC_EPS);       // rms scale of R[s]
+        const float rk = 1.0 / sqrt(tk * (1.0 / 2048.0) + HC_EPS);       // rms scale of key[s]
+        const float a = rk * rq * tt * 0.022097086912079608;           // / sqrt(2048)
+        const float sg = a > 0.0 ? 1.0 : (a < 0.0 ? -1.0 : 0.0);
+        const float gate = hc_sigmoid(sg * sqrt(max(abs(a), 1e-6)));
+        const float ms = gate * gate * tv * (1.0 / 2048.0);               // mean of gv^2
+        const float rg = 1.0 / sqrt(ms + HC_EPS);
+        // 2. this thread's channel
+        const float vi = RUE_PTR(RoF32, pc.value, (c * 2048u + i) * 4u).v[0];
+        const float gvv = vi * gate;
+        const float cin = (gvv * rg) * gconv;
+        pc.ring.v[(pos % RING) * 8192u + ch] = cin;
+        const float h0 = pos >= 9u ? pc.ring.v[((pos - 9u) % RING) * 8192u + ch] : 0.0;
+        const float h1 = pos >= 6u ? pc.ring.v[((pos - 6u) % RING) * 8192u + ch] : 0.0;
+        const float h2 = pos >= 3u ? pc.ring.v[((pos - 3u) % RING) * 8192u + ch] : 0.0;
+        precise float cs = 0.0;
+        cs = fma(w0, h0, cs);
+        cs = fma(w1, h1, cs);
+        cs = fma(w2, h2, cs);
+        cs = fma(w3, cin, cs);
+        const float conv = hc_silu(cs);
+        const float rr = RUE_PTR(RoF32, pc.rin, (c * 8192u + ch) * 4u).v[0];
+        pc.rout.v[c * 8192u + ch] = rr + (gvv + conv);
+        if (TAP != 0u) pc.cin_out.v[c * 8192u + ch] = cin;
+        if (t == 0u && (gl_WorkGroupID.x & 7u) == 0u) pc.gate_out.v[c * 4u + s] = gate;
+    }
+}

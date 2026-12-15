@@ -1,0 +1,10 @@
+#version 450
+// Same as inc but the addend comes from a push constant.
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint BIAS = 0u;
+layout(push_constant) uniform PC { uint add; } pc;
+layout(binding = 0) buffer InB  { uint v[]; } inb;
+layout(binding = 1) buffer OutB { uint v[]; } outb;
+void main() {
+    if (gl_LocalInvocationID.x == 0u) outb.v[0] = inb.v[0] + pc.add + BIAS;
+}

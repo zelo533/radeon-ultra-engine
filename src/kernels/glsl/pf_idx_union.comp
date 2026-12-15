@@ -1,0 +1,92 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+
+// pf_idx_union: the union of the selections of the 16 rows of a row tile (design P5: the tile reads K/V once for all its rows), for pf_attn (SPARSE = 1).
+// One workgroup (1024 threads) per tile. Input: sel [rows][512] block ids per row (idx_select: ascending, group-relative rows starting at token trow0), the rows
+// with position p >= 2051 only. Output (chunk-wide arrays indexed by the tile of the chunk, tile = token / 16):
+//   ublk[tile][ucap]   the distinct blocks, ascending: the union of the rows' selections and of their incomplete tail blocks nv = (p+1)/4 (rows with (p+1) mod 4 != 0)
+//   umask[tile][ucap]  bit r = row r of the tile has the block (selected, or is its tail block)
+//   ucount[tile]       number of entries (<= 16 x 513; the caller sizes ucap >= 8208)
+// Method: a bitmap of 32,768 blocks in LDS (atomicOr), a popcount scan gives each set bit its rank, then the rank of every (row, block) pair is looked up again for the
+// masks (LDS atomicOr). Deterministic: the union and the masks do not depend on the order of the atomics.
+layout(local_size_x = 1024) in;
+layout(push_constant, std430) uniform PC {
+    RoU32 sel;       // [rows][512], row 0 = token trow0
+    RwU32 ublk;
+    RwU32 umask;
+    RwU32 ucount;
+    uint pos0, T, trow0, ucap;
+} pc;
+
+shared uint bm[1024];
+shared uint pre[1024];
+shared uint wsum[32];
+shared uint lmask[8320];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, wave = tid >> 5;
+    const uint t0 = pc.trow0 + gl_WorkGroupID.x * 16u;       // first token of the tile
+    const uint tile = t0 >> 4;
+    bm[tid] = 0u;
+    barrier();
+    // ---- set bits ----
+    for (uint r = 0; r < 16u; r++) {
+        const uint t = t0 + r;
+        if (t >= pc.T) break;
+        const uint p = pc.pos0 + t;
+        if (p <= 2050u) continue;
+        const uint nv = (p + 1u) >> 2;
+        const uint rel = t - pc.trow0;
+        for (uint k = tid; k < 512u; k += 1024u) {
+            const uint b = pc.sel.v[rel * 512u + k];
+            atomicOr(bm[b >> 5], 1u << (b & 31u));
+        }
+        if (tid == 0u && ((p + 1u) & 3u) != 0u) atomicOr(bm[nv >> 5], 1u << (nv & 31u));
+    }
+    barrier();
+    // ---- ranks ----
+    const uint w = bm[tid];
+    const uint c = bitCount(w);
+    const uint ex = subgroupExclusiveAdd(c);
+    if (lane == 31u) wsum[wave] = ex + c;
+    barrier();
+    uint off = 0u, total = 0u;
+    for (uint i = 0; i < 32u; i++) { const uint x = wsum[i]; off += i < wave ? x : 0u; total += x; }
+    pre[tid] = off + ex;
+    if (tid == 0u) pc.ucount.v[tile] = total;
+    for (uint i = tid; i < total && i < pc.ucap; i += 1024u) lmask[i] = 0u;
+    barrier();
+    // ---- block ids ----
+    {
+        uint rank = pre[tid], ww = w;
+        for (uint i = 0; i < 32u && ww != 0u; i++) {
+            const uint bit = findLSB(ww);
+            ww &= ww - 1u;
+            if (rank < pc.ucap) pc.ublk.v[tile * pc.ucap + rank] = (tid << 5) | bit;
+            rank++;
+        }
+    }
+    // ---- masks ----
+    for (uint r = 0; r < 16u; r++) {
+        const uint t = t0 + r;
+        if (t >= pc.T) break;
+        const uint p = pc.pos0 + t;
+        if (p <= 2050u) continue;
+        const uint nv = (p + 1u) >> 2;
+        const uint rel = t - pc.trow0;
+        for (uint k = tid; k < 512u; k += 1024u) {
+            const uint b = pc.sel.v[rel * 512u + k];
+            const uint rk = pre[b >> 5] + bitCount(bm[b >> 5] & ((1u << (b & 31u)) - 1u));
+            if (rk < pc.ucap) atomicOr(lmask[rk], 1u << r);
+        }
+        if (tid == 0u && ((p + 1u) & 3u) != 0u) {
+            const uint rk = pre[nv >> 5] + bitCount(bm[nv >> 5] & ((1u << (nv & 31u)) - 1u));
+            if (rk < pc.ucap) atomicOr(lmask[rk], 1u << r);
+        }
+    }
+    barrier();
+    for (uint i = tid; i < total && i < pc.ucap; i += 1024u) pc.umask.v[tile * pc.ucap + i] = lmask[i];
+}

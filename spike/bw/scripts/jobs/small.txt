@@ -1,0 +1,6 @@
+small q8 512 2048 --layout 1 --roof 791 --pool 1024
+small q8 2048 512 --layout 1 --roof 791 --pool 1024
+small q8 512 2048 --layout 2 --roof 791 --pool 1024
+small q8 2048 512 --layout 2 --roof 791 --pool 1024
+small f16 512 2048 --roof 791 --pool 1024
+small f16 2048 512 --roof 791 --pool 1024

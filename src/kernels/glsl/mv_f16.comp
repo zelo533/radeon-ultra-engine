@@ -1,0 +1,57 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+// Single-column mat-vec y = W x with fp16 weights (row-major, 8 halves per 128-bit load) and an fp32 activation vector,
+// plain fp32 multiply-add after unpackHalf2x16. Ported from spike/bw/shaders/mv_f16.comp, converted to device addresses.
+// Grid: x = row slabs of WG/LPR rows, y = matrix index (matrix y starts mat_v4 16-byte units after matrix 0).
+//   spec 0: workgroup size, spec 1: lanes per row, spec 2: reduction (0 xor-shuffle, 1 shared-memory tree, 2 subgroupAdd).
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint LPR = 32;
+layout(constant_id = 2) const uint RED = 0;
+layout(push_constant, std430) uniform PC {
+    RoV4 w;         // fp16 matrices, row-major
+    RoF4 x;         // fp32 activations (K floats)
+    RwF32 y;        // rows floats per matrix
+    uint rows;
+    uint nb;        // 128-bit chunks per row = K / 8
+    uint mat_v4;    // 16-byte units between consecutive matrices
+} pc;
+shared float sh[gl_WorkGroupSize.x];
+
+float dot8h(uvec4 w, vec4 xa, vec4 xb) {
+    vec2 a = unpackHalf2x16(w.x), b = unpackHalf2x16(w.y), c = unpackHalf2x16(w.z), d = unpackHalf2x16(w.w);
+    return a.x * xa.x + a.y * xa.y + b.x * xa.z + b.y * xa.w + c.x * xb.x + c.y * xb.y + d.x * xb.z + d.y * xb.w;
+}
+
+void main() {
+    const uint WG = gl_WorkGroupSize.x;
+    const uint GROUPS = WG / LPR;
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid % LPR, grp = lid / LPR;
+    uint row = gl_WorkGroupID.x * GROUPS + grp;
+    uint rows = pc.rows, nb = pc.nb;
+    uint matb = gl_WorkGroupID.y * pc.mat_v4 * 16u;   // byte offset of this matrix (arenas are <= 2 GiB)
+    float acc = 0.0;
+    for (uint c = lane; c < nb; c += LPR) {
+        RoF4 xp = RUE_PTR(RoF4, pc.x, c * 32u);        // one address per chunk, constant indices (rule in rue_bda.glsl)
+        vec4 xa = xp.v[0], xb = xp.v[1];
+        if (row < rows) acc += dot8h(RUE_PTR(RoV4, pc.w, matb + (row * nb + c) * 16u).v[0], xa, xb);
+    }
+    if (RED != 1) {
+        float s = acc;
+        if (RED == 2) s = subgroupAdd(s);
+        else for (uint o = LPR / 2u; o > 0u; o >>= 1) s += subgroupShuffleXor(s, o);
+        if (lane == 0 && row < rows) pc.y.v[gl_WorkGroupID.y * rows + row] = s;
+    } else {
+        sh[lid] = acc;
+        barrier();
+        for (uint s = LPR / 2u; s > 0u; s >>= 1) {
+            if (lane < s) sh[lid] += sh[lid + s];
+            barrier();
+        }
+        if (lane == 0 && row < rows) pc.y.v[gl_WorkGroupID.y * rows + row] = sh[lid];
+    }
+}

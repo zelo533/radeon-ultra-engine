@@ -1,0 +1,75 @@
+#version 450
+// pf_hc_norm: the per-stream RMS norm of a hyper-connection read for a whole prefill chunk, as ONE pass over R (docs/DESIGN-prefill.md 7.1).
+//   R [T][4][2048] f32 -> rinv [T][4] and the act32 of xn = (R * rinv) * gamma ([T][8192] int8 q, [T][256] d, [T][512] s)
+// The arithmetic is the SAME functions as the decode kernels hc_norm / hc_down (hc_common.glsl: hc_sumsq8, hc_block_quantise): for every
+// token the words (rinv, q, d, s) are identical to what hc_norm gives for that column. The difference to hc_norm is only the memory
+// pattern: decode's hc_norm uses two waves per stream and reads every half twice; here ONE wave owns a whole stream (lane l owns the
+// blocks l and 32 + l), reads R once (8 KB per (token, stream)) and keeps the 64 gamma values of its blocks in registers for TPW tokens.
+// Grid: x = 4 streams, y = ceil(T / TPW) (a wave loops over TPW tokens). Workgroup 32 (one wave).
+//   spec 1: TPW (tokens per wave), spec 2: OUT_ACT (1), spec 3: OUT_XN (0, float xn [T][8192] for the final mixer / tests)
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x = 32) in;
+layout(constant_id = 1) const uint TPW = 4;
+layout(constant_id = 2) const uint OUT_ACT = 1;
+layout(constant_id = 3) const uint OUT_XN = 0;
+layout(push_constant, std430) uniform PC {
+    RoF4 R;         // [T][4][2048]
+    RoF4 gamma;     // [8192]
+    RwF32 rinv;     // [T][4]
+    RwV4 xq;        // int8 [T][8192]
+    RwF32 xd;       // [T][256]
+    RwI32 xs;       // [T][512]
+    RwF32 xn;       // [T][8192]  (OUT_XN)
+    uint T, pad;
+} pc;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint s = gl_WorkGroupID.x;
+    vec4 ga[8], gb[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        ga[j] = RUE_PTR(RoF4, pc.gamma, (s * 2048u + lane * 32u) * 4u).v[j];
+        gb[j] = RUE_PTR(RoF4, pc.gamma, (s * 2048u + (32u + lane) * 32u) * 4u).v[j];
+    }
+    const uint t0 = gl_WorkGroupID.y * TPW;
+    for (uint k = 0u; k < TPW; ++k) {
+        const uint t = t0 + k;
+        if (t >= pc.T) break;
+        vec4 xa[8], xb[8];
+        RoF4 ra = RUE_PTR(RoF4, pc.R, ((t * 4u + s) * 2048u + lane * 32u) * 4u);
+        RoF4 rb = RUE_PTR(RoF4, pc.R, ((t * 4u + s) * 2048u + (32u + lane) * 32u) * 4u);
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) { xa[j] = ra.v[j]; xb[j] = rb.v[j]; }
+        // same order as hc_half_norm: ss = subgroupAdd(sum of block 0..31 of the stream) + subgroupAdd(sum of block 32..63)
+        const float p0 = hc_sumsq8(xa), p1 = hc_sumsq8(xb);
+        const float ss = subgroupAdd(p0) + subgroupAdd(p1);
+        const float scale = 1.0 / sqrt(ss * (1.0 / 2048.0) + HC_EPS);
+        if (lane == 0u) pc.rinv.v[t * 4u + s] = scale;
+        vec4 na[8], nb[8];
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) { na[j] = (xa[j] * scale) * ga[j]; nb[j] = (xb[j] * scale) * gb[j]; }
+        const uint gba = (t * 4u + s) * 64u + lane, gbb = gba + 32u;       // flat act32 block indices
+        if (OUT_ACT != 0u) {
+            uvec4 qw[2];
+            float d;
+            ivec2 sums;
+            hc_block_quantise(na, qw, d, sums);
+            RwV4 qo = RUE_PTR(RwV4, pc.xq, gba * 32u);
+            qo.v[0] = qw[0]; qo.v[1] = qw[1];
+            pc.xd.v[gba] = d;
+            RwI32 so = RUE_PTR(RwI32, pc.xs, gba * 8u);
+            so.v[0] = sums.x; so.v[1] = sums.y;
+            hc_block_quantise(nb, qw, d, sums);
+            qo = RUE_PTR(RwV4, pc.xq, gbb * 32u);
+            qo.v[0] = qw[0]; qo.v[1] = qw[1];
+            pc.xd.v[gbb] = d;
+            so = RUE_PTR(RwI32, pc.xs, gbb * 8u);
+            so.v[0] = sums.x; so.v[1] = sums.y;
+        }
+        if (OUT_XN != 0u) {
+            RwV4 oa = RUE_PTR(RwV4, pc.xn, gba * 128u), ob = RUE_PTR(RwV4, pc.xn, gbb * 128u);
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) { oa.v[j] = floatBitsToUint(na[j]); ob.v[j] = floatBitsToUint(nb[j]); }
+        }
+    }
+}

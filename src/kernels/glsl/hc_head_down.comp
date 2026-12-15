@@ -1,0 +1,43 @@
+#version 450
+// hc_head_down: down projection of the FINAL mixer (output_hc_down, BF16 [256][8192], no inject rows) with FLOAT activations:
+//   lo_raw[c][r] = sum_k W[r][k] * xn[c][k]       xn from hc_norm (OUT_XN = 1, RNDBF as the oracle comparison needs)
+// Wave per row, 32 lanes x 32 uvec4 chunks (8 bf16 each); all weight loads are issued first, then one pass over the columns
+// per chunk (weights read once for all COLS), fixed order: per lane sequential fma over (chunk, element), then subgroupAdd.
+//   spec 0: workgroup size (multiple of 32), spec 1: COLS
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(push_constant, std430) uniform PC {
+    RoV4 w;         // BF16 [rows][8192]
+    RoF4 xn;        // [COLS][8192] f32
+    RwF32 lo;       // [COLS][rows]
+    uint rows;      // 256
+} pc;
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint row = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 32u) + (gl_LocalInvocationID.x >> 5u);
+    if (row >= pc.rows) return;
+    RoV4 wp = RUE_PTR(RoV4, pc.w, row * 16384u + lane * 16u);
+    uvec4 wv[32];
+    [[unroll]] for (uint q = 0; q < 32u; ++q) wv[q] = wp.v[32u * q];
+    precise float acc[COLS];
+    [[unroll]] for (uint c = 0; c < COLS; ++c) acc[c] = 0.0;
+    [[unroll]] for (uint q = 0; q < 32u; ++q) {
+        float wf[8] = float[8](hc_bf16(wv[q].x & 0xFFFFu), hc_bf16(wv[q].x >> 16u), hc_bf16(wv[q].y & 0xFFFFu), hc_bf16(wv[q].y >> 16u),
+                               hc_bf16(wv[q].z & 0xFFFFu), hc_bf16(wv[q].z >> 16u), hc_bf16(wv[q].w & 0xFFFFu), hc_bf16(wv[q].w >> 16u));
+        [[unroll]] for (uint c = 0; c < COLS; ++c) {
+            RoF4 xp = RUE_PTR(RoF4, pc.xn, (c * 8192u + (32u * q + lane) * 8u) * 4u);
+            vec4 a = xp.v[0], b = xp.v[1];
+            float xa[8] = float[8](a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+            [[unroll]] for (uint e = 0; e < 8u; ++e) acc[c] = fma(wf[e], xa[e], acc[c]);
+        }
+    }
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        float t = subgroupAdd(acc[c]);
+        if (lane == 0u) pc.lo.v[c * pc.rows + row] = t;
+    }
+}

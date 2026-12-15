@@ -1,0 +1,2 @@
+name	shape	type	n_elements	n_bytes	offset
+per_layer_token_embd.weight	128x160003584	Q8_0	20480458752	21760487424	192

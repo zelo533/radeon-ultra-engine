@@ -1,0 +1,151 @@
+#version 450
+// hc_up: hyper-connection read, second half (docs/DESIGN.md 5.1 H2, MODEL.md 4.3 and 4.4).
+//   lo     = silu(lo_raw[0..255] / 4)                     (prologue, every workgroup, redundant)
+//   G[s][i]= sum_k Wup[s*2048 + i][k] * lo[k]             (8192 rows, K = 256)
+//   x[i]   = (1/4) * ( ((t0 + t1) + t2) + t3 ),  t_s = sigmoid(G[s][i]) * xn[s][i]     (xn = (R * rinv) * gamma, as hc_down)
+// Output x as float [COLS][2048] AND as act32 (xq int8, xd float per 32, xs int32 per 16: the format of
+// src/kernels/support/act32.hpp), because the next kernel is a quantised product. A workgroup owns 32 consecutive columns
+// i0..i0+31 of x = one act32 block: its 128 rows are (stream s, column j) for s = 0..3, j = 0..31, in one pass.
+// Geometry: LPR = workgroup size / 128 lanes per row (4 = 512 threads: 2 columns x 4 streams per wave, 16 waves). The 4 streams
+// of a column are adjacent row groups of one wave, so the stream mix is 3 shuffles.
+// Weights: WBF = 0: Q8_0 GGUF layout (rows of 8 blocks = 272 B, read as 68-byte pairs, int8 dot with act32 lo);
+//          WBF = 1: BF16 rows of 256 (the final mixer output_hc_up), float dot with float lo (RNDBF = 1: lo rounded to bf16 like
+//          llama.cpp does for its BF16 matmul).
+//   spec 0: workgroup size (128 * LPR), spec 1: COLS, spec 2: WBF, spec 3: RNDBF
+#extension GL_GOOGLE_include_directive : require
+#include "rue_bda.glsl"
+#include "rue_q8.glsl"
+#include "hc_common.glsl"
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 2) const uint WBF = 0;
+layout(constant_id = 3) const uint RNDBF = 0;
+layout(push_constant, std430) uniform PC {
+    RoU32 w;        // Up weights [8192][256]
+    RoF4 lo;        // lo_raw [COLS][lo_stride] (hc_down output; the first 256 of each column are used)
+    RoF32 R;        // [COLS][4][2048]
+    RoF32 rinv;     // [COLS][4]
+    RoF32 gamma;    // [8192]
+    RwF32 x;        // [COLS][2048]
+    RwU32 xq;       // int8 [COLS][2048]
+    RwF32 xd;       // [COLS][64]
+    RwI32 xs;       // [COLS][128]
+    uint lo_stride; // 260 (with inject rows) or 256 (final mixer)
+} pc;
+
+const uint LPR = gl_WorkGroupSize.x / 128u;      // lanes per row: 1, 2 or 4
+const uint NW = gl_WorkGroupSize.x / 32u;
+const uint RG = 32u / LPR;                       // row groups per wave
+const uint CPW = RG / 4u;                        // columns per wave
+const uint PPL = 4u / LPR;                       // Q8: pairs of blocks per lane
+const uint CHL = 32u / LPR;                      // BF16: uvec4 chunks per lane
+
+shared uvec4 s_lq[WBF == 0u ? COLS * 16u : 1u];  // lo act32 int8: 256 per column
+shared float s_ld[WBF == 0u ? COLS * 8u : 1u];
+shared float s_lf[WBF == 1u ? COLS * 256u : 1u]; // lo as float
+shared float s_x[COLS * 32u];
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x & 31u;
+    const uint wv = gl_LocalInvocationID.x >> 5u;
+    const uint rg = lane / LPR, sub = lane % LPR;
+    const uint s = rg & 3u;                      // stream
+    const uint j = wv * CPW + (rg >> 2u);        // column inside the workgroup's 32
+    const uint i0 = gl_WorkGroupID.x * 32u;
+    const uint row = s * 2048u + i0 + j;
+
+    // 1. this lane's weights
+    uint wl[WBF == 0u ? PPL : 1u][17];
+    uvec4 wb[WBF == 1u ? CHL : 1u];
+    if (WBF == 0u) {
+        [[unroll]] for (uint q = 0; q < PPL; ++q) {
+            RoU32 wp = RUE_PTR(RoU32, pc.w, (row * 4u + q * LPR + sub) * 68u);
+            [[unroll]] for (uint e = 0; e < 17u; ++e) wl[q][e] = wp.v[e];
+        }
+    } else {
+        RoV4 wp = RUE_PTR(RoV4, pc.w, row * 512u + sub * 16u);
+        [[unroll]] for (uint q = 0; q < CHL; ++q) wb[q] = wp.v[q * LPR];
+    }
+    // 2. prologue: lo = silu(lo_raw / 4) for every column (wave c handles column c, c += NW)
+    for (uint c = wv; c < COLS; c += NW) {
+        RoF4 lp = RUE_PTR(RoF4, pc.lo, (c * pc.lo_stride + lane * 8u) * 4u);
+        vec4 a = lp.v[0], b = lp.v[1];
+        float v[8] = float[8](hc_silu(a.x * 0.25), hc_silu(a.y * 0.25), hc_silu(a.z * 0.25), hc_silu(a.w * 0.25),
+                              hc_silu(b.x * 0.25), hc_silu(b.y * 0.25), hc_silu(b.z * 0.25), hc_silu(b.w * 0.25));
+        if (WBF == 0u) {
+            float m = 0.0;
+            [[unroll]] for (uint e = 0; e < 8u; ++e) m = max(m, hc_absnan(v[e]));
+            m = subgroupClusteredMax(m, 4u);
+            float inv, d;
+            hc_block_scales(m, inv, d);
+            ivec4 q0 = hc_q4(vec4(v[0], v[1], v[2], v[3]) , inv), q1 = hc_q4(vec4(v[4], v[5], v[6], v[7]), inv);
+            uint p0 = hc_pack4(q0), p1 = hc_pack4(q1);
+            const uint wi = c * 64u + lane * 2u;
+            s_lq[wi >> 2u][wi & 3u] = p0;
+            s_lq[(wi + 1u) >> 2u][(wi + 1u) & 3u] = p1;
+            if ((lane & 3u) == 0u) s_ld[c * 8u + (lane >> 2u)] = d;
+        } else {
+            [[unroll]] for (uint e = 0; e < 8u; ++e) s_lf[c * 256u + lane * 8u + e] = RNDBF != 0u ? hc_round_bf16(v[e]) : v[e];
+        }
+    }
+    // the lane's xn values, one per column
+    float xnv[COLS];
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        float r = pc.R.v[(c * 4u + s) * 2048u + i0 + j];
+        xnv[c] = hc_xn_elem(r, pc.rinv.v[c * 4u + s], pc.gamma.v[s * 2048u + i0 + j]);
+    }
+    barrier();
+
+    // 3. dot, stream mix, x
+    const uint src0 = lane - s * LPR;                        // lane of stream 0 in this lane's column group (same sub)
+    [[unroll]] for (uint c = 0; c < COLS; ++c) {
+        precise float acc = 0.0;
+        if (WBF == 0u) {
+            [[unroll]] for (uint q = 0; q < PPL; ++q) {
+                const uint p = q * LPR + sub;
+                uint x[16];
+                [[unroll]] for (uint e = 0; e < 4u; ++e) {
+                    uvec4 t = s_lq[c * 16u + p * 4u + e];
+                    x[4u * e] = t.x; x[4u * e + 1u] = t.y; x[4u * e + 2u] = t.z; x[4u * e + 3u] = t.w;
+                }
+                float dx0 = s_ld[c * 8u + 2u * p], dx1 = s_ld[c * 8u + 2u * p + 1u];
+                int a0 = 0, a1 = 0;
+                [[unroll]] for (uint e = 0; e < 8u; ++e) {
+                    a0 = dot8((wl[q][e] >> 16u) | (wl[q][e + 1u] << 16u), x[e], a0);
+                    a1 = dot8(wl[q][9u + e], x[8u + e], a1);
+                }
+                precise float s0 = unpackHalf2x16(wl[q][0]).x * dx0;
+                precise float s1 = unpackHalf2x16(wl[q][8]).y * dx1;
+                acc = fma(s0, float(a0), acc);
+                acc = fma(s1, float(a1), acc);
+            }
+        } else {
+            [[unroll]] for (uint q = 0; q < CHL; ++q) {
+                const uint ch = q * LPR + sub;
+                uvec4 t = wb[q];
+                uint wd[4] = uint[4](t.x, t.y, t.z, t.w);
+                [[unroll]] for (uint e = 0; e < 4u; ++e) {
+                    acc = fma(hc_bf16(wd[e] & 0xFFFFu), s_lf[c * 256u + ch * 8u + 2u * e], acc);
+                    acc = fma(hc_bf16(wd[e] >> 16u), s_lf[c * 256u + ch * 8u + 2u * e + 1u], acc);
+                }
+            }
+        }
+        for (uint o = 1u; o < LPR; o <<= 1u) acc += subgroupShuffleXor(acc, o);       // all LPR lanes now hold G
+        float t = hc_sigmoid(acc) * xnv[c];
+        float t0 = subgroupShuffle(t, src0), t1 = subgroupShuffle(t, src0 + LPR), t2 = subgroupShuffle(t, src0 + 2u * LPR),
+              t3 = subgroupShuffle(t, src0 + 3u * LPR);
+        precise float xo = (((0.0 + t0) + t1) + t2) + t3;
+        xo = xo * 0.25;
+        if (s == 0u && sub == 0u) {
+            pc.x.v[c * 2048u + i0 + j] = xo;
+            s_x[c * 32u + j] = xo;
+        }
+    }
+    barrier();
+    // 4. act32 of the 32 columns of x (one block per column set): wave c, lane l = column l (act32.glsl, the one quantiser)
+    for (uint c = wv; c < COLS; c += NW) {
+        Act32Out o = act32_block(s_x[c * 32u + lane]);
+        act32_store(o, uint64_t(pc.xq), uint64_t(pc.xd), uint64_t(pc.xs), c * 64u + gl_WorkGroupID.x);
+    }
+}

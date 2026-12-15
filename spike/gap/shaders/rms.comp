@@ -1,0 +1,30 @@
+#version 450
+// RMS-norm of 4 rows x 2048 floats, in place, with a residual add of y[r][j&255] (y = previous mat-vec output).
+layout(local_size_x = 256) in;
+layout(binding = 0) buffer XN { float xn[]; };
+layout(binding = 1) readonly buffer Y { float y[]; };
+layout(binding = 2) readonly buffer WN { float wn[]; };
+shared float sh[256];
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    float v[8];
+    float ss = 0.0;
+    for (uint k = 0u; k < 8u; k++) {
+        uint j = t + 256u * k;
+        float a = xn[r * 2048u + j] + y[r * 256u + (j & 255u)];
+        v[k] = a;
+        ss += a * a;
+    }
+    sh[t] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (t < s) sh[t] += sh[t + s];
+        barrier();
+    }
+    float rs = inversesqrt(sh[0] * (1.0 / 2048.0) + 1e-5);
+    for (uint k = 0u; k < 8u; k++) {
+        uint j = t + 256u * k;
+        xn[r * 2048u + j] = v[k] * rs * wn[j];
+    }
+}
