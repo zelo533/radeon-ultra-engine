@@ -17,7 +17,7 @@ struct PC {
 RUE_KERNEL(hc_head_down) {
   k.doc = "final-mixer down projection: BF16 256 x 8192, float activations (from hc_norm out_xn)";
   k.spec_axis("wg", 0, {32, 64, 128, 256}, 128);
-  k.spec_axis("cols", 1, {1, 2, 3, 5, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.info_axis("rndbf", {0, 1}, 0);
   k.subgroup_axis("wave", {32}, 32);
   k.valid = [](const Params& v, const Params& shape) {

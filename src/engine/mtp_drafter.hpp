@@ -26,6 +26,7 @@
 #include <utility>
 
 #include "engine/gpu_core.hpp"
+#include "engine/mtp_dump.hpp"
 #include "engine/mtp_plan.hpp"
 #include "engine/mtp_state.hpp"
 #include "engine/round.hpp"
@@ -53,6 +54,12 @@ class MtpDrafter final : public Drafter {
   void commit(uint32_t p0, std::span<const uint32_t> tokens, const RowFeatures& f) override;
   Proposal propose(uint32_t anchor, uint32_t pos, uint32_t k, const SamplingParams& sampling) override;
   void truncate(uint32_t pos) override;
+  // Hand-over (round.hpp, RUE_HANDOVER bit 8): commit_lazy() runs every catch-up pass but the last now and keeps the last one (with the copy of h) back; the propose() that follows
+  // submits it together with its chain. settle() submits what is kept back on its own.
+  void commit_lazy(uint32_t p0, std::span<const uint32_t> tokens, const RowFeatures& f) override;
+  bool prelaunch(uint32_t anchor, uint32_t pos, uint32_t k, const SamplingParams& sampling) override;
+  void commit_async() override;
+  void settle() override;
 
   // Batched prompt read : GpuPrefill appends the block's cache write to every chunk (prefill_plan.hpp PrefillMtp). `prefill_begin(p0)` aligns the drafter with a read that
   // starts at p0 (as the first commit of the old path does) and returns the device address of the h of row p0 - 1 (h_keep, or zeros when it is not known); the chunks then
@@ -99,6 +106,9 @@ class MtpDrafter final : public Drafter {
   void write_emb(uint32_t slot_offset_bytes, uint32_t token);
   void record_copy(vk::Recorder& rec, uint64_t src, uint64_t dst);
   double run(const std::vector<const vk::Recorder*>& recs);
+  // Measuring only (RUE_MTP_DUMP, mtp_dump.hpp): commit() one row at a time with the dump chain after each, and the dump chain itself.
+  void commit_dump(uint32_t p0, std::span<const uint32_t> tokens, const RowFeatures& f);
+  bool dump_chain(uint32_t anchor, uint32_t pos, uint64_t h_addr);   // false when the position is beyond what it covers
 
   GpuCore& core_;
   MtpDrafterOptions opts_;
@@ -110,6 +120,12 @@ class MtpDrafter final : public Drafter {
   uint64_t h_keep_ = 0;
   vk::Allocation h_keep_alloc_;
   void align(uint32_t p0);
+  void commit_impl(uint32_t p0, std::span<const uint32_t> tokens, const RowFeatures& f, bool keep_last);
+  std::vector<const vk::Recorder*> held_;   // the last catch-up pass of the last commit_lazy() (recorders with their barriers, the h copy behind them), not submitted yet
+  bool held_on_ = false;
+  struct Chain { bool on = false; uint32_t anchor = 0, pos = 0, depth = 0; uint64_t noise_seed = 0; double t_submit = 0; } fl_;   // a chain submitted by prelaunch() and not waited for yet
+  bool begin_chain(uint32_t anchor, uint32_t pos, uint32_t k, const SamplingParams& sampling);
+  bool async_on_ = false;                   // the held pass was submitted by commit_async() and is not waited for yet
   std::unique_ptr<vk::Recorder> keep_rec_;
   const vk::Pipeline* copy_pipe_ = nullptr;
   std::map<ChainKey, std::unique_ptr<MtpChain>> chains_;
@@ -118,6 +134,10 @@ class MtpDrafter final : public Drafter {
   uint32_t exact_upto_ = 0;        // positions < exact_upto_ hold an exact cell (a chain's step 0 wrote the anchor's)
   bool h_exact_ = true;            // h_keep holds the true h of position committed_end_ - 1 (or committed_end_ == 0: zero is the true value)
   Timing timing_;
+  MtpDump* dump_ = nullptr;
+  std::unique_ptr<MtpChain> dump_chain_;    // depth 4, one command buffer per stage and one workspace slot per buffer (the head input is read back after every step)
+  uint32_t last_dump_tok_[4] = {0, 0, 0, 0};
+  float last_dump_margin_[4] = {0, 0, 0, 0};
 };
 
 }  // namespace rue::engine

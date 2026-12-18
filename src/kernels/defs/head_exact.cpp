@@ -28,7 +28,7 @@ struct ExactData {
 
 
 void define_axes(KernelDef& k) {
-  k.spec_axis("cols", 1, {1, 2, 4, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("kout", 2, {1, 20}, 20);
   k.spec_axis("mode", 3, {0, 1}, 0);
   k.spec_axis("wl", 4, {0, 1}, 1);

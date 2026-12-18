@@ -20,12 +20,14 @@
 // of a random draw.
 #pragma once
 
+#include <map>
 #include <memory>
 #include <string>
 
 #include "engine/dflash2_gpu.hpp"
 #include "engine/dflash2_plan.hpp"
 #include "engine/gpu_core.hpp"
+#include "engine/anatomy.hpp"
 #include "engine/round.hpp"
 
 namespace rue::engine {
@@ -51,6 +53,12 @@ class Dflash2Drafter final : public Drafter {
   void commit(uint32_t p0, std::span<const uint32_t> tokens, const RowFeatures& f) override;
   Proposal propose(uint32_t anchor, uint32_t pos, uint32_t k, const SamplingParams& sampling) override;
   void truncate(uint32_t pos) override;
+  // Hand-over (round.hpp): commit_lazy() notes the rows and keeps their inject back; the propose() that follows submits inject + forecast as ONE submit (the forecast's first stages
+  // do not touch the ring, its barriers order the rest behind the inject's cell writes). prelaunch() submits that merged work without waiting. settle() finishes whatever is pending.
+  void commit_lazy(uint32_t p0, std::span<const uint32_t> tokens, const RowFeatures& f) override;
+  bool prelaunch(uint32_t anchor, uint32_t pos, uint32_t k, const SamplingParams& sampling) override;
+  void commit_async() override;
+  void settle() override;
 
   // Builds the plans every request uses (forecast, inject of 1..8 rows): the first use of a shader compiles it.
   void warm();
@@ -68,10 +76,19 @@ class Dflash2Drafter final : public Drafter {
   uint32_t committed_end() const { return committed_end_; }
   DrafterGpu& drafter() { return *gpu_; }
   uint64_t device_bytes() const;
+  // Measuring only (RUE_ANATOMY_SHADOW): the forecast from `anchor` at position `pos` although later positions are already injected (the ring is never read at or beyond the position
+  // given): the proposals the engine would have had at this anchor. The control block is restored. false when the drafter is disabled.
+  bool shadow_propose(uint32_t anchor, uint32_t pos, Anatomy::Anchor* out);
+  // Measuring only (RUE_D2_PROFILE=1: stage timestamps): per stage group, the sum over all forecasts / injects since the last call, and their number.
+  std::string profile_report(bool reset = true);
 
  private:
-  double run(const std::vector<const vk::Recorder*>& recs);
+  double run(const std::vector<const vk::Recorder*>& recs, AnatPhase* ph = nullptr);
   void commit_prefill(uint32_t p0, std::span<const uint32_t> tokens, uint32_t row0);
+  // The inject passes of rows p0 .. p0 + n - 1 (tap slots 0 .. n - 1), each its own submit; returns the card time waited.
+  double inject_now(uint32_t p0, uint32_t n, AnatRound* ar, double t_prep, uint64_t* passes);
+  // Notes the anchor and starts the merged inject (when one is pending) + forecast submit; false when the forecast cannot run.
+  bool launch_forecast(uint32_t anchor, uint32_t pos);
 
   GpuCore& core_;
   Dflash2DrafterOptions opts_;
@@ -82,7 +99,14 @@ class Dflash2Drafter final : public Drafter {
   uint64_t taps_addr_ = 0;
   uint32_t committed_end_ = 0;     // positions < committed_end_ are in the ring
   bool disabled_ = false;          // positions the drafter's RoPE reduction cannot serve (>= 131,072): no proposals
+  // Hand-over state: rows committed but not yet injected (their taps are slots 0 .. n - 1 of the tap ring), and a merged submit that is running.
+  bool lazy_cap_ = false;                // no anatomy recorder and no stage profile: the merged submit has nothing to record around
+  bool lazy_on() const { return lazy_cap_ && (handover_flags() & kHandoverMerge) != 0; }   // RUE_HANDOVER bit 1
+  struct Pending { bool on = false; uint32_t p0 = 0, n = 0; } pend_;
+  struct InFlight { bool on = false, forecast = false; uint32_t anchor = 0, pos = 0; double t_submit = 0; } fl_;   // forecast: the submit holds a forecast (else only the inject)
   Timing timing_;
+  std::map<std::string, double> prof_forecast_, prof_inject_;   // measuring (RUE_D2_PROFILE): sums of the stage-group times
+  uint64_t prof_n_forecast_ = 0, prof_n_inject_ = 0;
 };
 
 }  // namespace rue::engine

@@ -58,7 +58,7 @@ struct DecodeConfig {
   bool slow_head = false;        // the exact slow path: ONE stage, head_exact with all 248,320 logits of a column whose act32 addresses are patched in (DecodePlan::addr_refs)
   bool two_stage_head = true;    // greedy only: preselector on the 2 high bits of the Q6_K quants + exact rescoring + guard (docs/DESIGN.md 6.1)
   // ---- verification windows (docs/DESIGN-windows.md): the SAME builder produces the plain token (cols = 1, window = false) and the window ----
-  uint32_t cols = 1;             // W: rows (token columns) of the pass, 1..8; column c is the position pos0 + c. Every per-token buffer is [cols] times as large
+  uint32_t cols = 1;             // W: rows (token columns) of the pass, 1..kMaxCols; column c is the position pos0 + c. Every per-token buffer is [cols] times as large
   bool window = false;           // a verification window: the recurrent state is committed lazily (gdn_delta no-commit + replay of the previous window's accepted rows from
                                  // the stores of PlanExternals), the plan ends with the accept walk (win_accept) when the head is the greedy / keyed one, and the row features
                                  // (residual after the last block, taps) are written to the external rings
@@ -69,7 +69,10 @@ struct PlanExternals {
   uint64_t step = 0;             // the step buffer slot of this executor (overridden per executor)
   uint64_t result = 0;           // head_final's result slot (host-visible), 48 words per column
   uint64_t params = 0;           // head_final's sampler parameters, 16 words per column (host-written)
-  uint64_t ctrl = 0;             // 4,096 bytes of persistent, zero-initialised VRAM: [0, 64) the completion counters of the fused head (head_pre, head_fb); [64, 3,904) the head counters of gdn_delta (30 layers x 32)
+  uint64_t ctrl = 0;             // 8,192 bytes of persistent, zero-initialised VRAM: [0, 64) the completion counters of the fused head (head_pre: 16 bytes per group of columns, from 0; head_fb up to 8 columns: one word per column, from 32);
+                                 // [64, 3,904) the head counters of gdn_delta (30 layers x 32);
+                                 // [3,968, 4,032) the row counters of the K-list head; [4,032, 4,096) head_fb's words of a window of more than 8 columns, one per column;
+                                 // [4,096, 4,160) the completion counter of the router product of a window (mv_f PLAN)
   std::vector<uint64_t> router16;   // per block: address of the exact BF16 copy of [router 256 rows | shared gate 1 row] (0 = use the F32 tensors)
   // window plans (DecodeConfig::window)
   uint64_t gdn_store[2] = {0, 0};   // the two replay stores: [30 layers][32 rows][6208] f32 each (a window writes store[p], replays store[p ^ 1])
@@ -108,6 +111,8 @@ std::unique_ptr<DecodePlan> build_decode_plan(const DeviceModel& dm, const SeqSt
 std::unique_ptr<DecodePlan> build_flush_plan(const SeqState& seq, const PlanExternals& ext);
 
 // Byte layout of the replay store of one recurrent layer inside a store: kStoreRows rows of kStoreRowFloats f32 (gdn_delta STORE_COL).
+// Widest verification window the plan builder and the kernels' column-count specialisations are built for (round.hpp kMaxWindowRows is the policy's limit).
+inline constexpr uint32_t kMaxCols = 16;
 inline constexpr uint32_t kStoreRows = 32, kStoreRowFloats = 6208;
 inline constexpr uint64_t kStoreLayerBytes = uint64_t(kStoreRows) * kStoreRowFloats * 4;
 inline constexpr uint64_t kStoreBytes = 30 * kStoreLayerBytes;

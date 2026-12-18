@@ -88,13 +88,15 @@ int main() {
     for (auto* shapes : {&k->parity_shapes, &k->bench_shapes}) {
       for (const Params& shape : *shapes) {
         check(k->is_valid(def, shape), kn + ": default variant valid for " + shape.str());
-        auto vs = k->variants({}, shape, true);
+        std::vector<uint32_t> vs;   // the valid variants as indices: the variants themselves take gigabytes for the widest kernels
+        k->for_each_variant({}, shape, true, [&](const Params&, uint64_t index) { vs.push_back(static_cast<uint32_t>(index)); });
         check(!vs.empty(), kn + ": has valid variants for " + shape.str());
         // parity shapes get the full treatment (bench shapes can be huge): generate + reference on the CPU
         if (shapes != &k->parity_shapes) continue;
+        if (vs.empty()) continue;
         std::vector<Params> pick = {def};
-        if (vs.size() > 1) pick.push_back(vs[vs.size() / 2]);
-        pick.push_back(vs.back());
+        if (vs.size() > 1) pick.push_back(k->variant_at({}, true, vs[vs.size() / 2]));
+        pick.push_back(k->variant_at({}, true, vs.back()));
         for (const Params& v : pick) {
           for (const std::string& kind : k->kinds) {
             const std::string tag = kn + " [" + v.str() + "] " + shape.str() + " " + kind;

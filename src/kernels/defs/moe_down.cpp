@@ -10,6 +10,7 @@
 #include <memory>
 
 #include "kernels/defs/dec_iq_host.hpp"
+#include "kernels/defs/moe_plan_ref.hpp"
 #include "kernels/kernel.hpp"
 #include "kernels/support/fixtures.hpp"
 #include "quant/quant.hpp"
@@ -30,13 +31,17 @@ namespace {
 void define_down(KernelDef& k, int ft) {   // ft < 0: synthetic shapes, every type; else the real layers of type ft
   k.doc = "routed experts down projection (8 experts of 2048 x 512, LTL i-quants), slot-ordered register accumulation, optional shared-expert add";
   k.spec_axis("wg", 0, {64, 128, 256, 512}, 64);
-  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("dbg", 2, {0, 1}, 0);
   k.spec_axis("sh", 3, {0, 1}, 0);
   k.spec_axis("sync", 5, {0, 1}, 0);   // 1: wait for counters 0 (ids), 1 (moe_gu done), 2 (moe_shd done) before reading them; the test presets them past every target
   k.spec_axis("wr", 4, {0, 1}, 0);   // 1: residual write in the epilogue, R' = fma(y + sh, w_s, R) for the 4 streams (needs sh = 1)
   k.spec_axis("sps", 7, {8, 4, 2, 1}, 8);   // slots per wave: 8 = a wave takes all slots of its row pair; 4 / 2 / 1: workgroup of 8 / sps waves (wg = 64 / 128 / 256), one row pair per workgroup
-  k.spec_axis("win", 8, {0, 1, 2}, 0);   // 1: window form: every distinct expert decoded once (the plan of moe_gu in `ctr`), terms in shared memory, slot-ordered sums afterwards
+  k.spec_axis("win", 8, {0, 1, 2, 3}, 0);   // 1: window form: every distinct expert decoded once (the plan of moe_gu in `ctr`), terms in shared memory, slot-ordered sums afterwards
+  k.spec_axis("rpg", 13, {1, 2, 4}, 1);   // win = 3: row pairs per workgroup, one after the other (grid 1,024 / rpg)
+  k.spec_axis("pro", 10, {0, 1}, 0);   // sps < 8, win 0, cols 1, wg 128: the codebook words are requested first and stored behind the weight loads
+  k.spec_axis("ko", 15, {0, 1, 2, 3}, 0);   // PROFILING ONLY (wrong results, RUE_IQ_CONTROL=1): knock-outs, see moe_down.comp
+  k.spec_axis("cb", 12, {1, 2, 4}, 1);   // sps < 8, win = 0, sync = 0: columns per barrier phase (the terms of cb columns, one barrier, the epilogues shared by the waves)
   k.spec_axis("g", 9, {2, 4, 8}, 4);   // win: distinct experts in flight per wave and group
   k.shader = "moe_down";
   if (ft < 0) k.shader_axis("t", {0, 1, 2, 3, 4, 5, 6, 7}, 1);
@@ -45,10 +50,16 @@ void define_down(KernelDef& k, int ft) {   // ft < 0: synthetic shapes, every ty
   k.subgroup_axis("wave", {32}, 32);
   k.kinds = {"random", "adversarial", "rowexact", "rowmix"};   // rowexact: every column = column 0; rowmix: column 0 fixed, the others random
   k.valid = [](const Params& v, const Params& s) {
+    if (v.get("cb") != 1 && (v.get("win") != 0 || v.get("sps") == 8 || v.get("sync") != 0)) return false;
     if (v.get("win") != 0) {
+      if (v.get("cols") > 8 && v.get("win") != 3) return false;   // the plan of moe_gu has room for 64 (column, slot) pairs: the window forms take up to 8 columns
       if (v.get("sync") != 0 || v.get("t") == 6 || v.get("t") == 7 || v.get("wg") < 64) return false;
     } else if (v.get("sps") != 8 && v.get("wg") != 32 * 8 / v.get("sps")) return false;
+    if (v.get("win") == 3 && (v.get("cols") < 2 || (v.get("sps") != 8 && v.get("sps") != 2) || (v.get("cols") > 8 && v.get("wg") < 128))) return false;
+    if (v.get("win") != 3 && v.get("rpg") != 1) return false;
     if (v.get("win") != 1 && v.get("g") != 4) return false;   // g is a win-only axis
+    if (v.get("ko") != 0 && (env_str("RUE_IQ_CONTROL") != "1" || v.get("win") != 0 || v.get("sps") == 8 || v.get("cols") < 2)) return false;   // knock-outs compute wrong numbers: bench only
+    if (v.get("pro") == 1 && (v.get("win") != 0 || v.get("sps") == 8 || v.get("cols") != 1 || v.get("wg") != 128 || (v.get("tbl") != 1 && v.get("tbl") != 4))) return false;   // the split copy needs 128 threads and a shared-memory codebook
     if (v.get("wr") == 1 && (v.get("sh") != 1 || s.get("layer", -1) >= 0)) return false;
     if ((v.get("tbl") == 2 || v.get("tbl") == 5) && env_str("RUE_IQ_CONTROL") != "1") return false;   // the no-look-up control computes wrong numbers: bench only
     if (s.get("layer", -1) < 0) return true;
@@ -184,7 +195,11 @@ void define_down(KernelDef& k, int ft) {   // ft < 0: synthetic shapes, every ty
     p.bufs.push_back(BufferSpec{"rin", Role::Input, wr ? rinv.size() * 4 : 16, wr ? iq::bytes_of(rinv) : std::vector<uint8_t>{}});
     p.bufs.push_back(BufferSpec{"rout", Role::Output, wr ? rinv.size() * 4 : 16, {}});
     std::vector<uint32_t> ctr0(256, 0u);   // sync = 1: counters, far beyond every target: the waits pass at once (the blocking path is exercised in the engine)
-    if (c.variant.get("win") != 0) {         // the window plan moe_gu writes: U, then per distinct expert (canonical order) its id and the masks of the pairs c * 8 + s that selected it
+    if (c.variant.get("win") == 3) {
+      const std::vector<uint32_t> pl = ref_window_plan(ids, cols);
+      ctr0.assign(512, 0u);
+      std::copy(pl.begin(), pl.end(), ctr0.begin());
+    } else if (c.variant.get("win") != 0) {  // the window plan moe_gu writes: U, then per distinct expert (canonical order) its id and the masks of the pairs c * 8 + s that selected it
       uint32_t U = 0;
       for (uint32_t i = 0; i < ids.size(); ++i) {
         bool first = true;
@@ -203,7 +218,7 @@ void define_down(KernelDef& k, int ft) {   // ft < 0: synthetic shapes, every ty
     } else {
       for (size_t i = 0; i < 16; ++i) ctr0[i] = 0x7FFFFFFFu;
     }
-    p.bufs.push_back(BufferSpec{"ctr", Role::Input, 1024, iq::bytes_of(ctr0)});
+    p.bufs.push_back(BufferSpec{"ctr", Role::Input, ctr0.size() * 4, iq::bytes_of(ctr0)});
     const size_t ybuf = wr ? 11 : 6;   // the buffer that carries the kernel's result
     p.checks = {Check{ybuf, Elem::F32, 1e-30, 0.0}};
     std::vector<uint32_t> distinct;
@@ -211,11 +226,11 @@ void define_down(KernelDef& k, int ft) {   // ft < 0: synthetic shapes, every ty
       if (std::find(distinct.begin(), distinct.end(), ids[i]) == distinct.end()) distinct.push_back(ids[i]);
     p.weight_bytes = uint64_t(blocks_per_expert) / 4 * ti.tile_bytes * distinct.size();
     p.note = label + strf(", %zu distinct experts, %.2f MB", distinct.size(), p.weight_bytes / 1e6);
-    const uint32_t wgs = c.variant.u32("wg"), sps = c.variant.u32("sps");
+    const uint32_t wgs = c.variant.u32("wg"), sps = c.variant.u32("sps"), rpg = c.variant.u32("rpg");
     const bool win = c.variant.get("win") != 0;
     const uint32_t stride = static_cast<uint32_t>(uint64_t(blocks_per_expert) / 4 * ti.tile_bytes);   // GPU bytes of one expert
     p.launches = [=](const std::vector<uint64_t>& a, unsigned) {
-      return std::vector<Launch>{Launch::make(PC{a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[10], a[11], a[9], a[12], stride, kLoStride, 128u * cols, 128u}, (win ? 1024u : sps == 8 ? 1024 / (wgs / 32) : 1024u))};
+      return std::vector<Launch>{Launch::make(PC{a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[10], a[11], a[9], a[12], stride, kLoStride, 128u * cols, 128u}, (win ? 1024u / rpg : sps == 8 ? 1024 / (wgs / 32) : 1024u))};
     };
     auto dq = std::make_shared<std::map<uint32_t, std::vector<float>>>();
     auto ref_row = [=](const std::vector<float>& D, uint32_t cc, uint32_t row, double* abs_sum) {   // y[cc][row] in double

@@ -112,9 +112,9 @@ class PrintSink final : public server::EventSink {
 
 int cmd_generate(int argc, char** argv, int from) {
   Args a(argc, argv, from,
-         {"backend", "model", "ngram", "ctx", "threads", "ref-mode", "draft", "drafter", "prompt", "prompt-file", "tokens-file", "chat-json", "system", "effort",
+         {"backend", "model", "ngram", "ctx", "threads", "ref-mode", "draft", "drafter", "window-rows", "prompt", "prompt-file", "tokens-file", "chat-json", "system", "effort",
           "n", "temp", "top-p", "top-k", "presence-penalty", "frequency-penalty", "repeat-penalty", "seed", "stop", "stats-json", "ids-out"},
-         {"raw", "hide-reasoning", "no-cache", "progress", "help", "h"});
+         {"raw", "hide-reasoning", "no-cache", "progress", "help", "h", "no-infinity-cache", "infinity-cache"});
   if (a.flag("help") || a.flag("h")) {
     usage();
     return 0;

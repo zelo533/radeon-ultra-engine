@@ -27,7 +27,7 @@ void define_mv(KernelDef& k, uint32_t kk) {   // kk = 2048 or 4096: the K of the
   k.shader = "dec_iq_mv";
   k.doc = "dense mat-vec for i-quant matrices in LTL (IQ4_XS attn_qkv_gate / attn_q / ssm_out / attn_output), COLS columns, plain or ring-slot output";
   k.spec_axis("wg", 0, {64, 128, 256}, 128);
-  k.spec_axis("cols", 1, {1, 2, 4, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("rw", 2, {1, 2, 4}, 1);
   k.spec_axis("tpr", 3, {kk / 1024}, kk / 1024);
   k.spec_axis("epi", 4, {0, 1}, 0);   // 1: residual write-back epilogue instead of the row store (rows = 2048, no ring); buffers rin / lo / rout

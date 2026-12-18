@@ -29,8 +29,8 @@ static void serve_usage() {
 
 int cmd_serve(int argc, char** argv, int from) {
   Args a(argc, argv, from,
-         {"backend", "model", "ngram", "ctx", "threads", "ref-mode", "draft", "drafter", "host", "port", "slots", "key-file", "default-effort", "served-model-name"},
-         {"quiet", "help", "h", "allow-special-in-messages"});
+         {"backend", "model", "ngram", "ctx", "threads", "ref-mode", "draft", "drafter", "window-rows", "host", "port", "slots", "key-file", "default-effort", "served-model-name"},
+         {"quiet", "help", "h", "allow-special-in-messages", "no-infinity-cache", "infinity-cache"});
   if (a.flag("help") || a.flag("h")) {
     serve_usage();
     return 0;

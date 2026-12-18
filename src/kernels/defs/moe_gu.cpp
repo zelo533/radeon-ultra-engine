@@ -12,6 +12,7 @@
 #include <numeric>
 
 #include "kernels/defs/dec_iq_host.hpp"
+#include "kernels/defs/moe_plan_ref.hpp"
 #include "kernels/kernel.hpp"
 #include "kernels/support/fixtures.hpp"
 #include "quant/quant.hpp"
@@ -63,24 +64,32 @@ namespace {
 void define_gu(KernelDef& k, int ft) {   // ft < 0: synthetic shapes, every type; else the real layers of type ft
   k.doc = "routed experts gate/up (8 experts of 512 x 2048, LTL i-quants) + SwiGLU + act32, with the redundant top-8 router prologue";
   k.spec_axis("wg", 0, {64, 128, 256, 512, 1024}, ft == 6 ? 256 : 128);   // 32 / (wg / 32) hidden rows per wave; needs wg / 32 >= cols
-  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("dbg", 2, {0, 1}, 0);
   k.spec_axis("sync", 5, {0, 1}, 0);   // 1: signal the published ids (counter 0) and the end of every workgroup (counter 1) to a consumer in the same stage
   k.spec_axis("dec1", 6, {0, 1}, 0);   // cols > 1: decode every tile once, dot it with every column that selected the expert (dec_iq.glsl iq_decode / iq_dotdec)
   k.spec_axis("actl", 4, {0, 1, 2}, 0);   // cols > 1, pipe = 1: the act32 of all (1) or of the matching (2) columns staged in shared memory once per workgroup
+  k.spec_axis("plan", 9, {0, 1}, 0);   // cols > 1: the routing comes from a plan computed beforehand (moe_plan: the buffer ctr is an INPUT here, computed by the CPU reference), ids / wts are not written
   k.spec_axis("late", 7, {0, 1}, 0);   // cols > 1: codebook copy to shared memory after the plan, only in the workgroups that decode
+  k.spec_axis("pro", 8, {0, 1}, 0);   // cols 1, pipe 1, wg 128, shared-memory codebook: the codebook words are requested first and stored behind the first weight loads
+  k.spec_axis("ko", 15, {0, 1, 2, 4, 8, 16, 15, 31}, 0);   // PROFILING ONLY (wrong results, RUE_IQ_CONTROL=1): knock-outs of the per-column work, see moe_gu.comp
   k.spec_axis("pipe", 3, {0, 1}, ft == 6 ? 0 : 1);   // 1: software-pipelined loop over the hidden rows of a wave (fewer VGPRs, more waves resident)
   k.shader = "moe_gu";
   if (ft < 0) k.shader_axis("t", {0, 1, 2, 3, 4, 5, 6, 7}, 0);
   else k.shader_axis("t", {ft}, ft);
-  k.shader_axis("tbl", {0, 1, 2, 3, 4, 5}, ft == 6 ? 0 : 4);   // 0 constant data, 1 shared-memory codebook, 2 CONTROL: no look-ups, 3/4: sign mask table (const / LDS codebook), 5 CONTROL: no decoding
+  if (ft == 6) k.shader_axis("tbl", {0, 1, 2, 3, 4, 5}, 0);
+  else k.shader_axis("tbl", {0, 1, 2, 3, 4, 5, 6}, 4);   // 0 constant data, 1 shared-memory codebook, 2 CONTROL: no look-ups, 3/4: sign mask table (const / LDS codebook), 5 CONTROL: no decoding, 6: shared-memory codebook, signs of 8 weights at a time (dec1 = 1)
   k.subgroup_axis("wave", {32}, 32);
   k.kinds = {"random", "adversarial", "rowexact", "rowmix"};   // rowexact: every column = column 0; rowmix: column 0 fixed, the others random
   k.valid = [](const Params& v, const Params& s) {
     // constant-data codebooks inside the non-unrolled loop of pipe=1 are copied to scratch (200x slower): only shared-memory codebooks or the controls
-    if (v.get("pipe") == 1 && v.get("tbl") != 1 && v.get("tbl") != 4 && v.get("tbl") != 2 && v.get("tbl") != 5) return false;
+    if (v.get("pipe") == 1 && v.get("tbl") != 1 && v.get("tbl") != 4 && v.get("tbl") != 2 && v.get("tbl") != 5 && v.get("tbl") != 6) return false;
+    if (v.get("tbl") == 6 && (v.get("dec1") != 1 || v.get("t") == 1 || v.get("t") == 6 || v.get("t") == 7)) return false;
     if (v.get("pipe") == 1 && v.get("t") == 6) return false;
     if (v.get("late") == 1 && v.get("cols") == 1) return false;
+    if (v.get("ko") != 0 && (env_str("RUE_IQ_CONTROL") != "1" || v.get("pipe") != 1 || v.get("cols") < 2)) return false;   // knock-outs compute wrong numbers: bench only
+    if (v.get("pro") == 1 && (v.get("cols") != 1 || v.get("pipe") != 1 || v.get("wg") != 128 || (v.get("tbl") != 1 && v.get("tbl") != 4))) return false;   // the split copy needs 128 threads and a shared-memory codebook
+    if (v.get("plan") == 1 && (v.get("cols") == 1 || v.get("sync") != 0)) return false;
     if (v.get("dec1") == 1 && (v.get("t") == 6 || v.get("t") == 7 || v.get("cols") == 1)) return false;   // no decode/dot split for IQ1_M and the control type
     if (v.get("actl") != 0 && (v.get("pipe") != 1 || v.get("cols") == 1)) return false;
     if (v.get("wg") / 32 < v.get("cols")) return false;           // one wave per column in the plan / epilogue (a violation would read an uninitialised plan: out-of-range addresses)
@@ -195,8 +204,20 @@ void define_gu(KernelDef& k, int ft) {   // ft < 0: synthetic shapes, every type
     p.bufs.push_back(BufferSpec{"hs", Role::Output, size_t(cols) * 8 * 32 * 4, {}});
     p.bufs.push_back(BufferSpec{"dbg_i", Role::Output, cs->dbg ? size_t(cols) * 8 * 2 * 512 * 64 * 4 : 16, {}});
     p.bufs.push_back(BufferSpec{"dbg_f", Role::Output, cs->dbg ? size_t(cols) * 8 * 512 * 2 * 4 : 16, {}});
-    p.bufs.push_back(BufferSpec{"ctr", Role::Output, 1024, {}});   // poisoned (0xCDCDCDCD) before the run: the counters must have advanced by the signal counts
-    p.checks = {Check{6, Elem::U32, 0, 0}, Check{7, Elem::F32, 1e-30, 5e-6}};
+    const bool planned = c.variant.get("plan") != 0;
+    if (planned) {   // the plan of include/moe_plan.glsl
+      std::vector<uint32_t> idv(size_t(cols) * 8);
+      for (uint32_t cc = 0; cc < cols; ++cc) {
+        float wv[8];
+        ref_route(&cs->logits[size_t(cc) * 256], &idv[size_t(cc) * 8], wv);
+      }
+      const std::vector<uint32_t> pl = ref_window_plan(idv, cols);
+      p.bufs.push_back(BufferSpec{"ctr", Role::Input, pl.size() * 4, iq::bytes_of(pl)});
+      p.checks = {};
+    } else {
+      p.bufs.push_back(BufferSpec{"ctr", Role::Output, 1024, {}});   // poisoned (0xCDCDCDCD) before the run: the counters must have advanced by the signal counts
+      p.checks = {Check{6, Elem::U32, 0, 0}, Check{7, Elem::F32, 1e-30, 5e-6}};
+    }
 
     // bytes one call streams: the distinct experts the columns select (gate + up)
     std::vector<uint32_t> distinct;
@@ -229,7 +250,7 @@ void define_gu(KernelDef& k, int ft) {   // ft < 0: synthetic shapes, every type
         if (ct[0] != 0xCDCDCDCDu + cols) return strf("sync: counter 0 (ids published) advanced by %u, expected %u", ct[0] - 0xCDCDCDCDu, cols);
         if (ct[1] != 0xCDCDCDCDu + 128u * cols) return strf("sync: counter 1 (workgroups done) advanced by %u, expected %u", ct[1] - 0xCDCDCDCDu, 128u * cols);
       }
-      if (c.variant.get("sync") == 0 && cols > 1) {   // the window plan for moe_down (word 0: U; per rank: expert id, masks of the pairs c * 8 + s that selected it)
+      if (c.variant.get("sync") == 0 && !planned && cols > 1 && cols <= 8) {   // the window plan (windows up to 8 columns: the plan has room for 64 pairs) for moe_down (word 0: U; per rank: expert id, masks of the pairs c * 8 + s that selected it)
         const uint32_t* pl = reinterpret_cast<const uint32_t*>(got[13].data());
         std::vector<uint32_t> idv(size_t(cols) * 8);
         for (uint32_t cc = 0; cc < cols; ++cc) {
@@ -362,8 +383,6 @@ void define_gu(KernelDef& k, int ft) {   // ft < 0: synthetic shapes, every type
         auto col_words = [&](uint32_t cc) {
           std::vector<uint8_t> v;
           auto add = [&](const uint8_t* p0, size_t n) { v.insert(v.end(), p0, p0 + n); };
-          add(got[6].data() + cc * 32, 32);
-          add(got[7].data() + cc * 32, 32);
           add(got[8].data() + size_t(cc) * 8 * 512, 8 * 512);
           add(got[9].data() + size_t(cc) * 8 * 64, 8 * 64);
           add(got[10].data() + size_t(cc) * 8 * 128, 8 * 128);
@@ -374,6 +393,11 @@ void define_gu(KernelDef& k, int ft) {   // ft < 0: synthetic shapes, every type
           for (uint32_t cc = 1; cc < cols; ++cc)
             if (col_words(cc) != w0) return strf("row-exact: column %u differs from column 0 although the inputs are identical", cc);
         std::string r = iq::golden_compare(strf("moe_gu/%d/%s/nexp%u", tid, c.kind.c_str(), cs->nexp), w0);
+        if (r.empty() && !planned) {   // the routing words (with a plan they are the plan kernel's)
+          std::vector<uint8_t> route(got[6].data(), got[6].data() + 32);
+          route.insert(route.end(), got[7].data(), got[7].data() + 32);
+          r = iq::golden_compare(strf("moe_gu.route/%d/%s/nexp%u", tid, c.kind.c_str(), cs->nexp), route);
+        }
         if (!r.empty()) return r + strf(" (cols %u)", cols);
       }
       return "";

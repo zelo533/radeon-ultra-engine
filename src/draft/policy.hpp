@@ -77,6 +77,14 @@ int conf_bin(double conf);               // floor(8 conf), clamped to 0..7
 int copy_len_bin(int match_len);         // 8-15 -> 0, 16-31 -> 1, 32-63 -> 2, 64+ -> 3 (shorter: -1)
 int pos_bucket(int pos1);                // 1-based proposal position -> 0..15
 
+// A table of calibrated acceptance P(proposal j accepted | 1..j-1 accepted) of one model drafter by regime, confidence bin and position (1..kPriorPos; later positions use the last column), measured
+// offline on recorded texts. `set[r]` = the regime has values. Used as the PRIOR of the cell (bin, position): the live statistics move away from it with weight `weight` observations.
+constexpr int kPriorPos = 8;
+struct PriorTable {
+  bool set[3] = {false, false, false};
+  float p[3][kConfBins][kPriorPos] = {};
+};
+
 class AcceptStats {
  public:
   AcceptStats();
@@ -88,6 +96,8 @@ class AcceptStats {
   // bin's own value instead of the (drafter, regime) constant, so that a rare low-confidence proposal is not assumed to be as good as the drafter's average one.
   void set_conf_prior(int drafter, bool on) { conf_prior_[drafter] = on; }
   static double conf_bin_prior(int bin);   // prior hit rate of confidence bin `bin`
+  // A calibrated table replaces the bin's own prior and the pooling over positions for this (drafter, regime): p = (hits + weight x table) / (seen + weight) per cell.
+  void set_prior_table(int drafter, const PriorTable& t, double weight);
   void set_decay(double d) { decay_ = d; }
   void set_prior_weight(double w) { w_ = w; }
 
@@ -110,6 +120,8 @@ class AcceptStats {
   double prior_[kNumDrafters][kNumRegimes];
   double copy_prior_[4];
   bool conf_prior_[kNumDrafters] = {false, false, false};
+  PriorTable table_[kNumDrafters];
+  double table_w_[kNumDrafters] = {0, 0, 0};
   double decay_ = 0.97, w_ = 6.0;
 };
 
@@ -131,6 +143,9 @@ struct PolicyConfig {
   int dflash2_rows = 7;              // proposals of one DFlash2 block
   int copy_min_len = 8, copy_max = 127;
   int copy_cap_start = 16, copy_cap_max = 32;   // window cap of the first wide copy window, then after a fully accepted one
+  // Windows above 8 rows only behind a match of at least this length: shorter matches break off early and the added rows are wasted (rue-copy-study on recorded agent sessions: 16 rows everywhere
+  // -0.15 % over a session, from 24 tokens on +0.2 %; whole-file rewrites +17 % in both forms). No effect while the window cap is 8.
+  int copy_wide_min_len = 24;
   // plain fallback (Cascade test-and-set): 8 rounds below 1.02 x plain -> 16 plain rounds -> probe
   double plain_margin = 1.02;
   int bad_rounds = 8, hold_rounds = 16;
@@ -144,10 +159,19 @@ struct PolicyConfig {
   bool skip_model_on_copy_streak = true;
   int copy_streak_needed = 2;
   bool allow_hybrid = true;          // a copy continuation extends model proposals that agree with it
-  // The cut k maximises E(k) - lambda ms(k), lambda = the tokens per ms the loop achieves with this model drafter (its rate EWMA): the rule that maximises the long-run rate sum(E) / sum(ms)
-  // of a renewal process, where `max E / ms` per round (false) prefers windows that are too short when a round starts with doubtful proposals. Replay on the DFlash2 trace of
-  // Measured with the drafter round trace: +0.6 % with today's window rows, +2 % when a row costs 70 % of today's.
+  // The cut k of MTP offers maximises E(k) - lambda ms(k), lambda = the tokens per ms the loop achieves with this model drafter (its rate EWMA): the rule that maximises the long-run rate sum(E) / sum(ms)
+  // of a renewal process; false = the plain ratio E / ms of the round, which prefers shorter windows when a round starts with doubtful proposals. For DFlash2 offers the ratio measured better
+  // (lambda_rule_dflash2 below), for MTP offers the two are within 0.6 % in replay.
   bool lambda_rule = true;
+  // The lambda of that rule is lambda_scale x the achieved rate (1 = the renewal-reward value; smaller values cut later, 0 verifies every proposal). Ignored by the ratio rule.
+  double lambda_scale = 1.0;
+  // DFlash2 offers: the same rule with its own switch. The plain ratio is the default for them (replay: +1.4 % code, +2.6 % thinking, +4 % sampled code of the benchmark requests, +3 to +5 % over
+  // 33 recorded texts; the card agreed in an interleaved A/B).
+  bool lambda_rule_dflash2 = false;
+  double ratio_scale = 1.0;          // without the lambda rule: lambda = ratio_scale x the round's best ratio E / ms (1 = the plain ratio rule)
+  // Calibrated acceptance tables of the model drafters (null = the bin's own prior) and their weight in observations. Not used by the engine: on held-out texts they did not hold (replay), but rue-policy-sweep builds and tests them.
+  const PriorTable* prior_table[kNumDrafters] = {nullptr, nullptr, nullptr};
+  double prior_table_weight = 24.0;
 };
 
 struct Decision {

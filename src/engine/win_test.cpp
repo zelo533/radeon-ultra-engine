@@ -7,10 +7,14 @@
 //                                    the token stream and the final state equal plain decode  (--prompt code|think|bench --tokens N [--temp T --seed S])
 //   rue-wintest --mode cross     (c) logits-form windows across position 2,051 (--p0 2030) or at --p0 8000 (long context: --kv 8448): committed rows' logits against plain steps
 //   rue-wintest --mode features  (d) the row features (r_final, taps) of committed rows against the parity executor's plain step
-//   rue-wintest --mode cost      cost of verify(W), W = 1..8, at --ctx positions (all drafts accepted and none accepted), JSON in the policy's cost-table format (--json FILE)
-//   rue-wintest --mode profile   stage-group profile of a pass of width W = 1..8
+//                                    --wmin 9 --wmax 16: the wide windows (every accept count, or --sparse-nacc: 0, 1, W/2, W-2, W-1); --at P: the windows start at position P of a long context
+//                                    (2,030 / 2,040 = windows cut at 2,051, 2,051 = the first sparse window, 8,000); a K-list head is served only up to 8 rows (WindowVerifier::kKlistRows)
+//   rue-wintest --mode cost      cost of verify(W), W = 1..16 (--wmin / --wmax), at --ctx positions (all drafts accepted and none accepted), JSON in the policy's cost-table format (--json FILE)
+//   rue-wintest --mode profile   stage-group profile of a pass of width W = 1..16
+//   rue-wintest --mode warm      start-up: plans and pipelines of every width up to --wmax, time and workspace bytes
 // Exit code 0 only when every check passed. Everything needs the card (label gpu;model).
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -165,9 +169,12 @@ struct Rig {
   explicit Rig(const GpuCoreOptions& o) : core(o) {}
   unsigned rec_threads = 1;
   double split_us = 0;
+  uint32_t max_width = 8;
+  uint32_t chain_wlo = 1, chain_whi = 8;   // widths of the windows of mode chain (uniform)
   void make_verifier(bool logits) {
     wv.reset();
     WindowOptions wo;
+    wo.max_width = max_width;
     wo.logits = logits;
     wo.split_us = split_us;
     wo.record_threads = rec_threads;
@@ -190,12 +197,26 @@ void check(bool ok, const std::string& what) {
   }
 }
 
+// A context of n tokens made of the two campaign prompts and their generated text, repeated.
+std::vector<uint32_t> long_context(GpuCore& core, uint32_t n) {
+  Prompt code = load_prompt("code", core), think = load_prompt("think", core);
+  std::vector<uint32_t> ctx;
+  while (ctx.size() < n) {
+    for (const Prompt* q : {&code, &think}) {
+      ctx.insert(ctx.end(), q->ids.begin(), q->ids.end());
+      ctx.insert(ctx.end(), q->extra.begin(), q->extra.end());
+    }
+  }
+  ctx.resize(n);
+  return ctx;
+}
+
 // ---- (a) the 35 accept cases -----------------------------------------------------------------------------------------------------------------------
-int mode_cases(Rig& rig, const Prompt& pr, bool production, const SamplingParams& sp = SamplingParams{}) {
+int mode_cases(Rig& rig, const Prompt& pr, bool production, const SamplingParams& sp = SamplingParams{}, uint32_t wlo = 2, uint32_t whi = 8, bool sparse_nacc = false) {
   GpuCore& core = rig.core;
   rig.make_verifier(!production);
   WindowVerifier& wv = *rig.wv;
-  const uint32_t K = 16;
+  const uint32_t K = std::max<uint32_t>(16, whi + std::max<uint32_t>(8, whi - 1) + 1);   // the plain continuation: the widest window + the plain steps after it
   rig.start(pr.ids);
   const uint32_t anchor = pr.ids.back();
   const uint32_t p0 = core.seq().pos;
@@ -234,10 +255,16 @@ int mode_cases(Rig& rig, const Prompt& pr, bool production, const SamplingParams
   for (uint32_t k = 0; k < 8; ++k) std::printf(" %u", tok[k]);
   std::printf("\n");
   std::mt19937_64 rng(12345);
-  int cases = 0, ok_cases = 0;
-  for (uint32_t W = 2; W <= 8; ++W) {
+  int cases = 0, ok_cases = 0, skipped = 0;
+  for (uint32_t W = wlo; W <= whi; ++W) {
     for (uint32_t nacc = 0; nacc < W; ++nacc) {
+      // sparse_nacc (wide windows): the accept counts that exercise every distinct situation: none, one, a middle, the last but one, all
+      if (sparse_nacc && !(nacc == 0 || nacc == 1 || nacc == W / 2 || nacc + 2 == W || nacc + 1 == W)) continue;
       const int before = g_failed;
+      if (W > wv.max_rows_for(kmode ? sp : greedy_params())) {   // cut by the dense / sparse boundary, or a K-list head (8 rows)
+        ++skipped;
+        break;
+      }
       core.seq().restore(snap);
       wv.reset();
       core.pen_reset();
@@ -268,7 +295,7 @@ int mode_cases(Rig& rig, const Prompt& pr, bool production, const SamplingParams
         }
       } else {
         // the winning logit of every committed row: the fused head returns the exact logit of its token
-        volatile const uint32_t* a = core.result_buffer().as<volatile uint32_t>(2048);
+        volatile const uint32_t* a = core.result_buffer().as<volatile uint32_t>(WindowVerifier::accept_offset());
         for (uint32_t r = 0; r <= nacc; ++r) {
           float want = tokv[r], got;
           uint32_t bits = a[2 + W + r];
@@ -276,9 +303,11 @@ int mode_cases(Rig& rig, const Prompt& pr, bool production, const SamplingParams
           check(std::memcmp(&want, &got, 4) == 0, tag + strf(": row %u logit %.9g vs plain %.9g", r, got, want));
         }
       }
-      // 8 plain steps after the window (the first one flushes the recurrent state)
+      // plain steps after the window (the first one flushes the recurrent state): 8, and at least as many as it takes to rewrite the ring slots of the rejected rows (a window wider than
+      // m + 8 leaves rows of a rejected suffix in slots that nobody reads, the state hash covers them)
       const uint32_t m = nacc + 1;
-      for (uint32_t j = 0; j < 8; ++j) {
+      const uint32_t nplain = std::max<uint32_t>(8, W - m);
+      for (uint32_t j = 0; j < nplain; ++j) {
         const uint32_t k = m + j;
         core.step(tok[k - 1], HeadMode::Logits);
         std::vector<float> l = core.read_logits();
@@ -288,13 +317,14 @@ int mode_cases(Rig& rig, const Prompt& pr, bool production, const SamplingParams
           check(false, tag + strf(": plain step %u after the window: logits differ in %u words", j, nd));
         }
       }
-      StateHash h = hash_state(core, p0 + m + 8);
-      check(h == hs[m + 8], tag + ": sequence state differs after the window + 8 plain steps in:" + diff_hash(h, hs[m + 8]));
+      StateHash h = hash_state(core, p0 + m + nplain);
+      check(h == hs[m + nplain], tag + strf(": sequence state differs after the window + %u plain steps in:", nplain) + diff_hash(h, hs[m + nplain]));
       ++cases;
       if (g_failed == before) ++ok_cases;
     }
   }
-  std::printf("[cases %s] %d of %d cases bit-identical\n", production ? "production head" : "logits form", ok_cases, cases);
+  std::printf("[cases %s] %d of %d cases bit-identical%s\n", production ? "production head" : "logits form", ok_cases, cases, skipped ? strf(" (%d widths not run: above the rows the verifier serves at p0 = %u for this sampling)", skipped, p0).c_str() : "");
+  if (kmode) check(wv.max_rows_for(sp) <= WindowVerifier::kKlistRows, "the K-list head is offered windows of more than 8 rows");
   return 0;
 }
 
@@ -356,7 +386,7 @@ int mode_chain(Rig& rig, const Prompt& pr, uint32_t ntok, const SamplingParams& 
   while (core.seq().pos < p0 + ntok) {
     const uint32_t p = core.seq().pos;
     if (windows % 25 == 0) alpha = alphas[rng() % 7];
-    uint32_t W = std::min<uint32_t>(1 + rng() % 8, wv.max_rows());
+    uint32_t W = std::min<uint32_t>(rig.chain_wlo + rng() % (rig.chain_whi - rig.chain_wlo + 1), wv.max_rows_for(sp));
     W = std::min<uint32_t>(W, p0 + ntok - p);
     std::vector<uint32_t> rows(W);
     rows[0] = p == p0 ? anchor : ref[p - p0 - 1];
@@ -405,15 +435,7 @@ int mode_chain(Rig& rig, const Prompt& pr, uint32_t ntok, const SamplingParams& 
 // ---- (c) windows across position 2,051 / at long context, logits form, every committed row against the plain step ---------------------------------------------
 int mode_cross(Rig& rig, uint32_t p0, uint32_t ntok, uint64_t seed) {
   GpuCore& core = rig.core;
-  Prompt code = load_prompt("code", core), think = load_prompt("think", core);
-  std::vector<uint32_t> ctx;
-  while (ctx.size() < p0 + 1) {
-    for (const Prompt* q : {&code, &think}) {
-      ctx.insert(ctx.end(), q->ids.begin(), q->ids.end());
-      ctx.insert(ctx.end(), q->extra.begin(), q->extra.end());
-    }
-  }
-  ctx.resize(p0 + 1);
+  std::vector<uint32_t> ctx = long_context(core, p0 + 1);
   rig.make_verifier(true);
   WindowVerifier& wv = *rig.wv;
   double t0 = now_s();
@@ -438,8 +460,9 @@ int mode_cross(Rig& rig, uint32_t p0, uint32_t ntok, uint64_t seed) {
   uint32_t windows = 0, rows_checked = 0, cut = 0;
   while (core.seq().pos < p0 + ntok) {
     const uint32_t p = core.seq().pos;
-    uint32_t W = std::min<uint32_t>(2 + rng() % 7, wv.max_rows());
-    if (W < 2 + rng() % 7 && W < 8 && p < 2051 && p + 8 > 2051) ++cut;   // the width was cut by the dense / sparse boundary
+    const uint32_t wlo = std::max<uint32_t>(2, rig.chain_wlo), whi = std::max(wlo, rig.chain_whi);   // widths of the windows: 2..8, or --chain-wlo / --chain-whi
+    uint32_t W = std::min<uint32_t>(wlo + rng() % (whi - wlo + 1), wv.max_rows());
+    if (W < wlo + rng() % (whi - wlo + 1) && W < whi && p < 2051 && p + whi > 2051) ++cut;   // the width was cut by the dense / sparse boundary
     W = std::min<uint32_t>(W, p0 + ntok - p);
     std::vector<uint32_t> rows(W);
     rows[0] = p == p0 ? anchor : tok[p - p0 - 1];
@@ -577,7 +600,7 @@ std::vector<CostRow> cost_table(Rig& rig, const std::vector<uint32_t>& ctx, int 
   Snapshot snap;
   core.seq().snapshot(snap);
   // the plain continuation, long enough for 8 rows x (reps + 3) windows
-  const uint32_t N = 8 * (reps + 4) + 8;
+  const uint32_t N = kMaxCols * (reps + 4) + kMaxCols;
   std::vector<uint32_t> ref(N);
   uint32_t feed = anchor;
   const HeadChoice hc = choose_head(sp);
@@ -588,7 +611,7 @@ std::vector<CostRow> cost_table(Rig& rig, const std::vector<uint32_t>& ctx, int 
     feed = ref[i];
   }
   core.pen_reset();
-  std::vector<CostRow> out(9);
+  std::vector<CostRow> out(kMaxCols + 1);
   std::mt19937_64 rng(7);
   for (uint32_t W = wmin; W <= wmax; ++W) {
     for (int mode = 0; mode < 2; ++mode) {   // 0: true drafts (all accepted), 1: garbage (m = 1)
@@ -637,7 +660,10 @@ int main(int argc, char** argv) {
     CliSampling cs;
     int reps = 24;
     uint32_t wmin = 1, wmax = 8;
-    bool logits_form = false;
+    bool logits_form = false, sparse_nacc = false;
+    int forms = 3;
+    uint32_t at = 0;   // cases: the windows start at this position of a long context (0 = the prompt's end)
+    uint32_t chain_wlo = 1, chain_whi = 8;
     unsigned rec_threads_arg = 1;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
@@ -663,6 +689,11 @@ int main(int argc, char** argv) {
       else if (a == "--wmin") wmin = static_cast<uint32_t>(std::atoi(val().c_str()));
       else if (a == "--wmax") wmax = static_cast<uint32_t>(std::atoi(val().c_str()));
       else if (a == "--json") json_out = val();
+      else if (a == "--sparse-nacc") sparse_nacc = true;
+      else if (a == "--chain-wlo") chain_wlo = static_cast<uint32_t>(std::atoi(val().c_str()));
+      else if (a == "--chain-whi") chain_whi = static_cast<uint32_t>(std::atoi(val().c_str()));
+      else if (a == "--at") at = static_cast<uint32_t>(std::atoi(val().c_str()));
+      else if (a == "--forms") forms = std::atoi(val().c_str());   // cases: 1 = logits form, 2 = production head, 3 = both (default)
       else if (a == "--split-us") split_us = std::atof(val().c_str());
       else if (a == "--logits") logits_form = true;
       else if (a == "--rec-threads") rec_threads_arg = static_cast<unsigned>(std::atoi(val().c_str()));
@@ -675,11 +706,19 @@ int main(int argc, char** argv) {
     Rig rig(go);
     rig.rec_threads = rec_threads_arg;
     rig.split_us = split_us;
+    rig.max_width = std::max<uint32_t>(std::max<uint32_t>(8, wmax), chain_whi);
+    rig.chain_wlo = chain_wlo;
+    rig.chain_whi = chain_whi;
     std::printf("rue-wintest: %s, kv %u cells\n", rig.core.report().device.c_str(), kv);
     if (mode == "cases" || mode == "all") {
       Prompt pr = load_prompt(prompt, rig.core);
-      mode_cases(rig, pr, false);
-      mode_cases(rig, pr, true, cli_params(cs));
+      if (at > 0) {
+        pr.name = strf("long context at %u", at);
+        pr.ids = long_context(rig.core, at + 1);
+      }
+      const uint32_t wlo = std::max<uint32_t>(2, wmin);   // widths above 8 (--wmin 9 --wmax 16 --sparse-nacc): the accept counts that differ in kind, not all of them
+      if (forms & 2) mode_cases(rig, pr, true, cli_params(cs), wlo, wmax, sparse_nacc);
+      if (forms & 1) mode_cases(rig, pr, false, SamplingParams{}, wlo, wmax, sparse_nacc);
     }
     if (mode == "features" || mode == "all") mode_features(rig, load_prompt(prompt, rig.core));
     if (mode == "chain" || mode == "all") {
@@ -696,6 +735,17 @@ int main(int argc, char** argv) {
       }
     }
     if (mode == "cross") mode_cross(rig, p0, ntok, 99);
+    if (mode == "warm") {   // start-up cost of the verifier: warm() builds the plans of every width up to --wmax (dense, sparse and K-list) and measures each once
+      rig.make_verifier(false);
+      const size_t pipes0 = rig.core.pipelines().pipeline_count();
+      const auto t0 = std::chrono::steady_clock::now();
+      rig.wv->warm();
+      const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      uint32_t plans = 0;
+      const uint64_t bytes = rig.wv->workspace_bytes(&plans);
+      std::printf("[warm] widths 1..%u: %.2f s, %u plans, %zu pipelines (%.2f s of pipeline creation, total of the process), workspaces %.1f MiB\n", rig.max_width, s, plans,
+                  rig.core.pipelines().pipeline_count() - pipes0, rig.core.pipelines().total_create_ms() / 1e3, bytes / 1048576.0);
+    }
     if (mode == "cost") {
       Prompt pr = load_prompt("code", rig.core);
       std::vector<uint32_t> c = pr.ids;
@@ -713,11 +763,11 @@ int main(int argc, char** argv) {
       if (!json_out.empty()) {
         FILE* f = std::fopen(json_out.c_str(), "w");
         std::fprintf(f, "{\"ctx\": %u, \"gpu_all_accepted_ms\": [", ctx);
-        for (uint32_t w = 1; w <= 8; ++w) std::fprintf(f, "%s%.4f", w > 1 ? ", " : "", t[w].gpu_all / 1e3);
+        for (uint32_t w = wmin; w <= wmax; ++w) std::fprintf(f, "%s%.4f", w > wmin ? ", " : "", t[w].gpu_all / 1e3);
         std::fprintf(f, "], \"gpu_none_accepted_ms\": [");
-        for (uint32_t w = 1; w <= 8; ++w) std::fprintf(f, "%s%.4f", w > 1 ? ", " : "", t[w].gpu_none / 1e3);
+        for (uint32_t w = wmin; w <= wmax; ++w) std::fprintf(f, "%s%.4f", w > wmin ? ", " : "", t[w].gpu_none / 1e3);
         std::fprintf(f, "], \"wall_all_accepted_ms\": [");
-        for (uint32_t w = 1; w <= 8; ++w) std::fprintf(f, "%s%.4f", w > 1 ? ", " : "", t[w].wall_all / 1e3);
+        for (uint32_t w = wmin; w <= wmax; ++w) std::fprintf(f, "%s%.4f", w > wmin ? ", " : "", t[w].wall_all / 1e3);
         std::fprintf(f, "]}\n");
         std::fclose(f);
       }
@@ -733,20 +783,20 @@ int main(int argc, char** argv) {
       uint32_t feed = c.back();
       Snapshot snap;
       rig.core.seq().snapshot(snap);
-      for (int i = 0; i < 8; ++i) {
+      for (uint32_t i = 0; i < kMaxCols; ++i) {
         feed = rig.core.step(feed, HeadMode::Greedy).token;
         plain.push_back(feed);
       }
       rig.core.seq().restore(snap);
       rig.wv->reset();
-      for (uint32_t W = 1; W <= 8; ++W) {
+      for (uint32_t W = wmin; W <= wmax; ++W) {
         std::vector<uint32_t> rows(W);
         rows[0] = c.back();
         for (uint32_t r = 1; r < W; ++r) rows[r] = plain[r - 1];
         std::vector<std::pair<std::string, double>> groups, stages;
         std::string tab = rig.wv->profile(W, rows, cs.temp > 0 ? cli_params(cs) : greedy_params(), &groups, &stages);
         std::sort(stages.begin(), stages.end(), [](auto& a, auto& b) { return a.second > b.second; });
-        if (W == 2 || W == 8) {
+        if (W == 2 || W == 8 || W == wmax) {
           std::printf("== slowest stages at W=%u:", W);
           for (size_t i = 0; i < 10 && i < stages.size(); ++i) std::printf(" %s %.0f;", stages[i].first.c_str(), stages[i].second);
           std::printf("\n");

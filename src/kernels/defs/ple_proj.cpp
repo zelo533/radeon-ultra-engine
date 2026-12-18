@@ -20,7 +20,7 @@ constexpr uint32_t kStride = 2304;   // bytes between the raw rows of two column
 RUE_KERNEL(ple_proj) {
   k.doc = "n-gram projections: key = ple_key . emb (8192), value = ple_value . emb (2048), emb decoded from 16 raw Q8_0 rows";
   k.spec_axis("wg", 0, {64, 128, 256, 512}, 256);
-  k.spec_axis("cols", 1, {1, 2, 3, 5, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("rndbf", 2, {0, 1}, 0);
   k.spec_axis("gc", 3, {2, 4}, 4);
   k.spec_axis("pre", 4, {0, 1}, 0);

@@ -40,7 +40,7 @@ tensor types occur. The device holds 14.35 GiB of weights plus the extra arrays 
 Per sequence the card holds the recurrent state and rings (1,422.6 MiB at a 65,536-cell context, 433 MiB at 16,384): for each Gated DeltaNet
 layer the state matrix and a convolution ring; for each attention layer the K and V cells (f16), a ring of raw indexer keys and the pooled keys of
 completed 4-cell blocks. Every history ring is indexed by absolute position (`slot = position mod ring_len`) and has `history + 33` entries; this is
-what lets a window of up to 8 rows write ahead without destroying history (section 9.2).
+what lets a window write ahead without destroying history: the slack is sized for a window of 32 rows, and `--window-rows` selects 1 to 16 (section 9.2).
 
 ## 3. The activation format (act32)
 
@@ -114,7 +114,7 @@ These were built, measured and removed or left off by default. Each is bit-ident
   memory is not reliably visible to the host before the fence (visible in one probe pattern, not in a chain of stages: `FINDINGS.md` 2.4). This is why the gate is a command-processor event wait and not an in-kernel spin.
 * **Other fusions that were not faster:** one dispatch for two matrices of the same tensor (qkv and z): no change; a decode-once `moe_down`: the
   kernel is not limited by the decode.
-* **What did work, outside the engine so far:** the Infinity Cache can be told per mapping not to allocate weights (a kernel flag that Vulkan and RADV never set); with a preload shim it took 3.4 to 6.4 % off the plain token with an identical token hash. The engine does not set it itself and the released speeds do not include it (`FINDINGS.md` 1.7).
+* **What did work, outside the engine so far:** the Infinity Cache can be told per mapping not to allocate weights (a kernel flag that Vulkan and RADV never set); with a preload shim it took 3.4 to 6.4 % off the plain token with an identical token hash. Since v1.1.0 the engine sets it itself (`RUE_INFINITY_CACHE`, on by default) and `RUE_IC_SWITCH` (default 1) turns it off while a prompt is read in batches, because the batched read loses 7 to 8 % with the flag on all the time (`FINDINGS.md` 1.7).
 
 ## 5. Kernel families and the test harness
 
@@ -124,7 +124,7 @@ addresses buffers through 64-bit device addresses passed in push constants (`rue
 | family | kernels | job |
 |---|---|---|
 | dense mat-vec | `mv_k` (Q8_0, Q4_K, Q5_K, Q6_K), `dec_iq_mv` (IQ4_XS), `mv_f` (BF16, F32) | projections; 1 to 8 columns, up to 8 matrices per dispatch, output epilogues (residual write, act32) |
-| routed experts | `moe_gu` (top-8 selection in the prologue, gate/up, SwiGLU, act32), `moe_shd` (shared expert second half), `moe_down` | at several columns a tile is decoded once and dotted with every column that chose its expert |
+| routed experts | `moe_gu` (top-8 selection in the prologue, gate/up, SwiGLU, act32), `moe_shd` (shared expert second half), `moe_down` | in a window the last workgroup of the router product makes a routing plan (`include/moe_plan.glsl`: one entry per distinct expert); every distinct expert is decoded once and dotted with every column that chose it |
 | hyper-connections | `hc_read`, `hc_write`, `hc_zero`; the stand-alone `hc_norm`, `hc_down`, `hc_up` | residual streams |
 | mixers | `gdn_delta` (Gated DeltaNet token mixer, one dispatch for 1 to 8 columns, replay mode for windows), `attn_prep`, `idx_score`, `idx_select`, `attn_part`, `attn_merge` | recurrent and sparse attention layers |
 | n-gram injection | `ple_proj`, `ple_emb`, `ple_mix` | block 1 |
@@ -203,7 +203,7 @@ which is why top-k is limited to 25 with penalties (7 drafted tokens). A column 
 ## 8. Batched prompt reading
 
 A prompt of 16 or more tokens to be read is processed in chunks of up to 4,096 tokens (`RUE_PREFILL_CHUNK`; `RUE_PREFILL=off` goes back to
-decode steps, 245 tokens per second) by a separate plan per chunk (`prefill_plan.cpp`, `gpu_prefill.cpp`): about 900 dispatches, one submit and 41 command buffers per chunk. The workspace is 1,207 MiB at a chunk of 4,096 and a 65,536-cell context (1,347 MiB with the DFlash2 tap arrays). The head is not run: the last prompt
+decode steps, 245 tokens per second) by a separate plan per chunk (`prefill_plan.cpp`, `gpu_prefill.cpp`): about 900 dispatches, one submit and 41 command buffers per chunk. The workspace is 1,261 MiB at a chunk of 4,096 and a 65,536-cell context (1,401 MiB with the DFlash2 tap arrays). The head is not run: the last prompt
 token goes through an ordinary decode step, which also yields the first logits. The host gathers the next chunk's embedding and n-gram rows
 into a staging area while the card runs the current one.
 
@@ -215,6 +215,10 @@ into a staging area while the card runs the current one.
   the matrix instructions are the float `12582912 + I`; the weight scale is applied as `fma(dw, f, -dw * 12582912)` = `dw * I` with one rounding. The
   integer sums are exact (all bounds are below 2^22); the float order of the min term of the K-quants differs from decode's single fma, within the
   kernels' tolerance (1e-5 of the sum of absolute terms).
+* **The large dense products read pre-decoded operands** (`pf_mb`, chunks of 512 tokens or more; switch `RUE_PF_PRE`): the recurrent and the query projection, the two output products and `hc_up`. A matrix is decoded once per chunk
+  (`pf_mb_packw`, beside a stage that does not need it) into int8 fragments of 16 x 16 (256 consecutive bytes) and float scales in one scratch buffer that every block reuses; `pf_mb_packa` lays the activations out the same way. The matrix
+  kernel then takes every operand with one 128-bit load per lane: no shared memory, no barrier, no decoder, every wave alone on 64 tokens x 64 rows (32 tokens x 4 x 32 columns for `hc_up`). Float operations and their order are those of `pf_mm`, so
+  the results are the same words (`gpu_prefill_switches` compares every residual and the sequence state bit for bit). `hc_down`, the shared expert, and everything on shorter chunks stay on `pf_mm`.
 * **Routed experts** (`pf_moe_*`): the router's top-8 for the whole chunk, then a stable sort of (token, expert) pairs into work items of 64 pairs
   per expert (`pf_moe_book`, three stages), a grouped GEMM for gate/up with SwiGLU and act32 (`pf_moe_gu`), one for down (`pf_moe_down`), and a combine in
   decode's slot order (`pf_moe_combine`). The int8 matrix form is used from chunks of 1,024 tokens, other forms below.
@@ -245,7 +249,7 @@ not deliver or append the stop token, and keeps the session state identical to w
 
 ### 9.2 The verification window
 
-`WindowVerifier` (`window_verify.cpp`) runs W = 1 to 8 columns through **the same plan builder as the plain token** (`DecodeConfig::cols = W`): every
+`WindowVerifier` (`window_verify.cpp`) runs W = 1 to 8 columns by default, up to 16 with `--window-rows`, through **the same plan builder as the plain token** (`DecodeConfig::cols = W`): every
 kernel has a COLS parameter and the act32 helper makes the words of a column independent of the others, so each row is bit-identical to the plain step.
 The accept walk (`win_accept`) is the last stage: for greedy or keyed-sampled requests it compares the model's token of row r with draft r + 1 and
 writes the count and tokens into a host-visible record. The cost of a pass grows slowly because the dense weights are read once for all columns; the
@@ -264,8 +268,8 @@ routed experts grow with the number of distinct experts among the rows (about 42
 **Width and position.** Exact widths 1 to 8 only (wider windows were designed, not built). A window is cut at position 2,051: rows up to 2,050 use the
 dense attention plan and rows from 2,051 the indexer plan, and a pass holds one kind (the sparse plan cannot run below 2,051 because `idx_select` leaves
 unused entries unset); only windows that start at positions 2,044 to 2,050 are narrower because of it. Sampling forms: greedy, and keyed full-vocabulary
-sampling (section 7). **Cost** (GPU time of one pass, all rows of the previous window accepted, mean of runs): 4.06 ms for one row, 8.81 ms for eight at 800
-positions (0.68 ms per added row); 4.29 and 9.51 ms at 8,000 positions. This table is built into the policy (`kMs` in `round_loop.cpp`).
+sampling (section 7). **Cost** (GPU time of one pass, all rows of the previous window accepted, mean of runs): 3.74 ms for one row, 7.91 ms for eight at 800
+positions (0.60 ms per added row); 3.93 and 8.58 ms at 8,000 positions. This table is built into the policy (`kMs` in `round_loop.cpp`).
 
 ### 9.3 The drafters
 

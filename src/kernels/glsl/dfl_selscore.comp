@@ -6,11 +6,13 @@
 #include "rue_bda.glsl"
 // dfl_selscore: the pair scores of the drafter's selector. For block row r (1..7), predecessor candidate a (0..15; row 1: the predecessor is the anchor token for every a)
 // and successor candidate b (0..15):   score[r][a][b] = dot( succ[cand[r][b]] , pred[pid] .* gate_r ) + logit[r][b],   pid = (r == 1) ? anchor : cand[r-1][a]
-// with gate_r = selector_hidden(hn_r) (256 floats) and pred / succ the BF16 selector tables [vocab][256]. Grid (7 rows, 16 a), 256 threads = 16 b x 16 lanes (a lane owns 16 dims).
+// with gate_r = selector_hidden(hn_r) (256 floats) and pred / succ the selector tables [vocab][256]: BF16 (QT = 0, 512 bytes a row) or Q8_0 (QT = 1, 8 blocks of 34 bytes = 272 bytes
+// a row, value = f16 scale x int8). Grid (7 rows, 16 a), 256 threads = 16 b x 16 lanes (a lane owns 16 dims: half a Q8_0 block).
 // The cond vector pred .* gate is rounded to float before the dot (as the reference does); the dot is a fma chain per lane + a clustered add over the 16 lanes.
 layout(local_size_x = 256) in;
+layout(constant_id = 1) const uint QT = 0;
 layout(push_constant, std430) uniform PC {
-    RoU16 pred;       // [vocab][256] bf16
+    RoU16 pred;       // [vocab][256] bf16 or Q8_0
     RoU16 succ;
     RoF32 gate;       // [7][256] (row r-1)
     RoU32 cand;       // [8][16]
@@ -19,22 +21,41 @@ layout(push_constant, std430) uniform PC {
     RoU32 ctl;        // word 8 = anchor token
 } pc;
 float bf(uint h) { return uintBitsToFloat(h << 16); }
+// the 16 values of this lane's half block of a Q8_0 row: scale (f16) x int8, as the CPU decoders
+void q8_half(uint64_t table, uint row, uint sub, out float v[16]) {
+    const uint blk = sub >> 1, hb = sub & 1u;
+    RoU16 p = RUE_PTR(RoU16, table, row * 272u + blk * 34u);
+    const float d = unpackHalf2x16(uint(p.v[0])).x;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        const uint w = uint(p.v[1u + hb * 8u + i]);
+        v[2u * i] = d * float(int(w << 24) >> 24);
+        v[2u * i + 1u] = d * float(int(w << 16) >> 24);
+    }
+}
 void main() {
     const uint r = gl_WorkGroupID.x + 1u, a = gl_WorkGroupID.y;
     const uint tid = gl_LocalInvocationID.x, b = tid >> 4, sub = tid & 15u;
     const uint pid = (r == 1u) ? pc.ctl.v[8] : pc.cand.v[(r - 1u) * 16u + a];
     const uint sid = pc.cand.v[r * 16u + b];
-    RoV4 sp = RUE_PTR(RoV4, pc.succ, sid * 512u + sub * 32u);
-    RoV4 pp = RUE_PTR(RoV4, pc.pred, pid * 512u + sub * 32u);
-    uvec4 s0 = sp.v[0], s1 = sp.v[1], p0 = pp.v[0], p1 = pp.v[1];
+    float sv[16], pv[16], gv[16];
+    uvec4 s0 = uvec4(0u), s1 = uvec4(0u), p0 = uvec4(0u), p1 = uvec4(0u);
+    if (QT == 0u) {
+        RoV4 sp = RUE_PTR(RoV4, pc.succ, sid * 512u + sub * 32u);
+        RoV4 pp = RUE_PTR(RoV4, pc.pred, pid * 512u + sub * 32u);
+        s0 = sp.v[0]; s1 = sp.v[1]; p0 = pp.v[0]; p1 = pp.v[1];
+    } else {
+        q8_half(uint64_t(pc.succ), sid, sub, sv);
+        q8_half(uint64_t(pc.pred), pid, sub, pv);
+    }
     RoF4 gp = RUE_PTR(RoF4, pc.gate, (r - 1u) * 1024u + sub * 64u);
     vec4 g0 = gp.v[0], g1 = gp.v[1], g2 = gp.v[2], g3 = gp.v[3];
-    float sv[16], pv[16], gv[16];
     uint sw[8] = uint[8](s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w);
     uint pw[8] = uint[8](p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w);
-    [[unroll]] for (uint i = 0u; i < 8u; i++) {
-        sv[2u * i] = bf(sw[i] & 0xFFFFu); sv[2u * i + 1u] = bf(sw[i] >> 16);
-        pv[2u * i] = bf(pw[i] & 0xFFFFu); pv[2u * i + 1u] = bf(pw[i] >> 16);
+    if (QT == 0u) {
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            sv[2u * i] = bf(sw[i] & 0xFFFFu); sv[2u * i + 1u] = bf(sw[i] >> 16);
+            pv[2u * i] = bf(pw[i] & 0xFFFFu); pv[2u * i + 1u] = bf(pw[i] >> 16);
+        }
     }
     gv = float[16](g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w, g2.x, g2.y, g2.z, g2.w, g3.x, g3.y, g3.z, g3.w);
     float acc = 0.0;

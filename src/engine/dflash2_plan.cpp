@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 
 #include "common/common.hpp"
@@ -16,6 +17,7 @@ using dfl::kD;
 struct PcMat { uint64_t w, y; uint32_t row_begin, rows; };
 struct PcK { uint64_t xq, xd, xs; uint32_t nunits, row_bytes, pos, ring_len, ystride, xq_cs, xd_cs, xs_cs; PcMat m[8]; };
 struct PcF { uint64_t x; uint32_t nunits, row_bytes, pos, ring_len, ystride, x_cs, pad; PcMat m[8]; };
+struct PcCproj { uint64_t xq, xd, xs, w, dyn, x, base, oq, od, os; uint32_t row_bytes, dyns; };
 struct PcRowop { uint64_t x, x1, dyn, base, res, gamma, hout, nout, oq, od, os; uint32_t xs, dyns; };
 struct PcSwiglu { uint64_t g, u, oq, od, os; uint32_t n_blocks, pad; };
 struct PcKvwrite { uint64_t kraw, vraw, kgamma, kring, vring, ctl; uint32_t kstride, layer_rows, ring_layer, pad; };
@@ -31,6 +33,7 @@ struct PcPackPf { uint64_t t[5], oq, od, os; uint32_t row0, n; };
 struct PfPc { uint64_t w, y, aq, ad, as_, w2, p[7]; uint32_t M, K, T, row_bytes, ldy, row0, order, ksteps, aux, pad0, pad1, pad2; };   // pf_mm (glsl/pf_mm.comp), as prefill_plan.cpp
 
 static_assert(sizeof(PcK) == 248 && sizeof(PcF) == 232, "dense push mirrors");
+static_assert(sizeof(PcCproj) == 88, "dfl_cproj push mirror");
 static_assert(sizeof(PcRowop) == 96 && sizeof(PcSwiglu) == 48 && sizeof(PcKvwrite) == 64 && sizeof(PcAttn) == 88 && sizeof(PcMerge) == 40, "dfl push mirrors");
 static_assert(sizeof(PcPackPf) == 72 && sizeof(PfPc) == 152, "batched inject mirrors");
 static_assert(sizeof(PcHead) == 56 && sizeof(PcTopk1) == 32 && sizeof(PcTopk2) == 48 && sizeof(PcSel) == 56 && sizeof(PcWalk) == 40 && sizeof(PcPack) == 48, "dfl push mirrors");
@@ -44,9 +47,48 @@ vk::PipelineDesc pd(const char* shader, std::initializer_list<std::pair<uint32_t
 }
 
 struct A32 { std::string q, d, s; };
+uint32_t row_wg();   // threads per row of dfl_rowop (RUE_D2_ROWWG: 256, 512 or 1024)
 int knobi(const char* name, int def) {   // measuring knobs (env), the production value when unset
   const std::string v = env_str(name);
   return v.empty() ? def : std::stoi(v);
+}
+
+// Parameters of one mv_k product (8 columns): workgroup size, lanes per row, subgroup size, units in flight per lane, activation look-ahead. The values are the best of
+// `rue-kbench bench mv_k --sweep` for the shape, measured on the card; the stage group names are those of the profile.
+struct MvCfg { uint32_t wg = 128, lpr = 32, sub = 32, unr = 1, actd = 0; };
+MvCfg mv_cfg(uint32_t type, const char* group, uint32_t K, uint32_t cols) {
+  MvCfg c;
+  const std::string g = group;
+  if (cols <= 2) {   // the inject of one or two committed rows: not swept, the first configuration of the plan
+    c.lpr = K == 10240 ? 16 : 32;
+  } else if (type == dfl::kMatQ8_0) {
+    c.actd = 8;
+    if (g == "gateup") { c.lpr = 32; c.actd = 4; }
+    else if (g == "down") { c.wg = 256; c.lpr = 8; c.actd = 2; }
+    else if (g == "fc") { if (cols < 5) { c.wg = 256; c.lpr = 8; c.actd = 2; } else { c.lpr = 16; c.actd = 0; } }   // inject of 5 to 8 rows: the first configuration of the plan is faster
+    else if (g == "qkv" || g == "kv") c.wg = 256;
+    else if (g == "convproj") { c.wg = 256; c.actd = 4; }
+  } else {   // Q4_K / Q5_K: decode-bound at 8 columns; the activation look-ahead pays on every shape
+    c.actd = 8;
+    if (g == "gateup") c.lpr = 16;
+    else if (g == "down" || g == "fc") { c.lpr = 16; c.actd = 4; }
+    else if (g == "convproj") c.actd = 4;
+  }
+  // measuring override (RUE_D2_MV="group=wg,lpr,sub,unr,actd;..."): in-place trials without a rebuild
+  static const std::string ov = env_str("RUE_D2_MV");
+  const std::string key = std::string(group) + "=";
+  const size_t at = ov.find(key);
+  if (!ov.empty() && at != std::string::npos && (at == 0 || ov[at - 1] == ';')) {
+    unsigned a[5] = {c.wg, c.lpr, c.sub, c.unr, c.actd};
+    std::sscanf(ov.c_str() + at + key.size(), "%u,%u,%u,%u,%u", &a[0], &a[1], &a[2], &a[3], &a[4]);
+    c.wg = a[0]; c.lpr = a[1]; c.sub = a[2]; c.unr = a[3]; c.actd = a[4];
+  }
+  return c;
+}
+
+uint32_t row_wg() {
+  static const uint32_t v = static_cast<uint32_t>(knobi("RUE_D2_ROWWG", 1024));
+  return v;
 }
 
 struct MatRef {
@@ -88,12 +130,14 @@ class Builder {
 
   // Q8_0 mat-vec against act32, COLS columns, up to 8 matrices of the same K (one table): copy of the use of mv_k in decode_plan.cpp (dense()).
   // xoff_*: byte offsets into the three act32 arrays (a column offset); ystride: bytes between the output columns.
-  void mvk(PlanStage& st, uint32_t K, const A32& x, const std::vector<MatRef>& mats, uint32_t cols, uint32_t ystride, uint64_t xq_off = 0, uint64_t xd_off = 0, uint64_t xs_off = 0) {
-    const uint32_t wg = 128, lpr = K == 10240 ? 16 : 32, rpw = wg / lpr, nmat = static_cast<uint32_t>(mats.size());
+  void mvk(PlanStage& st, const char* group, uint32_t K, const A32& x, const std::vector<MatRef>& mats, uint32_t cols, uint32_t ystride, uint64_t xq_off = 0, uint64_t xd_off = 0, uint64_t xs_off = 0) {
+    const uint32_t type = d_.mat_type;
+    const MvCfg cfg = mv_cfg(type, group, K, cols);
+    const uint32_t wg = cfg.wg, lpr = cfg.lpr, rpw = wg / lpr, nmat = static_cast<uint32_t>(mats.size());
     uint32_t groups = 0;
     PcK pc{};
     pc.nunits = K / 64;
-    pc.row_bytes = K / 32 * 34;
+    pc.row_bytes = static_cast<uint32_t>(dfl::mat_row_bytes(type, K));
     pc.ystride = ystride;
     pc.xq_cs = K; pc.xd_cs = K / 8; pc.xs_cs = K / 4;
     for (uint32_t i = 0; i < nmat; ++i) {
@@ -101,7 +145,7 @@ class Builder {
       pc.m[i].row_begin = groups * rpw;
       groups += (mats[i].rows + rpw - 1) / rpw;
     }
-    PlanDispatch& d = p_->add(st, "mv_k", pd("mv_k", {{0, wg}, {1, lpr}, {2, 0}, {3, cols}, {4, 1}, {5, 0}, {6, nmat}, {7, 0}, {9, 0}}), groups, 1, 1);
+    PlanDispatch& d = p_->add(st, "mv_k", pd("mv_k", {{0, wg}, {1, lpr}, {2, type}, {3, cols}, {4, cfg.unr}, {5, 0}, {6, nmat}, {7, 0}, {9, 0}, {16, cfg.actd}}, cfg.sub), groups, 1, 1);
     d.size(sizeof(PcK));
     std::memcpy(d.push.data(), &pc, sizeof pc);
     d.addr(offsetof(PcK, xq), x.q, xq_off).addr(offsetof(PcK, xd), x.d, xd_off).addr(offsetof(PcK, xs), x.s, xs_off);
@@ -131,6 +175,20 @@ class Builder {
     d.rd(m.w).wr(m.y);
   }
 
+  // dfl_cproj: the conv projection of one sublayer (512 rows against the act32 `xa` of the normed rows) and the side-0 convolution + act32 `out` of the float rows `xf`
+  // in one stage; the side-1 rows of the projection go to `dyn` (rows 256..511 of every column), read later by the rowop of the residual convolution.
+  void cproj(PlanStage& st, const A32& xa, const std::string& xf, const std::string& w, const std::string& base, const std::string& dyn, const A32& out) {
+    PlanDispatch& d = p_->add(st, "dfl_cproj", pd("dfl_cproj", {{2, d_.mat_type}}, 32), 128, 1, 1);
+    d.size(sizeof(PcCproj));
+    PcCproj pc{};
+    pc.row_bytes = static_cast<uint32_t>(dfl::mat_row_bytes(d_.mat_type, kD));
+    pc.dyns = 512;
+    std::memcpy(d.push.data(), &pc, sizeof pc);
+    d.addr(offsetof(PcCproj, xq), xa.q).addr(offsetof(PcCproj, xd), xa.d).addr(offsetof(PcCproj, xs), xa.s).addr(offsetof(PcCproj, w), w).addr(offsetof(PcCproj, dyn), dyn)
+        .addr(offsetof(PcCproj, x), xf).addr(offsetof(PcCproj, base), base).addr(offsetof(PcCproj, oq), out.q).addr(offsetof(PcCproj, od), out.d).addr(offsetof(PcCproj, os), out.s);
+    d.rd(xa.q).rd(xa.d).rd(xa.s).rd(w).rd(xf).rd(base).wr(dyn).wr(out.q).wr(out.d).wr(out.s);
+  }
+
   struct RowOp {
     uint32_t conv = 0, side = 0, res = 0, norm = 1, w_h = 0, w_n = 0, start = 0, rnd = 0, a32 = 1;
   };
@@ -138,7 +196,7 @@ class Builder {
   void rowop(PlanStage& st, uint32_t rows, const RowOp& r, const std::string& x, uint64_t x_off, const std::string& x1, uint64_t x1_off, const std::string& dyn,
              const std::string& base, const std::string& res, const std::string& gamma, const std::string& hout, const std::string& nout, const A32* out) {
     PlanDispatch& d = p_->add(st, "dfl_rowop",
-                              pd("dfl_rowop", {{1, r.conv}, {2, r.side}, {3, r.res}, {4, r.norm}, {5, r.w_h}, {6, r.w_n}, {7, r.start}, {8, r.rnd}, {9, r.a32}}), rows, 1, 1);
+                              pd("dfl_rowop", {{0, row_wg()}, {1, r.conv}, {2, r.side}, {3, r.res}, {4, r.norm}, {5, r.w_h}, {6, r.w_n}, {7, r.start}, {8, r.rnd}, {9, r.a32}}), rows, 1, 1);
     d.size(sizeof(PcRowop));
     PcRowop pc{};
     pc.xs = kD;
@@ -179,6 +237,8 @@ std::unique_ptr<StepPlan> DrafterPlans::build_forecast() {
   StepPlan& P = B.plan();
   const DrafterGpu& D = d_;
   const uint32_t R = kRows;
+  const bool attn_mm = env_str("RUE_D2_ATTN") != "f32" && ctx_.info().coop_matrix;   // block attention on the matrix cores (dfl_attn_mm; needs VK_KHR_cooperative_matrix); RUE_D2_ATTN=f32: the f32 kernel (dfl_attn)
+  const bool fuse_cp = knobi("RUE_D2_CPROJ", 1) != 0;             // the conv projection and the side-0 convolution as one stage (dfl_cproj); 0: two stages (mv_k, dfl_rowop)
   const uint64_t row_b = uint64_t(kD) * 4;                       // bytes of a row of 2048 floats
   // externals
   B.ext("ctl", D.ctl_address(), sizeof(dfl::Ctl));
@@ -186,18 +246,21 @@ std::unique_ptr<StepPlan> DrafterPlans::build_forecast() {
   B.ext("ring.k", D.kring, uint64_t(dfl::kLayers) * dfl::kRing * 512);
   B.ext("ring.v", D.vring, uint64_t(dfl::kLayers) * dfl::kRing * 512);
   const uint64_t ring_layer_bytes = uint64_t(dfl::kRing) * 512;
+  const uint32_t MT = D.mat_type;
+  auto mb = [&](uint32_t rows, uint32_t K) { return uint64_t(rows) * dfl::mat_row_bytes(MT, K); };   // bytes of a matrix of the file
   for (uint32_t l = 0; l < dfl::kLayers; ++l) {
     const DrafterGpu::Layer& L = D.layers[l];
     auto w = [&](const char* n, uint64_t a, uint64_t bytes) { B.ext(strf("w.L%u.%s", l, n), a, bytes); };
     w("attn_norm", L.attn_norm, 8192); w("ffn_norm", L.ffn_norm, 8192); w("q_norm", L.q_norm, 512); w("k_norm", L.k_norm, 512);
     w("attn_conv_base", L.attn_conv_base, 32768); w("ffn_conv_base", L.ffn_conv_base, 32768);
-    w("wq", L.wq, 4456448); w("wk", L.wk, 557056); w("wv", L.wv, 557056); w("wo", L.wo, 4456448);
-    w("gate", L.gate, 13369344); w("up", L.up, 13369344); w("down", L.down, 13369344); w("attn_conv_proj", L.attn_conv_proj, 1114112); w("ffn_conv_proj", L.ffn_conv_proj, 1114112);
+    w("wq", L.wq, mb(2048, kD)); w("wk", L.wk, mb(256, kD)); w("wv", L.wv, mb(256, kD)); w("wo", L.wo, mb(2048, kD));
+    w("gate", L.gate, mb(dfl::kFf, kD)); w("up", L.up, mb(dfl::kFf, kD)); w("down", L.down, mb(kD, dfl::kFf));
+    w("attn_conv_proj", L.attn_conv_proj, mb(512, kD)); w("ffn_conv_proj", L.ffn_conv_proj, mb(512, kD));
   }
   B.ext("w.out_norm", D.out_norm, 8192);
   B.ext("w.sel_hidden", D.sel_hidden, 1048576);
-  B.ext("w.sel_pred", D.sel_pred, 127ull << 20);
-  B.ext("w.sel_succ", D.sel_succ, 127ull << 20);
+  B.ext("w.sel_pred", D.sel_pred, uint64_t(D.n_vocab) * dfl::sel_row_bytes(D.sel_type));
+  B.ext("w.sel_succ", D.sel_succ, uint64_t(D.n_vocab) * dfl::sel_row_bytes(D.sel_type));
   B.ext("w.head", D.head_rows, uint64_t(D.head_n) * 1680);
   if (D.head_idmap) B.ext("w.idmap", D.head_idmap, uint64_t(D.head_n) * 4);
 
@@ -233,22 +296,27 @@ std::unique_ptr<StepPlan> DrafterPlans::build_forecast() {
       Builder::RowOp r; r.norm = 1; r.w_n = 1; r.a32 = 1;
       B.rowop(st, R, r, "h", 0, "", 0, "", "", "", pf + "attn_norm", "", "nn", &nn_a);
     }
-    {
-      PlanStage& st = B.stage(L + ".convproj", "convproj", unit);
-      B.mvk(st, kD, nn_a, {{pf + "attn_conv_proj", 0, 512, "dyn1", 0}}, R, 512 * 4);
-    }
-    {
-      PlanStage& st = B.stage(L + ".conv", "conv", unit);
-      Builder::RowOp r; r.conv = 1; r.side = 0; r.norm = 0; r.a32 = 1;
-      B.rowop(st, R, r, "nn", 0, "", 0, "dyn1", pf + "attn_conv_base", "", "", "", "", &nc_a);
+    if (fuse_cp) {
+      PlanStage& st = B.stage(L + ".cproj", "cproj", unit);
+      B.cproj(st, nn_a, "nn", pf + "attn_conv_proj", pf + "attn_conv_base", "dyn1", nc_a);
+    } else {
+      {
+        PlanStage& st = B.stage(L + ".convproj", "convproj", unit);
+        B.mvk(st, "convproj", kD, nn_a, {{pf + "attn_conv_proj", 0, 512, "dyn1", 0}}, R, 512 * 4);
+      }
+      {
+        PlanStage& st = B.stage(L + ".conv", "conv", unit);
+        Builder::RowOp r; r.conv = 1; r.side = 0; r.norm = 0; r.a32 = 1;
+        B.rowop(st, R, r, "nn", 0, "", 0, "dyn1", pf + "attn_conv_base", "", "", "", "", &nc_a);
+      }
     }
     {
       PlanStage& st = B.stage(L + ".qkv", "qkv", unit);
-      B.mvk(st, kD, nc_a, {{pf + "wq", 0, 2048, "q", 0}, {pf + "wk", 0, 256, "k", 0}, {pf + "wv", 0, 256, "v", 0}}, R, kD * 4);
+      B.mvk(st, "qkv", kD, nc_a, {{pf + "wq", 0, 2048, "q", 0}, {pf + "wk", 0, 256, "k", 0}, {pf + "wv", 0, 256, "v", 0}}, R, kD * 4);
     }
     {
       PlanStage& st = B.stage(L + ".attn", "attn", unit);
-      PlanDispatch& d = P.add(st, "dfl_attn", pd("dfl_attn", {{1, o_.attn_nsub}}), npart, dfl::kKvHeads, 1);
+      PlanDispatch& d = P.add(st, attn_mm ? "dfl_attn_mm" : "dfl_attn", pd(attn_mm ? "dfl_attn_mm" : "dfl_attn", {{1, o_.attn_nsub}}), npart, dfl::kKvHeads, 1);
       d.size(sizeof(PcAttn));
       PcAttn pc{};
       pc.qstride = kD; pc.kvstride = kD;
@@ -269,25 +337,30 @@ std::unique_ptr<StepPlan> DrafterPlans::build_forecast() {
     }
     {
       PlanStage& st = B.stage(L + ".wo", "wo", unit);
-      B.mvk(st, kD, ao_a, {{pf + "wo", 0, 2048, "a", 0}}, R, kD * 4);
+      B.mvk(st, "wo", kD, ao_a, {{pf + "wo", 0, 2048, "a", 0}}, R, kD * 4);
     }
     {
       PlanStage& st = B.stage(L + ".convres", "convres", unit);
       Builder::RowOp r; r.conv = 1; r.side = 1; r.res = 1; r.norm = 1; r.w_h = 1; r.w_n = 1; r.a32 = 1;
       B.rowop(st, R, r, "a", 0, "", 0, "dyn1", pf + "attn_conv_base", "h", pf + "ffn_norm", "h1", "m", &m_a);
     }
-    {
-      PlanStage& st = B.stage(L + ".ffnproj", "convproj", unit);
-      B.mvk(st, kD, m_a, {{pf + "ffn_conv_proj", 0, 512, "dyn2", 0}}, R, 512 * 4);
-    }
-    {
-      PlanStage& st = B.stage(L + ".ffnconv", "conv", unit);
-      Builder::RowOp r; r.conv = 1; r.side = 0; r.norm = 0; r.a32 = 1;
-      B.rowop(st, R, r, "m", 0, "", 0, "dyn2", pf + "ffn_conv_base", "", "", "", "", &m2_a);
+    if (fuse_cp) {
+      PlanStage& st = B.stage(L + ".ffncproj", "cproj", unit);
+      B.cproj(st, m_a, "m", pf + "ffn_conv_proj", pf + "ffn_conv_base", "dyn2", m2_a);
+    } else {
+      {
+        PlanStage& st = B.stage(L + ".ffnproj", "convproj", unit);
+        B.mvk(st, "convproj", kD, m_a, {{pf + "ffn_conv_proj", 0, 512, "dyn2", 0}}, R, 512 * 4);
+      }
+      {
+        PlanStage& st = B.stage(L + ".ffnconv", "conv", unit);
+        Builder::RowOp r; r.conv = 1; r.side = 0; r.norm = 0; r.a32 = 1;
+        B.rowop(st, R, r, "m", 0, "", 0, "dyn2", pf + "ffn_conv_base", "", "", "", "", &m2_a);
+      }
     }
     {
       PlanStage& st = B.stage(L + ".gateup", "gateup", unit);
-      B.mvk(st, kD, m2_a, {{pf + "gate", 0, dfl::kFf, "gt", 0}, {pf + "up", 0, dfl::kFf, "up", 0}}, R, dfl::kFf * 4);
+      B.mvk(st, "gateup", kD, m2_a, {{pf + "gate", 0, dfl::kFf, "gt", 0}, {pf + "up", 0, dfl::kFf, "up", 0}}, R, dfl::kFf * 4);
     }
     {
       PlanStage& st = B.stage(L + ".swiglu", "swiglu", unit);
@@ -301,7 +374,7 @@ std::unique_ptr<StepPlan> DrafterPlans::build_forecast() {
     }
     {
       PlanStage& st = B.stage(L + ".down", "down", unit);
-      B.mvk(st, dfl::kFf, sw_a, {{pf + "down", 0, 2048, "f", 0}}, R, kD * 4);
+      B.mvk(st, "down", dfl::kFf, sw_a, {{pf + "down", 0, 2048, "f", 0}}, R, kD * 4);
     }
     {
       PlanStage& st = B.stage(L + ".resid", "convres", unit);
@@ -357,7 +430,7 @@ std::unique_ptr<StepPlan> DrafterPlans::build_forecast() {
   }
   {
     PlanStage& st = B.stage("selscore", "selector", "head");
-    PlanDispatch& d = P.add(st, "dfl_selscore", pd("dfl_selscore", {}), NC, dfl::kTopK, 1);
+    PlanDispatch& d = P.add(st, "dfl_selscore", pd("dfl_selscore", {{1, D.sel_type}}), NC, dfl::kTopK, 1);
     d.size(sizeof(PcSel));
     PcSel pc{};
     std::memcpy(d.push.data(), &pc, sizeof pc);
@@ -389,12 +462,12 @@ std::unique_ptr<StepPlan> DrafterPlans::build_inject_batch() {
   for (uint32_t j = 0; j < 5; ++j) B.ext(strf("pt%u", j), o_.pf_taps[j], uint64_t(o_.pf_tap_rows) * dfl::kD * 4);
   B.ext("ring.k", D.kring, uint64_t(dfl::kLayers) * dfl::kRing * 512);
   B.ext("ring.v", D.vring, uint64_t(dfl::kLayers) * dfl::kRing * 512);
-  B.ext("w.fc", D.fc, 22282240);
+  B.ext("w.fc", D.fc, uint64_t(kD) * dfl::mat_row_bytes(D.mat_type, dfl::kTapRow));
   B.ext("w.enc_norm", D.enc_norm, 8192);
   B.ext("w.k_norm_all", D.k_norm_all, dfl::kLayers * 512);
   for (uint32_t l = 0; l < dfl::kLayers; ++l) {
-    B.ext(strf("w.L%u.wk", l), D.layers[l].wk, 557056);
-    B.ext(strf("w.L%u.wv", l), D.layers[l].wv, 557056);
+    B.ext(strf("w.L%u.wk", l), D.layers[l].wk, uint64_t(256) * dfl::mat_row_bytes(D.mat_type, kD));
+    B.ext(strf("w.L%u.wv", l), D.layers[l].wv, uint64_t(256) * dfl::mat_row_bytes(D.mat_type, kD));
   }
   const A32 tp = B.act32("tp", m * dfl::kTapRow), g_a = B.act32("g.a", m * kD);
   B.ws("u", uint64_t(m) * kD * 4);
@@ -412,12 +485,13 @@ std::unique_ptr<StepPlan> DrafterPlans::build_inject_batch() {
   B.ext("kraw", raw_k_, uint64_t(dfl::kLayers) * lay);
   B.ext("vraw", raw_v_, uint64_t(dfl::kLayers) * lay);
   auto gemm = [&](PlanStage& st, const char* tag, int cfg, uint32_t M, uint32_t K, const std::string& w, const A32& x, const std::string& y, uint64_t yoff, uint32_t ldy) {
-    // Q8_0 (type 0); cfg = tile configuration digits of pf_mm (BT x BW from the hundreds digit, wave from the tens digit)
+    // cfg = tile configuration digits of pf_mm (BT x BW from the hundreds digit, wave from the tens digit); the weight type is added as thousands (1 Q4_K, 2 Q5_K)
     const uint32_t tile = (cfg / 100) % 10;
+    cfg += 1000 * static_cast<int>(D.mat_type);
     const uint32_t bt = tile == 7 ? 192u : (tile == 0 || tile == 2 || tile == 4 || tile == 6 || tile == 8 || tile == 9) ? 128u : 64u;
     const uint32_t bw = tile == 6 ? 192u : tile == 5 ? 96u : (tile == 0 || tile == 1 || tile == 7 || tile == 8 || tile == 9) ? 128u : (tile == 4 ? 32u : 64u);
     PfPc pc{};
-    pc.M = M; pc.K = K; pc.T = m; pc.row_bytes = K / 32 * 34; pc.ldy = ldy; pc.order = 0;
+    pc.M = M; pc.K = K; pc.T = m; pc.row_bytes = static_cast<uint32_t>(dfl::mat_row_bytes(D.mat_type, K)); pc.ldy = ldy; pc.order = 0;
     PlanDispatch& d = P.add(st, tag, pd(strf("pf_mm_cfg%d", cfg).c_str(), {}, ((cfg / 10) % 10) ? 64 : 32), (M + bw - 1) / bw, (m + bt - 1) / bt, 1);
     d.size(sizeof(PfPc));
     std::memcpy(d.push.data(), &pc, sizeof pc);
@@ -475,12 +549,12 @@ std::unique_ptr<StepPlan> DrafterPlans::build_inject(uint32_t m, uint32_t pass) 
   B.ext("taps", o_.taps, uint64_t(o_.tap_rows) * dfl::kTapRow * 4);
   B.ext("ring.k", D.kring, uint64_t(dfl::kLayers) * dfl::kRing * 512);
   B.ext("ring.v", D.vring, uint64_t(dfl::kLayers) * dfl::kRing * 512);
-  B.ext("w.fc", D.fc, 22282240);
+  B.ext("w.fc", D.fc, uint64_t(kD) * dfl::mat_row_bytes(D.mat_type, dfl::kTapRow));
   B.ext("w.enc_norm", D.enc_norm, 8192);
   B.ext("w.k_norm_all", D.k_norm_all, dfl::kLayers * 512);
   for (uint32_t l = 0; l < dfl::kLayers; ++l) {
-    B.ext(strf("w.L%u.wk", l), D.layers[l].wk, 557056);
-    B.ext(strf("w.L%u.wv", l), D.layers[l].wv, 557056);
+    B.ext(strf("w.L%u.wk", l), D.layers[l].wk, uint64_t(256) * dfl::mat_row_bytes(D.mat_type, kD));
+    B.ext(strf("w.L%u.wv", l), D.layers[l].wv, uint64_t(256) * dfl::mat_row_bytes(D.mat_type, kD));
   }
   const uint32_t R = kRows;
   const A32 tp = B.act32("tp", m * dfl::kTapRow), g_a = B.act32("g.a", m * kD);
@@ -499,7 +573,7 @@ std::unique_ptr<StepPlan> DrafterPlans::build_inject(uint32_t m, uint32_t pass) 
   }
   {
     PlanStage& st = B.stage("fc", "fc", "inject");
-    B.mvk(st, dfl::kTapRow, tp, {{"w.fc", 0, kD, "u", 0}}, m, kD * 4);
+    B.mvk(st, "fc", dfl::kTapRow, tp, {{"w.fc", 0, kD, "u", 0}}, m, kD * 4);
   }
   {
     PlanStage& st = B.stage("norm", "norm", "inject");
@@ -512,8 +586,8 @@ std::unique_ptr<StepPlan> DrafterPlans::build_inject(uint32_t m, uint32_t pass) 
     const uint64_t lay = uint64_t(R) * kD * 4;
     for (uint32_t l = 0; l < dfl::kLayers; ++l) a.push_back({strf("w.L%u.wk", l), 0, 256, "kraw", l * lay});
     for (uint32_t l = 0; l < dfl::kLayers; ++l) b.push_back({strf("w.L%u.wv", l), 0, 256, "vraw", l * lay});
-    B.mvk(st, kD, g_a, a, m, kD * 4);
-    B.mvk(st, kD, g_a, b, m, kD * 4);
+    B.mvk(st, "kv", kD, g_a, a, m, kD * 4);
+    B.mvk(st, "kv", kD, g_a, b, m, kD * 4);
   }
   {
     PlanStage& st = B.stage("write", "kvwrite", "inject");

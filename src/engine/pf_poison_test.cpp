@@ -25,6 +25,8 @@
 //   rue-pfpoison --mode stage --parity --chunk 256 --cut a,b,... --n N --from POS --pats A,B
 //                                                         bisect: after every stage of the chunks from POS on, the rows [0, T) of every buffer the stage writes (the indexer and expert
 //                                                         bookkeeping buffers: their valid parts), pattern A against pattern B; prints the first word that differs
+//   --alt NAME=VALUE[,NAME=VALUE...]   poison mode: the run of the LAST pattern has these environment switches set (the plan builder reads its RUE_PF_* knobs per chunk). With --resid this
+//                                                         compares two sets of kernels bit for bit: every residual of every block and the sequence state must be equal
 //   special pattern values: 0x57a1e000 stale, 0x57a1e001 stale workspace + zero cells, 0x57a1e002 zero workspace + stale cells, 0x57a1e0f1 random words in the workspace and the cells,
 //   0x57a1e0f2 random words in the workspace, random finite cells, 0x52414e0M random finite cells (M: 1 K, 2 V, 4 pooled);
 //   --rand-range LO,HI / --rand-scale X restrict / scale the random cells
@@ -623,6 +625,7 @@ int main(int argc, char** argv) {
     bool resid = false, zero = false, parity = false, nocells = false, digest = false, lifetime = false;
     std::vector<std::vector<uint32_t>> cutlists;
     uint32_t chunk = 0, rec_from = 0;
+    std::vector<std::pair<std::string, std::string>> alt;
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
       auto next = [&]() -> std::string { if (i + 1 >= argc) fail("missing value after %s", a.c_str()); return argv[++i]; };
@@ -646,6 +649,18 @@ int main(int argc, char** argv) {
       else if (a == "--lens") g_lens = parse_list(next());
       else if (a == "--cap-from") g_cap_from = static_cast<uint32_t>(std::stoul(next()));
       else if (a == "--digest") digest = true;
+      else if (a == "--alt") {
+        const std::string v = next();
+        for (size_t x = 0; x <= v.size();) {
+          size_t y = v.find(',', x);
+          if (y == std::string::npos) y = v.size();
+          const std::string one = v.substr(x, y - x);
+          const size_t eq = one.find('=');
+          if (eq == std::string::npos || eq == 0) fail("--alt NAME=VALUE[,NAME=VALUE...]");
+          alt.push_back({one.substr(0, eq), one.substr(eq + 1)});
+          x = y + 1;
+        }
+      }
       else if (a == "--lifetime") lifetime = true;
       else if (a == "--lifetime-hit") { const std::string v = next(); const size_t at = v.find('@'); if (at == std::string::npos) fail("--lifetime-hit BUFFER@STAGE"); g_hit_buf = v.substr(0, at); g_hit_stage = v.substr(at + 1); }
       else if (a == "--lifetime-shrink") g_life_shrink = static_cast<uint32_t>(std::stoul(next()));
@@ -663,7 +678,7 @@ int main(int argc, char** argv) {
       else if (a == "--no-cell-poison") nocells = true;
       else fail("unknown option %s\nusage: rue-pfpoison --text FILE[,FILE] [--mode poison|right|stage|snap|draft] [--suite tails|mod16|mod16lo|mod16hi|cross|repro|big|multi|ngram|grid|decode|all] [--n N] [--kv CELLS] [--chunk C]\n"
                 "       [--cases a,b;c,d,e | --cut a,b,...] [--starts a,b --lens x,y] [--pats 0xP,...] [--only SUBSTR] [--resid] [--zero] [--parity] [--lifetime] [--lifetime-hit BUF@STAGE] [--lifetime-shrink K]\n"
-                "       [--lifetime-only A,B] [--digest] [--no-cell-poison] [--cap-from POS] [--from POS] [--rand-scale X] [--rand-const X] [--rand-range LO,HI]", a.c_str());
+                "       [--lifetime-only A,B] [--digest] [--alt NAME=VALUE,...] [--no-cell-poison] [--cap-from POS] [--from POS] [--rand-scale X] [--rand-const X] [--rand-range LO,HI]", a.c_str());
     }
     if (zero) pats.push_back(0u);
     // a comparison needs two different patterns (one pattern is one class: trivially "ok")
@@ -729,6 +744,7 @@ int main(int argc, char** argv) {
     for (uint32_t p : pats) std::printf(" %08x", p);
     std::printf("\n");
 
+    if (!alt.empty() && (mode != "poison" || pats.size() < 2)) fail("--alt needs --mode poison and at least two patterns");
     if (mode == "poison") {
       std::vector<Case> cases;
       if (cutlists.empty()) cases = make_cases(suite, nmax);
@@ -744,7 +760,17 @@ int main(int argc, char** argv) {
         if (!only.empty() && cs.name.find(only) == std::string::npos) continue;
         ++run;
         std::vector<CaseRun> runs;
-        for (uint32_t pt : pats) runs.push_back(run_case(core, pf, ids, cs, pt, resid, !nocells));
+        for (size_t k = 0; k < pats.size(); ++k) {
+          std::vector<std::pair<std::string, std::string>> keep;      // the values the switches had ("\x01": not set)
+          if (k + 1 == pats.size())
+            for (const auto& e : alt) {
+              const char* old = std::getenv(e.first.c_str());
+              keep.push_back({e.first, old ? old : "\x01"});
+              setenv(e.first.c_str(), e.second.c_str(), 1);
+            }
+          runs.push_back(run_case(core, pf, ids, cs, pats[k], resid, !nocells));
+          for (const auto& e : keep) { if (e.second == "\x01") unsetenv(e.first.c_str()); else setenv(e.first.c_str(), e.second.c_str(), 1); }
+        }
         // classes of identical captures
         std::vector<std::vector<size_t>> classes;
         for (size_t k = 0; k < runs.size(); ++k) {

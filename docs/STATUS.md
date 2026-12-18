@@ -5,11 +5,11 @@ What works, what does not, and why. Each item says what was measured or read in 
 
 ## What works
 
-* Plain decode of the model on the card through `rue serve` and `rue generate`: 252 tokens per second, 250 in the in-process benchmark.
+* Plain decode of the model on the card through `rue serve` and `rue generate`: 272 tokens per second, 269 in the in-process benchmark (release v1.2.0, measured 2026-12-15; v1.0.0 measured 252 and 250).
 * Drafting with the model's own draft block (MTP), the DFlash2 drafter (optional file) and a copy drafter; every drafting configuration produces the same
-  text as plain decode (greedy, sampled over the whole vocabulary, and sampled with top-k up to 32, top-p and penalties). 510 to 540 tokens per second on the code prompt, 311 to 343 on the thinking prompt (greedy).
+  text as plain decode (greedy, sampled over the whole vocabulary, and sampled with top-k up to 32, top-p and penalties). 594 to 612 tokens per second on the code prompt, 350 to 374 on the thinking prompt (greedy, release v1.2.0).
 * Sampling on the card with the server's own defaults (top-k 20, top-p, presence penalty), exact against its CPU twin, at 246 tokens per second plain and 310 to 512 with drafting (`BENCHMARKS.md` 3.2).
-* Batched prompt reading on the matrix cores: 5,000 to 5,450 tokens per second, about 1 % less with drafters attached.
+* Batched prompt reading on the matrix cores: 5,300 to 5,575 tokens per second (release v1.2.0), about 1 % less with drafters attached.
 * OpenAI-style and Anthropic-style endpoints, streaming, tools in the prompt format, prompt reuse for a conversation, cancellation, an API key.
 * The CPU reference (`--backend ref`) as the specification and test oracle.
 
@@ -17,19 +17,19 @@ What works, what does not, and why. Each item says what was measured or read in 
 
 ### 1. Plain decode of 300 tokens per second was not reached
 
-Plain decode takes 3.97 ms of card time per token (250 tokens per second in process, 252 through the server). A token reads about 2.41 GB of weights (every tensor byte of the file; see below for what the engine streams); the streaming ceiling measured on
-this card is 791 GB/s, so reading the weights takes 3.05 ms at best (328 tokens per second; plain decode reaches 77 % of that) if every byte streamed at the ceiling. 300 tokens per second is 3.33 ms,
-which would need the whole token, including every small dependent stage, at 91 % of that ceiling (2.41 GB in 3.33 ms is 723 GB/s). The measurements say why that does not happen:
+Plain decode takes 3.69 ms of card time per token on this release (269 tokens per second in process, 272 through the server; v1.0.0 took 3.97 ms, 250 and 252). A token reads about 2.41 GB of weights (every tensor byte of the file; see below for what the engine streams); the streaming ceiling measured on
+this card is 791 GB/s, so reading the weights takes 3.05 ms at best (328 tokens per second; plain decode reaches 82 % of that, 77 % in v1.0.0) if every byte streamed at the ceiling. 300 tokens per second is 3.33 ms,
+which would need the whole token, including every small dependent stage, at 91 % of that ceiling (2.41 GB in 3.33 ms is 723 GB/s): 0.36 ms above the target, against 0.64 ms in v1.0.0. The measurements say why that does not happen:
 large matrices reach 91 to 97 % of the ceiling, but matrices below 2 MB run at 450 to 650 GB/s, a dependent stage costs 1 to 1.6 us whatever it moves (the
-greedy plan has 347 of them, section 4 of `ARCHITECTURE.md`: 0.35 to 0.55 ms of the 3.97 ms; added to the 3.05 ms of an ideal stream that is 3.4 to 3.6 ms, 278 to 294 tokens per second, as a rough estimate), and the attempts to hide those costs (reading weights ahead, replacing barriers by in-kernel counters,
+greedy plan has 347 of them, section 4 of `ARCHITECTURE.md`: 0.35 to 0.55 ms of the 3.69 ms; added to the 3.05 ms of an ideal stream that is 3.4 to 3.6 ms, 278 to 294 tokens per second, as a rough estimate), and the attempts to hide those costs (reading weights ahead, replacing barriers by in-kernel counters,
 fusing across the dependency) were measured and are zero-sum or slower. What remains is fewer bytes per token, which means other weights (a smaller quantisation
 or fewer routed experts per token), or a different driver behaviour. This is a conclusion from the measurements, not a proof.
 
 What the study of 2026-12-14 added (numbers, conditions and what was not tested: `FINDINGS.md` sections 1.7, 3, 6.8 to 6.10 and 9; none of it is in the released speeds):
 
 * **The floor.** The 2.41 GB above are every tensor byte of the file. The engine streams 2,094.7 MB of weights per token at the positions of the plain benchmark (2,115.7 MB from position 2,051 on) and moves another 126 MB for the recurrent state (read and written) and about 14 MB of attention cells: about 2.2 GB. A synthetic token with the engine's real stage list and byte counts and **every wait removed** takes 2,832 us (781 GB/s, 353 tokens per second); 300 tokens per second (3,333 us) is 85 % of that floor and 350 is 99 %.
-  The engine's 3,969 us are 1,137 us above it; it averages 557 GB/s, 70 % of the 791 GB/s ceiling. Where those 1.1 ms go: per stage type, per boundary and in one traced stage, `FINDINGS.md` section 3.
-* **The exact levers that were measured, with their corrected sizes** (all keep the output bit-identical; plain decode unless stated). The Infinity Cache can be told not to allocate weights: **-3.4 % (weights only) to -6.4 % of the token time, +3.5 to +6.9 % tokens per second** [the in-process rates measured +3.4 to +3.5 % for the weights-only variant and +6.9 % for the 64 MiB variant], token hash unchanged in 12 of 12 runs, measured with a preload shim on the plain benchmark only (a second person reproduced the weights-only case: -3.6 %); the round loop, the server, prompt reading and long context were not run under it, code and thinking text are computed from window costs (+3.5 % and +4.7 %), and the engine does not set the flag itself yet (`FINDINGS.md` 1.7).
+  The engine's 3,969 us were 1,137 us above it (557 GB/s, 70 % of the 791 GB/s ceiling); on this release the 3,686 us are 854 us above it (600 GB/s, 76 %). Where those 1.1 ms go: per stage type, per boundary and in one traced stage, `FINDINGS.md` section 3.
+* **The exact levers that were measured, with their corrected sizes** (all keep the output bit-identical; plain decode unless stated). The Infinity Cache can be told not to allocate weights: **-3.4 % (weights only) to -6.4 % of the token time, +3.5 to +6.9 % tokens per second** [the in-process rates measured +3.4 to +3.5 % for the weights-only variant and +6.9 % for the 64 MiB variant], token hash unchanged in 12 of 12 runs, measured with a preload shim on the plain benchmark only (a second person reproduced the weights-only case: -3.6 %); the round loop, the server, prompt reading and long context were not run under it, code and thinking text are computed from window costs (+3.5 % and +4.7 %). Since v1.1.0 the engine sets the flag itself, and `RUE_IC_SWITCH` (default 1) turns it off while a prompt is read in batches, which is what keeps reading where it was (`FINDINGS.md` 1.7, `USAGE.md` section 8); the round loop, the server and long context have been run under it since then.
   A barrier-free chain with counters and weight loads before the wait: -12.7 % on a synthetic token, expected 1.5 to 7 % in the engine (central 3.5 %), not built, and unsafe unless every activation read is coherent (`FINDINGS.md` 3.2, 9). Moving the attention gate rows -0.15 %, the expert-kernel prologue overlap -0.15 %, a larger compiler scheduler window -0.35 % (needs a driver the user builds). Lazy state write-back 0 to +0.5 % and a lossless BF16 repack +0.3 to +0.7 % (both computed, not timed).
 * **What does not add anything:** host cores, the integrated GPU and weights over PCIe (at most +0.8 %), entropy coding, duplicates, low rank or pair fusion of the stored weights, a persistent dispatch for the token, the second-queue prefetcher (-1.7 % when built into the engine, and it competes with the cache flag), non-temporal loads, a newer driver release (`FINDINGS.md` 6.1, 6.8 to 6.10).
 * **Expected and upper-bound speeds on the stock card if the exact levers above were built** (projections from the figures above, with overlaps removed; **not measurements and not promises** [assumption]); today's values are the upper ends of the released ranges:
@@ -38,6 +38,7 @@ What the study of 2026-12-14 added (numbers, conditions and what was not tested:
   |---|---:|---:|---:|
   | released v1.0.0 | 252 | 540 | 343 |
   | the cache flag in the engine and the two smallest items, built | about 270 (+7 %) | about 560 (+4 %) | about 358 (+4 %) |
+  | **measured, 2026-12-15** (v1.1.0: the flag with `RUE_IC_SWITCH` and the three plain-token items, that projection row built; the plain figure is unchanged in v1.2.0. Percentages against the v1.0.0 row) | **272 (+7.9 %)** | **574 (+6.3 %)** | **363 (+6.0 %)** |
   | plus the open leads of `FINDINGS.md` section 9 at the middle of their ranges (counter edges, lazy state write-back, the BF16 repack, the expert pair cost, the hyper-connection read at 2 and 3 columns, the draft-head correction; the sum is not a measurement) | about 282 (+12 %) | about 582 (+8 %) | about 377 (+10 %) |
   | upper bound: every exact lever at the top of its range, no overlap penalty | about 321 (+27 %) | about 610 (+13 %) | about 405 (+18 %) |
 
@@ -54,11 +55,13 @@ measured, against 232 for the card paths then). The server's own defaults always
 The K-list head's threshold bound is empirical like the greedy head's (measured maximum times 1.5, no violation in the tens of thousands of columns compared); a column it cannot decide takes an exact slow path (full logits and the CPU twin of the head), which fired 0 times in those columns and is tested by forcing it (`RUE_KHEAD_FORCE`).
 Drafting acceptance under sampling is lower than under greedy (the drafters propose their best guess): 462 to 512 against 527 to 540 on the code request.
 
-### 3. Windows up to 8 rows, cut at position 2,051
+### 3. Windows up to 16 rows, cut at position 2,051
 
-A verification window holds at most 8 rows. Wider windows (12, 16, 24, 32) were designed and not built. A window never spans position 2,051, where attention changes from the dense
+A verification window holds 8 rows by default and up to 16 with `--window-rows` / `RUE_WINDOW_ROWS`; the plans, the cost table and the hand-over's width table cover 9 to 16 (v1.1.0).
+**The card study of the wide windows fails** (`tools/window/kbench_widths.sh`, the `wide` job of the gate: 12 of 19 configurations fail, 37 % passed), so every released number of v1.1.0 and v1.2.0 is at 8 rows and the
+wide cap is an accepted setting whose cost per kernel is not yet known. Wider windows (24, 32) were designed and not built. A window never spans position 2,051, where attention changes from the dense
 plan to the indexer plan (the sparse plan leaves unused selection entries unset, so it cannot serve earlier positions); the windows that start at positions 2,044 to 2,050 are narrower.
-The copy drafter could use wider windows on copy-heavy edits (a CPU replay gave 12 to 19 tokens per round at widths 16 to 32).
+The copy drafter uses wide windows behind matches of 24 tokens or more (`copy_wide_min_len`; a CPU replay gave 12 to 19 tokens per round at widths 16 to 32, and 17 % on whole-file rewrites; replay only, not measured on the card).
 
 ### 4. Context limit 65,536
 

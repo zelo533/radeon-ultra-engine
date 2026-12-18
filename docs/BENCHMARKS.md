@@ -127,11 +127,15 @@ Greedy window, from the earlier run:
 
 | rows W | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 800 positions | 4.059 | 4.892 | 5.606 | 6.340 | 6.868 | 7.444 | 8.183 | 8.812 |
-| 8,000 positions | 4.291 | 5.248 | 6.005 | 6.756 | 7.399 | 8.028 | 8.830 | 9.513 |
+| 800 positions, version 1.0 | 4.059 | 4.892 | 5.606 | 6.340 | 6.868 | 7.444 | 8.183 | 8.812 |
+| 800 positions, with the Infinity Cache flag | 3.734 | 4.549 | 5.222 | 5.955 | 6.553 | 7.195 | 7.860 | 8.446 |
+| 800 positions, and the routing plan of the windows (current) | 3.736 | 4.490 | 5.074 | 5.667 | 6.198 | 6.694 | 7.258 | 7.908 |
+| 8,000 positions, version 1.0 | 4.291 | 5.248 | 6.005 | 6.756 | 7.399 | 8.028 | 8.830 | 9.513 |
+| 8,000 positions, with the Infinity Cache flag | 3.925 | 4.882 | 5.631 | 6.436 | 7.137 | 7.815 | 8.669 | 9.307 |
+| 8,000 positions, and the routing plan (current) | 3.929 | 4.757 | 5.490 | 6.121 | 6.771 | 7.461 | 8.050 | 8.582 |
 
-(`rue-wintest --mode cost`: one pass, all rows of the previous window accepted; mean of 3 runs at 800 and 2 at 8,000 positions.) A row adds 0.68 ms at 800
-positions and 0.75 ms at 8,000. The MTP draft block's chain of depth 3 takes 0.43 ms; a DFlash2 round (inject and forecast) 0.81 ms.
+(`rue-wintest --mode cost`: one pass, all rows of the previous window accepted; version 1.0: mean of 3 runs at 800 and 2 at 8,000 positions; the other rows 2026-12-15, both builds interleaved, mean of 6 runs at 800 and 3 at 8,000.) A row adds 0.60 ms at 800
+positions and 0.66 ms at 8,000. The MTP draft block's chain of depth 3 takes 0.43 ms; a DFlash2 round (inject and forecast) 0.81 ms.
 
 On the development tree of 2026-12-13, `rue-wintest --mode cost --ctx 800 --kv 2048 --reps 8`, GPU microseconds of one pass with all drafts accepted / with none accepted (a window that commits one row), greedy against the K-list head
 (temperature 0.7, top-k 20, top-p 0.8, presence 1.5), one job each:

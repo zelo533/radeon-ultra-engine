@@ -239,7 +239,7 @@ Params KernelDef::default_variant() const {
   return p;
 }
 
-std::vector<Params> KernelDef::variants(const ParamFilter& filter, const Params& shape, bool unspecified_all) const {
+std::vector<std::vector<int64_t>> KernelDef::axis_values(const ParamFilter& filter, bool unspecified_all) const {
   for (auto& f : filter) {
     bool known = false;
     for (auto& a : axes) known |= a.name == f.first;
@@ -249,7 +249,7 @@ std::vector<Params> KernelDef::variants(const ParamFilter& filter, const Params&
       fail("kernel '%s' has no variant axis '%s' (axes: %s)", name.c_str(), f.first.c_str(), have.empty() ? "none" : have.c_str());
     }
   }
-  std::vector<Params> out(1);
+  std::vector<std::vector<int64_t>> out;
   for (auto& a : axes) {
     std::vector<int64_t> vals;
     auto it = filter.find(a.name);
@@ -259,21 +259,64 @@ std::vector<Params> KernelDef::variants(const ParamFilter& filter, const Params&
         else fail("kernel '%s': axis '%s' has no value %lld", name.c_str(), a.name.c_str(), static_cast<long long>(v));
     } else if (unspecified_all) {
       vals = a.values;
+      // The column counts between the sampled ones (9..11, 13..15) are for the per-width row-exactness runs of the wide windows: they are in the axis, but a sweep that does not name
+      // the axis leaves them out (it would multiply every sweep by six); `--variant cols=11` selects them.
+      if (a.name == "cols")
+        vals.erase(std::remove_if(vals.begin(), vals.end(), [](int64_t v) { return v == 9 || v == 10 || v == 11 || v == 13 || v == 14 || v == 15; }), vals.end());
     } else {
       vals = {a.def};
     }
-    std::vector<Params> next;
-    for (auto& base : out)
-      for (int64_t v : vals) {
-        Params q = base;
-        q.set(a.name, v);
-        next.push_back(std::move(q));
-      }
-    out = std::move(next);
+    out.push_back(std::move(vals));
   }
+  return out;
+}
+
+void KernelDef::for_each_variant(const ParamFilter& filter, const Params& shape, bool unspecified_all, const std::function<void(const Params&, uint64_t)>& fn) const {
+  const std::vector<std::vector<int64_t>> vals = axis_values(filter, unspecified_all);
+  Params v;
+  for (size_t a = 0; a < axes.size(); ++a) {
+    if (vals[a].empty()) return;
+    v.set(axes[a].name, vals[a][0]);
+  }
+  std::vector<size_t> at(axes.size(), 0);
+  for (uint64_t index = 0;; ++index) {
+    if (is_valid(v, shape)) fn(v, index);
+    size_t a = axes.size();   // the last axis runs fastest
+    while (a > 0) {
+      --a;
+      if (++at[a] < vals[a].size()) {
+        v.set(axes[a].name, vals[a][at[a]]);
+        break;
+      }
+      at[a] = 0;
+      v.set(axes[a].name, vals[a][0]);
+      if (a == 0) return;
+    }
+    if (axes.empty()) return;
+  }
+}
+
+Params KernelDef::variant_at(const ParamFilter& filter, bool unspecified_all, uint64_t index) const {
+  const std::vector<std::vector<int64_t>> vals = axis_values(filter, unspecified_all);
+  std::vector<int64_t> pick(axes.size());
+  for (size_t a = axes.size(); a-- > 0;) {
+    pick[a] = vals[a][index % vals[a].size()];
+    index /= vals[a].size();
+  }
+  Params v;
+  for (size_t a = 0; a < axes.size(); ++a) v.set(axes[a].name, pick[a]);
+  return v;
+}
+
+size_t KernelDef::count_variants(const ParamFilter& filter, const Params& shape, bool unspecified_all) const {
+  size_t n = 0;
+  for_each_variant(filter, shape, unspecified_all, [&](const Params&, uint64_t) { ++n; });
+  return n;
+}
+
+std::vector<Params> KernelDef::variants(const ParamFilter& filter, const Params& shape, bool unspecified_all) const {
   std::vector<Params> ok;
-  for (auto& v : out)
-    if (is_valid(v, shape)) ok.push_back(v);
+  for_each_variant(filter, shape, unspecified_all, [&](const Params& v, uint64_t) { ok.push_back(v); });
   return ok;
 }
 

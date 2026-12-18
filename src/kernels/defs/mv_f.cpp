@@ -188,7 +188,7 @@ void define_axes(KernelDef& k, int default_type = 0) {
   k.spec_axis("wg", 0, {64, 128, 256}, 128);
   k.spec_axis("lpr", 1, {16, 32, 64, 128, 256}, 64);
   k.spec_axis("type", 2, {0, 1}, default_type);          // 0 BF16, 1 F32
-  k.spec_axis("cols", 3, {1, 2, 4, 8}, 1);
+  k.spec_axis("cols", 3, {1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("unr", 4, {1, 2}, 1);
   k.spec_axis("nmat", 6, {1, 8}, 1);                // matrices per dispatch table; a shape with more matrices runs as several dispatches (8 = one table for up to 8)
   k.spec_axis("sg", 8, {32, 64}, 32);         // must equal wave

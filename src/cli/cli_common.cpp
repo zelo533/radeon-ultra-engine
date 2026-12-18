@@ -1,5 +1,7 @@
 #include "cli/cli_common.hpp"
 
+#include "vk/cache_policy.hpp"
+
 #include <sys/stat.h>
 
 #include <cctype>
@@ -17,6 +19,9 @@ const char* const kEngineHelp =
     "  --ref-mode ggml|float  arithmetic of the CPU reference (default ggml)\n"
     "  --draft MODE           drafting of the GPU engine: none (default), mtp, dflash2, copy, auto (auto = MTP in thinking text, DFlash2 in the answer, copy on long\n"
     "                         matches; it drafts only with a verification window)\n"
+    "  --infinity-cache       map the weights, head, attention cache and recurrent state as streaming memory (no-allocate in the card's Infinity Cache); the same as RUE_INFINITY_CACHE=1\n"
+    "  --no-infinity-cache    the opposite (RUE_INFINITY_CACHE=0)\n"
+    "  --window-rows N        widest verification window in rows, 1..16 (default $RUE_WINDOW_ROWS, else 8); above 8 the wide plans are built at start-up\n"
     "  --drafter FILE         the DFlash2 drafter GGUF (default $RUE_DRAFTER, else $RUE_DRAFTER_DIR/Qwen4-35B-A3B-DFlash2-Q8_0.gguf; auto works without it, with MTP only)\n";
 
 Args::Args(int argc, char** argv, int from, const std::set<std::string>& value_opts, const std::set<std::string>& flag_opts) {
@@ -99,6 +104,14 @@ EngineSetup engine_setup(const Args& a) {
   if (o.ref_mode != "ggml" && o.ref_mode != "float") throw UsageError("--ref-mode must be ggml or float");
   o.draft = a.str("draft", "none");
   o.drafter = a.str("drafter", env_str("RUE_DRAFTER"));
+  if (a.flag("infinity-cache") && a.flag("no-infinity-cache")) throw UsageError("--infinity-cache and --no-infinity-cache exclude each other");
+  if (a.flag("infinity-cache")) vk::icache::set_enabled(true);
+  if (a.flag("no-infinity-cache")) vk::icache::set_enabled(false);
+  if (a.has("window-rows")) {
+    long wr = a.integer("window-rows", 0);
+    if (wr < 1 || wr > 16) throw UsageError("--window-rows must be between 1 and 16");
+    o.window_rows = static_cast<int>(wr);
+  }
   return s;
 }
 

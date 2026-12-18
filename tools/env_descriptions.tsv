@@ -3,6 +3,7 @@
 RUE_MODEL	user	weights GGUF (default of --model)
 RUE_NGRAM	user	n-gram table GGUF (default of --ngram)
 RUE_DRAFTER	user	DFlash2 drafter file (default of --drafter)
+RUE_WINDOW_ROWS	user	widest verification window in rows, 1..16 (default of --window-rows; 8 when neither is given); above 8 the wide window plans are built at start-up
 RUE_DRAFTER_DIR	user	directory searched for Qwen4-35B-A3B-DFlash2-Q8_0.gguf
 RUE_DEVICE	user	Vulkan device: index, 0x<pci id> or name substring (default: the RX 7900 XT, PCI id 0x744c)
 RUE_LOG	user	log level: error, warn, info (default), debug
@@ -46,16 +47,19 @@ RUE_DRAFT_NO_GATE	exp	1 = no margin gate on MTP offers
 RUE_DRAFT_PLAIN_MS	exp	policy: plain step milliseconds of the simple cost model (turns the measured table off)
 RUE_DRAFT_ROW_MS	exp	policy: milliseconds per added window row of the simple cost model (turns the measured table off)
 RUE_FB_GP	exp	head_fb: unsafe workgroups of a column in flight (default 16)
+RUE_FFN_DNCB	exp	moe_down slot-split form: columns per barrier phase (the epilogues of the columns are shared by the waves; default 4 above 8 columns, 1 = one column at a time up to 8)
 RUE_FFN_DNSPS	exp	moe_down: slots per wave (default 2; 8 = one wave takes all slots of its row pair)
+RUE_FFN_PLAN	exp	the routing of a window computed once per layer: 3 = by the last workgroup of the router product (default), 2 = every window by moe_plan in a stage of its own, 1 = the same above 8 columns only, 0 = never (moe_gu routes in every workgroup)
 RUE_FFN_GROUPS	exp	1 = profile groups named by the expert types of the layer
 RUE_FFN_MERGE	exp	1 or 2 = feed-forward half in one or two stages with in-kernel counters (slower; see ARCHITECTURE.md)
 RUE_FFN_NOPSHD	exp	timing experiment: the shared-expert kernel returns at once (wrong output)
 RUE_FFN_SHDBATCH	exp	moe_shd: blocks whose inputs are loaded before the first is quantised (default 4)
 RUE_FFN_SHDFIRST	exp	moe_shd runs first in its stage (default 1)
 RUE_FFN_SHDWG	exp	moe_shd: workgroup size (default 512)
-RUE_FFN_WIN	exp	moe_down window form: every distinct expert of a window decoded once (default off)
+RUE_FFN_WIN	exp	moe_down window form: every distinct expert of a window decoded once: 3 = with the routing plan of RUE_FFN_PLAN, from 3 columns on (default), 1 / 2 = with the list of moe_gu (RUE_FFN_PLAN=0 or 1), 0 = off
 RUE_FFN_WING	exp	moe_down window form: group size (default 4)
-RUE_FFN_WINWG	exp	moe_down window form: workgroup size (default 256)
+RUE_FFN_WINWG	exp	moe_down window form: workgroup size (default 128 with form 3, else 256)
+RUE_FFN_WINRP	exp	moe_down window form 3: row pairs per workgroup (default 1)
 RUE_FORCE_SPARSE	test	use the indexer plan at every position (faults below 2,051 cells: known kernel limit)
 RUE_FUZZ_ITERS	test	iterations of the GGUF reader fuzz test (default 4000)
 RUE_FUZZ_SEED	test	seed of the GGUF reader fuzz test
@@ -67,6 +71,7 @@ RUE_GDN_WGPH	exp	gdn_delta: workgroups per head (1 plain, 2 window)
 RUE_GU_ACTL	exp	moe_gu, several columns: act32 of the columns staged in shared memory (default 0)
 RUE_GU_DEC1	exp	moe_gu, several columns: decode a tile once and dot it with every matching column (default 1)
 RUE_GU_LATE	exp	moe_gu, several columns: copy the codebook to shared memory after the plan is known (default 1)
+RUE_GU_SIGN8	exp	moe_gu, several columns: signs of 8 weights at a time from a table (default 1)
 RUE_GU_WG	exp	moe_gu workgroup for windows of 2 to 4 columns (256; default 128)
 RUE_HC	exp	hyper-connection read form: split (default), fused, act0, chain
 RUE_HC_BAL	exp	hc_read at several columns: spread the columns evenly over the dispatches (default 1)
@@ -100,7 +105,7 @@ RUE_PF_CONTROL	test	enables the control variants of the expert GEMM in rue-kbenc
 RUE_PLE_PRE	exp	n-gram rows decoded once per column (ple_emb) instead of in every ple_proj workgroup (default 1)
 RUE_PLE_RR	exp	ple_proj: rows per wave
 RUE_PLE_WG	exp	ple_proj: workgroup size at several columns
-RUE_POLICY_LAMBDA	exp	0 = the policy maximises tokens per ms per round instead of E - lambda ms
+RUE_POLICY_LAMBDA	exp	the cut of drafted proposals: 1 = E - lambda ms (lambda = the drafter's achieved rate) for both drafters, 0 = the plain ratio E / ms of the round for both (default: the ratio for DFlash2 offers, E - lambda ms for MTP offers)
 RUE_PREFILL_PROFILE	exp	1 = print the stage-group profile of prompt reading
 RUE_PREFILL_TAPS	exp	1 = keep the DFlash2 tap arrays of a batched read (set by the engine when DFlash2 is attached)
 RUE_REF_TEST_ACT32	test	CPU reference model test: act32 part (default on)
@@ -112,6 +117,7 @@ RUE_TOK_CORPUS	test	tokenizer differential test: corpus directory
 RUE_TOK_EFFORT	test	rue-tok: thinking effort for chat prompts
 RUE_WIN_HEAD	exp	full = the exact head for every column of a window (cost study)
 RUE_WIN_MARKS	exp	0 = window passes on chained submits instead of event marks
+RUE_WS_SHARED	exp	0 = every window plan gets its own workspace arena (the memory of the earlier builds); default 1 = one arena for all window plans
 RUE_PF_ATTN2	exp	prompt-read attention: 1 = pf_attn2 (wave32), 0 = the wave64 pf_attn
 RUE_PF_ATTN2_PIPE	exp	pf_attn2 software-pipeline depth (default 2)
 RUE_PF_BIGORDER	exp	grid order of the large dense products
@@ -145,11 +151,22 @@ RUE_PF_SCOREORD	exp	grid order of the indexer score kernel (default 1)
 RUE_PF_SEL2	exp	1 = the second form of the indexer selection (default 1)
 RUE_PF_SHDOWN	exp	configuration of the shared expert's down product (default 300)
 RUE_PF_SHGU	exp	configuration of the shared expert's gate/up product (default 30010)
+RUE_PF_PRE	exp	prompt read: bit mask of the dense products that run on pre-decoded weights (1 Q6_K projections, 2 other projections, 4 Q6_K output products, 8 other output products, 16 hc_up; default 31 = all, 0 = the kernels that decode for themselves)
+RUE_PF_PREMIN	exp	shortest chunk that uses pre-decoded products and fused write-backs (default 512 tokens)
+RUE_PF_PREORDER	exp	grid order of the pre-decoded projections (default 0)
+RUE_PF_PRERESORD	exp	grid order of the pre-decoded output products (default 1)
+RUE_PF_PRETILE	exp	tile configuration of the pre-decoded projections (0: 64 x 64, 2: 64 x 96, 3: 128 x 128 tokens by rows)
+RUE_PF_FOLD	exp	prompt read: 1 = the feed-forward block's residual write-back and the stream norm of the next hyper-connection read in one kernel (default), 0 = two kernels
 RUE_BENCH_CTX	test	benchmark client: directory with the four prompt source files (default: tools/bench/ctx; also --ctx-dir)
 RUE_D2_BATCH	exp	off: the DFlash2 window of a prompt read is injected by 8-row passes after a copy of the taps, not by the batched plan
 RUE_D2_BATCH_ROWS	exp	rows per plan of the batched DFlash2 inject (default 256)
 RUE_D2_FCCFG	exp	tile configuration of the fc product of the batched DFlash2 inject (default 310)
 RUE_D2_KVCFG	exp	tile configuration of the K and V products of the batched DFlash2 inject (default 310)
+RUE_D2_CPROJ	exp	0: the DFlash2 forecast projects the conv coefficients and runs the convolution in two stages (mv_k + dfl_rowop) instead of the fused dfl_cproj stage
+RUE_D2_MV	exp	DFlash2 mv_k configuration override: "group=wg,lpr,subgroup,unr,actd;..." (groups gateup, down, qkv, wo, convproj, fc, kv)
+RUE_D2_ATTN	exp	f32: the DFlash2 block attention runs in f32 (dfl_attn) instead of on the matrix cores (dfl_attn_mm)
+RUE_D2_ROWWG	exp	threads per row of the DFlash2 row kernel (dfl_rowop): 256, 512 or 1024 (default)
+RUE_D2_SHORTLIST	exp	rows of the DFlash2 head list (default 32768)
 RUE_D2_PROFILE	test	print the stage times of the batched DFlash2 inject
 RUE_KFB_GP	exp	K-list head: unsafe workgroups of a column gathered at once (default 128)
 RUE_KFB_RPW	exp	K-list head, head_kfb: rows each wave rescores per step (default 4)
@@ -171,3 +188,21 @@ RUE_PLAN_POISON	test	test mode: 0xPATTERN fills a plan's whole workspace with th
 RUE_PREFILL_POISON	test	test mode: 0xPATTERN fills the prompt read's workspace and the staging rows behind a chunk's rows with the pattern before every chunk
 RUE_STEP_POISON	test	test mode: 0xPATTERN fills a whole step-buffer slot (every row and the header) with the pattern before the host writes the words a step uses
 RUE_PF_ATTN2_ABL	test	prompt read, pf_attn2: timing-experiment bits of the kernel; 256 = the sparse V fetch without its guard on the cells behind the chunk (the old form: a control of the poison tests; its results depend on what the cells held)
+RUE_INFINITY_CACHE	user	1 = map the weights, output head, attention cache and recurrent state as streaming memory (no-allocate in the card's Infinity Cache); 0 = not; unset = the built-in default (on); falls back by itself when the kernel refuses the flag
+RUE_IC_ARENAS	exp	study switch: comma list of arena-name prefixes that are mapped no-allocate instead of the engine's own choice (all, none, weights, head, router16, seq-small, seq-big, workspace, ...; -prefix removes one)
+RUE_IC_RESIDENT_HC	exp	study switch: the hyper-connection matrices of the first N blocks go to one extra arena that stays allocating in the Infinity Cache (default 1)
+RUE_IC_LOG	test	1 = log every device allocation with its size and cache mapping; 2 = also every map call of 4 MiB or more, with the flags it reached the kernel with
+RUE_IC_TEST_REFUSE	test	set = add a flag bit the kernel does not know to the no-allocate map call, so that the kernel really refuses it (tests the fall-back)
+RUE_R3_GATE	exp	plain and window plans: the gate rows of the attention query projection (half of attn_q, read only by the merge stage) are computed by two dense dispatches of the attention-part stage instead of the projection stage (default 1; 0 = one projection, the same output)
+RUE_MOE_PRO	exp	plain token: moe_gu and moe_down request the codebook words first and store them to shared memory behind the first weight loads (default 1; 0 = copy the codebook first, the same output)
+RUE_GDN_NOWB	exp	TIMING EXPERIMENT, WRONG OUTPUT: the plain token does not write the recurrent state back (the upper bound of what a lazy write-back could save; default 0)
+RUE_ROUND_OVERRIDE	test	measurement hook: a file of `key value` lines (rule, lambda, lambda_dflash2, skip_idle_commit, skip_d2_in_think, mtp_depth, answer_switch, answer_lo, answer_hi, answer_alpha) re-read at the start of every request; tools/bench/rue_ab.py rewrites it between requests to compare drafting settings inside one server
+RUE_ANATOMY	test	measurement: PREFIX of the tables of the anatomy of a drafting round (one rounds table per request; tools/anatomy)
+RUE_ANATOMY_SHADOW	test	measurement with RUE_ANATOMY: also run the DFlash2 forecast at every anchor of the text and write the anchors table (not for timing)
+RUE_ANATOMY_SIM	test	used by tools/anatomy/levers.py: the path of the rue-anatomy-sim program
+RUE_CALIB_TS	test	measurement: 1 ties the card's timestamp clock to the host clock (VK_EXT_calibrated_timestamps) so that card and host times of a round are on one time line
+RUE_DRAFT_SKIP_IDLE_COMMIT	exp	1 = a request that starts in the answer (reasoning off) does not tell the draft block about its rows (saves its commit, 1.7 % on code); the round loop records the first position the block missed and the session reads those rows again instead of reusing the live sequence
+RUE_HANDOVER	exp	hand-over between a drafter and the verification window, a sum of bits: 1 = the DFlash2 commit goes into the forecast's submit, 2 = the next window's command buffers are recorded ahead on a helper thread, 4 = the forecast is submitted before the callback and the drafter that will not run starts its commit meanwhile, 8 = MTP catch-up and chain in one submit; bits 8-11 (256 x n) = widths recorded ahead (default 4); 0 = off
+RUE_HANDOVER_FILE	test	measuring: a file with the RUE_HANDOVER value, read again at the start of every request, so that one server can alternate settings
+RUE_MTP_DUMP	test	PREFIX: write the draft block's head input of every generated position (four chain steps, act32 values) and the card's picks to PREFIX.rec, the texts to PREFIX.seq; forecasts at every position, so drafting speed is not representative
+RUE_IC_SWITCH	exp	with RUE_INFINITY_CACHE: 1 (default) maps the streaming memory back to allocating while a prompt is read in batches and to no-allocate before decoding; 0 leaves the flag on all the time

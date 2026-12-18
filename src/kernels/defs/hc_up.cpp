@@ -20,7 +20,7 @@ const double kOracleRelQ8 = env_str("HC_ORACLE_REL").empty() ? 5e-4 : std::atof(
 static void define_hc_up(KernelDef& k, bool head) {
   k.shader = "hc_up";
   k.spec_axis("wg", 0, {128, 256, 512}, 512);
-  k.spec_axis("cols", 1, {1, 2, 3, 5, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   if (head) k.spec_axis("wbf", 2, {1}, 1);
   else k.spec_axis("wbf", 2, {0}, 0);
   if (head) k.spec_axis("rndbf", 3, {0, 1}, 1);   // 1 = round lo to bf16 like llama.cpp (needed to match the oracle at 1e-5)

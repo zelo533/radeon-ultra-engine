@@ -27,7 +27,7 @@ constexpr uint32_t kRows = 2048, kK = 512, kRowBytes = kK / 32 * 34;
 RUE_KERNEL(moe_shd) {
   k.doc = "shared expert: SwiGLU + act32 quantiser in the prologue of every workgroup + Q8_0 down projection (2048 x 512), COLS 1..8";
   k.spec_axis("wg", 0, {64, 128, 256, 512, 1024}, 128);
-  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("dbg", 2, {0, 1}, 0);
   k.spec_axis("sgs", 4, {1, 256}, 1);   // floats between the gate logits of consecutive columns (the engine's window plan: 256, the router stage's column stride)
   k.spec_axis("sync", 3, {0, 1, 2}, 0);   // 1: signal the end of every workgroup (counter 2) to a consumer in the same stage

@@ -194,10 +194,19 @@ struct KernelDef {
   // Every combination of axis values accepted by `filter` (axes the filter does not mention: all values when
   // `unspecified_all`, else the default only) that is valid for `shape`.
   std::vector<Params> variants(const ParamFilter& filter, const Params& shape, bool unspecified_all) const;
+  // The same variants in the same order without building the list: the product of the axes runs to tens of millions of combinations
+  // for the widest kernels, and a list of them takes tens of gigabytes. `fn` gets the variant (valid only during the call) and its
+  // index in the product, which variant_at turns back into the variant.
+  void for_each_variant(const ParamFilter& filter, const Params& shape, bool unspecified_all, const std::function<void(const Params&, uint64_t)>& fn) const;
+  Params variant_at(const ParamFilter& filter, bool unspecified_all, uint64_t index) const;
+  size_t count_variants(const ParamFilter& filter, const Params& shape, bool unspecified_all) const;
   vk::PipelineDesc pipeline(const Params& variant) const;
   bool is_valid(const Params& variant, const Params& shape) const { return !valid || valid(variant, shape); }
   // `shape` filled up with the defaults of the first bench shape (or parity shape) for keys it does not mention.
   Params complete_shape(const Params& partial) const;
+
+ private:
+  std::vector<std::vector<int64_t>> axis_values(const ParamFilter& filter, bool unspecified_all) const;   // per axis, in axis order
 };
 
 class Registry {

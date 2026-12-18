@@ -38,7 +38,7 @@ size_t align256(size_t v) { return (v + 255) & ~size_t(255); }
 
 const gguf::Tensor& need(const gguf::File& f, std::string_view name, Type type, uint64_t n_elements) {
   const gguf::Tensor& t = f.get(name);
-  if (t.type != type) fail("drafter: %s is %s, expected %s", std::string(name).c_str(), gguf::type_name(t.type), gguf::type_name(type));
+  if (t.type != type) fail("drafter: %s is %s, expected %s (every matrix of the file must have the type of fc.weight)", std::string(name).c_str(), gguf::type_name(t.type), gguf::type_name(type));
   if (t.n_elements() != n_elements) fail("drafter: %s has %llu elements, expected %llu", std::string(name).c_str(), static_cast<unsigned long long>(t.n_elements()), static_cast<unsigned long long>(n_elements));
   return t;
 }
@@ -77,7 +77,15 @@ DrafterGpu::DrafterGpu(vk::Context& ctx, const gguf::File& drafter, const gguf::
     total += align256(t.nbytes);
   };
   const int64_t D = kD;
-  add(need(drafter, "fc.weight", Type::Q8_0, uint64_t(10240) * D), &fc);
+  {   // the type of the matrices is the type of fc.weight
+    const gguf::Tensor& f0 = drafter.get("fc.weight");
+    if (f0.type == Type::Q8_0) mat_type = kMatQ8_0;
+    else if (f0.type == Type::Q4_K) mat_type = kMatQ4_K;
+    else if (f0.type == Type::Q5_K) mat_type = kMatQ5_K;
+    else fail("drafter: fc.weight is %s; the matrices must be Q8_0, Q4_K or Q5_K", gguf::type_name(f0.type));
+  }
+  const Type MT = mat_type == kMatQ8_0 ? Type::Q8_0 : mat_type == kMatQ4_K ? Type::Q4_K : Type::Q5_K;
+  add(need(drafter, "fc.weight", MT, uint64_t(10240) * D), &fc);
   add(need(drafter, "enc.output_norm.weight", Type::F32, D), &enc_norm);
   add(need(drafter, "output_norm.weight", Type::F32, D), &out_norm);
   add(need(drafter, "selector_hidden.weight", Type::BF16, uint64_t(kRank) * D), &sel_hidden);
@@ -91,15 +99,15 @@ DrafterGpu::DrafterGpu(vk::Context& ctx, const gguf::File& drafter, const gguf::
     add(need(drafter, nm("attn_k_norm.weight"), Type::F32, kHeadDim), &L.k_norm);
     add(need(drafter, nm("attn_conv_base"), Type::F32, uint64_t(D) * 4), &L.attn_conv_base);
     add(need(drafter, nm("ffn_conv_base"), Type::F32, uint64_t(D) * 4), &L.ffn_conv_base);
-    add(need(drafter, nm("attn_q.weight"), Type::Q8_0, uint64_t(D) * 2048), &L.wq);
-    add(need(drafter, nm("attn_k.weight"), Type::Q8_0, uint64_t(D) * 256), &L.wk);
-    add(need(drafter, nm("attn_v.weight"), Type::Q8_0, uint64_t(D) * 256), &L.wv);
-    add(need(drafter, nm("attn_output.weight"), Type::Q8_0, uint64_t(D) * 2048), &L.wo);
-    add(need(drafter, nm("ffn_gate.weight"), Type::Q8_0, uint64_t(D) * kFf), &L.gate);
-    add(need(drafter, nm("ffn_up.weight"), Type::Q8_0, uint64_t(D) * kFf), &L.up);
-    add(need(drafter, nm("ffn_down.weight"), Type::Q8_0, uint64_t(D) * kFf), &L.down);
-    add(need(drafter, nm("attn_conv_proj.weight"), Type::Q8_0, uint64_t(D) * 512), &L.attn_conv_proj);
-    add(need(drafter, nm("ffn_conv_proj.weight"), Type::Q8_0, uint64_t(D) * 512), &L.ffn_conv_proj);
+    add(need(drafter, nm("attn_q.weight"), MT, uint64_t(D) * 2048), &L.wq);
+    add(need(drafter, nm("attn_k.weight"), MT, uint64_t(D) * 256), &L.wk);
+    add(need(drafter, nm("attn_v.weight"), MT, uint64_t(D) * 256), &L.wv);
+    add(need(drafter, nm("attn_output.weight"), MT, uint64_t(D) * 2048), &L.wo);
+    add(need(drafter, nm("ffn_gate.weight"), MT, uint64_t(D) * kFf), &L.gate);
+    add(need(drafter, nm("ffn_up.weight"), MT, uint64_t(D) * kFf), &L.up);
+    add(need(drafter, nm("ffn_down.weight"), MT, uint64_t(D) * kFf), &L.down);
+    add(need(drafter, nm("attn_conv_proj.weight"), MT, uint64_t(D) * 512), &L.attn_conv_proj);
+    add(need(drafter, nm("ffn_conv_proj.weight"), MT, uint64_t(D) * 512), &L.ffn_conv_proj);
   }
   const size_t knorm_off = total;
   total += align256(kLayers * kHeadDim * 4);
@@ -140,8 +148,14 @@ DrafterGpu::DrafterGpu(vk::Context& ctx, const gguf::File& drafter, const gguf::
 
   // ---- selector tables (BF16 [vocab][256]) ----
   {
-    const gguf::Tensor& tp = need(drafter, "selector_predecessor.weight", Type::BF16, uint64_t(kRank) * n_vocab);
-    const gguf::Tensor& ts = need(drafter, "selector_successor.weight", Type::BF16, uint64_t(kRank) * n_vocab);
+    const gguf::Tensor& tp0 = drafter.get("selector_predecessor.weight");
+    if (tp0.type == Type::BF16) sel_type = kSelBf16;
+    else if (tp0.type == Type::Q8_0) sel_type = kSelQ8_0;
+    else fail("drafter: selector_predecessor.weight is %s; the selector tables must be BF16 or Q8_0", gguf::type_name(tp0.type));
+    const Type ST = sel_type == kSelBf16 ? Type::BF16 : Type::Q8_0;
+    const gguf::Tensor& tp = need(drafter, "selector_predecessor.weight", ST, uint64_t(kRank) * n_vocab);
+    const gguf::Tensor& ts = need(drafter, "selector_successor.weight", ST, uint64_t(kRank) * n_vocab);
+    if (tp.nbytes != uint64_t(n_vocab) * sel_row_bytes(sel_type) || ts.nbytes != tp.nbytes) fail("drafter: selector table size %llu does not match %u rows", static_cast<unsigned long long>(tp.nbytes), n_vocab);
     vk::Arena::Options ao;
     ao.bytes = align256(tp.nbytes) + align256(ts.nbytes);
     ao.kind = selector_in_vram ? vk::Arena::Kind::Device : vk::Arena::Kind::DeviceToHost;
@@ -281,8 +295,9 @@ void DrafterGpu::set_anchor(int32_t token, uint32_t pos) {
 }
 
 std::string DrafterGpu::describe() const {
-  return strf("drafter on the card: weights %.1f MiB, ring %.1f MiB, head shortlist %u rows + recent ring %u = %.1f MiB, small %.1f KiB = %.1f MiB device; selector tables %.1f MiB in %s; loaded in %.2f s (%s)",
-              memory.weights / 1048576.0, memory.ring / 1048576.0, head_static, recent_cap_, memory.head / 1048576.0, memory.small / 1024.0, memory.device_total() / 1048576.0,
+  static const char* kMat[] = {"Q8_0", "Q4_K", "Q5_K"};
+  return strf("drafter on the card: %s matrices, selector tables %s, weights %.1f MiB, ring %.1f MiB, head shortlist %u rows + recent ring %u = %.1f MiB, small %.1f KiB = %.1f MiB device; selector tables %.1f MiB in %s; loaded in %.2f s (%s)",
+              kMat[mat_type], sel_type == dfl::kSelBf16 ? "BF16" : "Q8_0", memory.weights / 1048576.0, memory.ring / 1048576.0, head_static, recent_cap_, memory.head / 1048576.0, memory.small / 1024.0, memory.device_total() / 1048576.0,
               memory.selector / 1048576.0, selector_in_vram ? "device memory" : "host memory", load_s_, phases_.c_str());
 }
 

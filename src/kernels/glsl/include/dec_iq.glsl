@@ -4,6 +4,8 @@
 // Include after #define IQ_T <type id>. Needs rue_bda.glsl and GL_EXT_control_flow_attributes. Experiment switches (M1):
 //   IQ_TBL_LDS    codebooks copied to shared memory by iq_tbl_init() instead of read from shader constant data
 //   IQ_SIGN_TBL   sign application by a 16-entry mask table (shared memory when IQ_TBL_LDS, else constant data) instead of arithmetic (3 ops per 4 weights)
+//   IQ_SIGN8      (with IQ_TBL_LDS, not IQ1_M / IQ4_XS) iq_decode() only: the signs of 8 weights at a time from a shared-memory table of two masks, indexed by the sign byte (IQ3_S, IQ2_S) or
+//                 by the 7-bit sign code (the parity bit is in the table). IQ3_S magnitudes are odd, so -m = m ^ 0xFE: one xor per 4 weights and no add. The same integers.
 // PITFALL (measured, 200-300x slower): a constant array indexed by a lane-varying value INSIDE A LOOP THAT IS NOT UNROLLED is copied to scratch
 // memory per invocation by the compiler. Kernels with such loops (moe_gu pipe=1) must use the shared-memory codebook (IQ_TBL_LDS).
 //   IQ_TBL_NONE   CONTROL: no table look-ups at all (arithmetic stand-ins, WRONG numbers) = the arithmetic-only upper bound
@@ -101,6 +103,34 @@ const uint IQ_TILE_BYTES = 224u;
 #endif
 #endif
 
+#if defined(IQ_SIGN8) && !(defined(IQ_TBL_LDS) && IQ_T != IQ_IQ1M && IQ_T != IQ_IQ4XS && IQ_T != IQ_IQ3SX)
+#error "IQ_SIGN8 needs IQ_TBL_LDS and a type with separate signs"
+#endif
+#ifdef IQ_SIGN8
+#if IQ_T == IQ_IQ3S || IQ_T == IQ_IQ2S
+#define IQ_SIGN8_N 256u    // the index is the sign byte itself
+#else
+#define IQ_SIGN8_7
+#define IQ_SIGN8_N 128u    // the index is the 7-bit code; bit 7 = its parity
+#endif
+shared uvec2 iq_lds_sign8[IQ_SIGN8_N];
+uint iq_sign8_mask(uint bits4) {   // four sign bits -> the byte mask that iq_neg() applies
+    const uint b = (bits4 * 0x00204081u) & 0x01010101u;
+#if IQ_T == IQ_IQ3S
+    return b * 0xFEu;
+#else
+    return b * 0xFFu;
+#endif
+}
+uint iq_neg(uint m, uint k) {
+#if IQ_T == IQ_IQ3S
+    return m ^ k;                          // m odd: -m = ~m + 1 = m ^ 0xFE (no carry leaves the lowest bit)
+#else
+    return (m ^ k) + (k & 0x01010101u);
+#endif
+}
+#endif
+
 #ifdef IQ_TBL_LDS
 #ifdef IQ_SIGN_TBL
 shared uint iq_lds_sign[16];
@@ -122,12 +152,63 @@ void iq_tbl_init(uint tid, uint nthreads) {
 #if defined(IQ_TBL_LDS) && defined(IQ_SIGN_TBL)
     if (tid < 16u) iq_lds_sign[tid] = IQ_SIGNMASK[tid];
 #endif
+#ifdef IQ_SIGN8
+    for (uint i = tid; i < IQ_SIGN8_N; i += nthreads) {
+#ifndef IQ_SIGN8_7
+        const uint sb = i;
+#else
+        const uint sb = i | ((bitCount(i) & 1u) << 7);
+#endif
+        iq_lds_sign8[i] = uvec2(iq_sign8_mask(sb & 15u), iq_sign8_mask(sb >> 4));
+    }
+#endif
 #ifdef IQ_TBL_LDS
 #ifdef IQ_TBL32
     for (uint i = tid; i < IQ_TBL32_N; i += nthreads) iq_lds32[i] = IQ_TBL32_SRC[i];
 #endif
 #ifdef IQ_TBL64
     for (uint i = tid; i < IQ_TBL64_N; i += nthreads) iq_lds64[i] = IQ_TBL64_SRC[i];
+#endif
+#endif
+}
+
+// Two-phase copy for a workgroup of exactly 128 threads (the table sizes divide by 128; callers check the size): iq_tbl_fetch() requests the table words into registers, iq_tbl_put()
+// stores them to shared memory (the caller puts a barrier() behind it). Between the two the kernel issues its own loads: the table words arrive in the same round trip as those loads, and
+// the wait of the store covers the older loads only (the memory counter returns loads in order). iq_tbl_init() is the one-phase form.
+#ifdef IQ_TBL_LDS
+#ifdef IQ_TBL32
+uint iq_tv32[IQ_TBL32_N / 128u];
+#endif
+#ifdef IQ_TBL64
+uvec2 iq_tv64[IQ_TBL64_N / 128u];
+#endif
+#ifdef IQ_SIGN_TBL
+uint iq_tvs = 0u;
+#endif
+#endif
+void iq_tbl_fetch(uint tid) {
+#if defined(IQ_TBL_LDS) && defined(IQ_SIGN_TBL)
+    if (tid < 16u) iq_tvs = IQ_SIGNMASK[tid];
+#endif
+#ifdef IQ_TBL_LDS
+#ifdef IQ_TBL32
+    [[unroll]] for (uint k = 0u; k < IQ_TBL32_N / 128u; k++) iq_tv32[k] = IQ_TBL32_SRC[tid + k * 128u];
+#endif
+#ifdef IQ_TBL64
+    [[unroll]] for (uint k = 0u; k < IQ_TBL64_N / 128u; k++) iq_tv64[k] = IQ_TBL64_SRC[tid + k * 128u];
+#endif
+#endif
+}
+void iq_tbl_put(uint tid) {
+#if defined(IQ_TBL_LDS) && defined(IQ_SIGN_TBL)
+    if (tid < 16u) iq_lds_sign[tid] = iq_tvs;
+#endif
+#ifdef IQ_TBL_LDS
+#ifdef IQ_TBL32
+    [[unroll]] for (uint k = 0u; k < IQ_TBL32_N / 128u; k++) iq_lds32[tid + k * 128u] = iq_tv32[k];
+#endif
+#ifdef IQ_TBL64
+    [[unroll]] for (uint k = 0u; k < IQ_TBL64_N / 128u; k++) iq_lds64[tid + k * 128u] = iq_tv64[k];
 #endif
 #endif
 }
@@ -438,8 +519,14 @@ IqDec iq_decode(IqRaw r, uint lane) {
         uint i0 = ((wd >> sh) & 255u) | ((qh << (8u - 2u * l)) & 256u);
         uint i1 = ((wd >> (sh + 8u)) & 255u) | ((qh << (7u - 2u * l)) & 256u);
         uint sb = (r.q.z >> (8u * l)) & 255u;
+#ifdef IQ_SIGN8
+        const uvec2 k = iq_lds_sign8[sb];
+        uint w0 = iq_neg(iq_t32(i0), k.x);
+        uint w1 = iq_neg(iq_t32(i1), k.y);
+#else
         uint w0 = iq_sgn(iq_t32(i0), sb & 15u);
         uint w1 = iq_sgn(iq_t32(i1), sb >> 4);
+#endif
         if (l < 2u) { d.wa[2u * l] = w0; d.wa[2u * l + 1u] = w1; } else { d.wb[2u * (l - 2u)] = w0; d.wb[2u * (l - 2u) + 1u] = w1; }
     }
     uint n = (r.m.y >> (4u * (lane & 1u))) & 15u;
@@ -462,9 +549,15 @@ IqDec iq_decode(IqRaw r, uint lane) {
         uint sh = 16u * (l & 1u);
         uint g0 = iq_t32((wd >> sh) & 255u);
         uint g1 = iq_t32((wd >> (sh + 8u)) & 255u);
+#ifdef IQ_SIGN8
+        const uvec2 k = iq_lds_sign8[(a >> (7u * l)) & 127u];
+        uint w0 = iq_neg(g0, k.x);
+        uint w1 = iq_neg(g1, k.y);
+#else
         uint sb = iq_sgn7((a >> (7u * l)) & 127u);
         uint w0 = iq_sgn(g0, sb & 15u);
         uint w1 = iq_sgn(g1, sb >> 4);
+#endif
         if (l < 2u) { d.wa[2u * l] = w0; d.wa[2u * l + 1u] = w1; } else { d.wb[2u * (l - 2u)] = w0; d.wb[2u * (l - 2u) + 1u] = w1; }
     }
     d.sa = d.sb = int(2u * (a >> 28) + 1u);
@@ -472,9 +565,15 @@ IqDec iq_decode(IqRaw r, uint lane) {
     const uint a = r.q.y;
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         uvec2 g = iq_t64((r.q.x >> (8u * l)) & 255u);
+#ifdef IQ_SIGN8
+        const uvec2 k = iq_lds_sign8[(a >> (7u * l)) & 127u];
+        uint w0 = iq_neg(g.x, k.x);
+        uint w1 = iq_neg(g.y, k.y);
+#else
         uint sb = iq_sgn7((a >> (7u * l)) & 127u);
         uint w0 = iq_sgn(g.x, sb & 15u);
         uint w1 = iq_sgn(g.y, sb >> 4);
+#endif
         if (l < 2u) { d.wa[2u * l] = w0; d.wa[2u * l + 1u] = w1; } else { d.wb[2u * (l - 2u)] = w0; d.wb[2u * (l - 2u) + 1u] = w1; }
     }
     d.sa = d.sb = int(2u * (a >> 28) + 1u);
@@ -482,9 +581,15 @@ IqDec iq_decode(IqRaw r, uint lane) {
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         uint e = ((l < 2u ? r.q.x : r.q.y) >> (16u * (l & 1u))) & 0xFFFFu;
         uvec2 g = iq_t64(e & 511u);
+#ifdef IQ_SIGN8
+        const uvec2 k = iq_lds_sign8[e >> 9];
+        uint w0 = iq_neg(g.x, k.x);
+        uint w1 = iq_neg(g.y, k.y);
+#else
         uint sb = iq_sgn7(e >> 9);
         uint w0 = iq_sgn(g.x, sb & 15u);
         uint w1 = iq_sgn(g.y, sb >> 4);
+#endif
         if (l < 2u) { d.wa[2u * l] = w0; d.wa[2u * l + 1u] = w1; } else { d.wb[2u * (l - 2u)] = w0; d.wb[2u * (l - 2u) + 1u] = w1; }
     }
     d.sa = int(2u * (r.m.x & 15u) + 1u);
@@ -493,9 +598,15 @@ IqDec iq_decode(IqRaw r, uint lane) {
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         uint idx = ((r.q.x >> (8u * l)) & 255u) | (((r.m.x >> (2u * l)) & 3u) << 8);
         uvec2 g = iq_t64(idx);
+#ifdef IQ_SIGN8
+        const uvec2 k = iq_lds_sign8[(r.q.y >> (8u * l)) & 255u];
+        uint w0 = iq_neg(g.x, k.x);
+        uint w1 = iq_neg(g.y, k.y);
+#else
         uint sb = (r.q.y >> (8u * l)) & 255u;
         uint w0 = iq_sgn(g.x, sb & 15u);
         uint w1 = iq_sgn(g.y, sb >> 4);
+#endif
         if (l < 2u) { d.wa[2u * l] = w0; d.wa[2u * l + 1u] = w1; } else { d.wb[2u * (l - 2u)] = w0; d.wb[2u * (l - 2u) + 1u] = w1; }
     }
     d.sa = int(2u * (r.m.y & 15u) + 1u);
@@ -518,6 +629,26 @@ int iq_dotdec(IqDec d, uvec4 a0, uvec4 a1) {
     return (h0 + h1) * d.sa;
 #endif
 }
+// float(iq_dotdec(d, a0, a1)) for scales given as floats (fs = vec2(d.sa, d.sb), converted once per tile): every product and the sum are integers of at most 2^24 (32 * 127 * 127 * 32 = 16.5e6 for IQ4_XS is
+// the largest over the types), so the float operations are EXACT and the result is the same float. It replaces a 32-bit integer multiply per column (a quarter-rate instruction) by a float one.
+float iq_dotdecf(IqDec d, vec2 fs, uvec4 a0, uvec4 a1) {
+    int h0 = iq_dot(d.wa.x, a0.x, 0);
+    h0 = iq_dot(d.wa.y, a0.y, h0);
+    h0 = iq_dot(d.wa.z, a0.z, h0);
+    h0 = iq_dot(d.wa.w, a0.w, h0);
+    int h1 = iq_dot(d.wb.x, a1.x, 0);
+    h1 = iq_dot(d.wb.y, a1.y, h1);
+    h1 = iq_dot(d.wb.z, a1.z, h1);
+    h1 = iq_dot(d.wb.w, a1.w, h1);
+#if IQ_T == IQ_IQ2XS || IQ_T == IQ_IQ2S
+    precise float p0 = float(h0) * fs.x, p1 = float(h1) * fs.y;
+    precise float r = p0 + p1;
+#else
+    precise float r = float(h0 + h1) * fs.x;
+#endif
+    return r;
+}
+vec2 iq_decscale(IqDec d) { return vec2(float(d.sa), float(d.sb)); }
 #endif
 
 #ifdef IQ_NODEC

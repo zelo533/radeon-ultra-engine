@@ -1,10 +1,12 @@
 #include "engine/loader.hpp"
+#include "vk/cache_policy.hpp"
 
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -102,6 +104,10 @@ std::unique_ptr<DeviceModel> DeviceModel::load(vk::Context& ctx, const gguf::Fil
   mo.host_head = opts.host_head;
   PlanOptions po;
   po.use_codecs = opts.use_codecs;
+  // Study switch: the hyper-connection matrices of the first N blocks (about 8.6 MiB per block) stay allocating in the Infinity Cache
+  // while the rest of the weights stream past it. Default 1 block (25 us of a 3,711 us token with the two kernel switches RUE_R3_GATE and RUE_MOE_PRO; 5 blocks cost more than they save).
+  if (const int keep = static_cast<int>(env_long("RUE_IC_RESIDENT_HC", 1)); keep > 0 && vk::icache::enabled())
+    po.resident = [keep](const ManifestEntry& e) { return e.layer >= 0 && e.layer < keep && e.role.compare(0, 3, "hc_") == 0; };
   dm->plan_ = plan_model(model, mo, po);
   rep.plan_s = now_s() - t0;
   const ModelPlan& plan = dm->plan_;
@@ -109,6 +115,11 @@ std::unique_ptr<DeviceModel> DeviceModel::load(vk::Context& ctx, const gguf::Fil
   rep.arena_bytes = plan.total_bytes;
   {
     uint64_t avail = ctx.device_memory_available(opts.reserve);
+    // The card gives the memory of a process that has just ended back about 0.1 s after its exit: an engine that is restarted at once would find it short. Wait up to 3 s for it.
+    for (int i = 0; i < 60 && plan.total_bytes > avail; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      avail = ctx.device_memory_available(opts.reserve);
+    }
     if (plan.total_bytes > avail) {
       std::string heaps;
       for (const vk::HeapInfo& h : ctx.heap_budgets())
@@ -133,7 +144,8 @@ std::unique_ptr<DeviceModel> DeviceModel::load(vk::Context& ctx, const gguf::Fil
     ao.bytes = static_cast<size_t>(plan.arenas[a].used);
     ao.kind = vk::Arena::Kind::Device;
     ao.prefer_mapped = true;
-    ao.name = strf("weights%zu", a);
+    ao.name = plan.arenas[a].resident ? std::string("resident-hc") : strf("weights%zu", a);
+    ao.stream = !plan.arenas[a].resident;   // every weight is read once per token: it need not push other data out of the Infinity Cache
     dm->arenas_.push_back(std::make_unique<vk::Arena>(ctx, ao));
   }
   rep.direct_mapped = !dm->arenas_.empty() && dm->arenas_[0]->direct_mapped_vram();

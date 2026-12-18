@@ -242,7 +242,7 @@ struct Cfg {
 RUE_KERNEL(gdn_delta) {
   k.doc = "Gated DeltaNet recurrence for 30 layers: conv+silu, L2 norm, gates, delta rule on S[32][128][128], gated norm -> act32 (COLS columns, window modes)";
   k.spec_axis("wg", 0, {64, 128, 256, 512, 1024}, 1024);
-  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("wgph", 2, {1, 2, 4, 8}, 1);
   k.spec_axis("cpw", 3, {1, 2, 4, 8}, 4);
   k.spec_axis("rs", 6, {0, 1}, 0);             // CPW 4: the four lane sums of a step reduced together (same tree)
@@ -254,14 +254,13 @@ RUE_KERNEL(gdn_delta) {
     if ((wg / 32) * cpw * wgph != 128) return false;
     if (v.get("dbg") != s.get("dbg", 0)) return false;
     if (v.get("cols") != s.get("ncols", 1) && v.get("cols") != 1) return false;   // cols = 1 is the default variant: it must be valid for every shape (it then runs one column)
-    if (s.get("nrep", 0) > 0 && v.get("cols") > 8) return false;
     return true;
   };
   auto shp = [](int64_t ncols, int64_t pos, int64_t off, int64_t chain) {
     return Params{{"ncols", ncols}, {"pos", pos}, {"off", off}, {"chain", chain}};
   };
-  for (int n : {1, 2, 3, 4, 5, 8}) k.parity_shapes.push_back(shp(n, 100, 0, 1));
-  for (int n : {1, 4, 8}) k.parity_shapes.push_back(shp(n, 0, 0, 1));     // sequence start: negative history positions read 0
+  for (int n : {1, 2, 3, 4, 5, 8, 12, 16}) k.parity_shapes.push_back(shp(n, 100, 0, 1));
+  for (int n : {1, 4, 8, 16}) k.parity_shapes.push_back(shp(n, 0, 0, 1));     // sequence start: negative history positions read 0
   k.parity_shapes.push_back(shp(3, 1, 0, 1));
   k.parity_shapes.push_back(shp(2, 2, 0, 1));
   for (int off : {1, 3, 5, 7}) k.parity_shapes.push_back(shp(1, 100, off, 1));
@@ -271,6 +270,8 @@ RUE_KERNEL(gdn_delta) {
   { Params s = shp(4, 100, 0, 1); s.set("store", 1); k.parity_shapes.push_back(s); }
   for (int m : {1, 3, 4}) { Params s = shp(4, 100, 0, 1); s.set("nrep", m); k.parity_shapes.push_back(s); }
   { Params s = shp(3, 34, 0, 1); s.set("nrep", 3); k.parity_shapes.push_back(s); }    // the ring wraps (slots 34, 35, 0, 1)
+  for (int m : {9, 12, 16}) { Params s = shp(16, 100, 0, 1); s.set("nrep", m); k.parity_shapes.push_back(s); }   // wide windows replaying more rows than the 8 loaded up front
+  { Params s = shp(12, 100, 0, 1); s.set("nrep", 9); k.parity_shapes.push_back(s); }
   if (have_real()) {
     for (int layer : {0, 1, 2, 4, 5, 6, 8, 12, 17, 22, 29, 33, 38}) {
       Params s{{"ncols", 4}, {"pos", 0}, {"off", 0}, {"chain", 1}, {"real", 1}, {"layer", layer}, {"rpos", 0}};
@@ -328,7 +329,8 @@ RUE_KERNEL(gdn_delta) {
     std::vector<std::vector<float>> zc, bac;   // data of the processed columns
     // ---- synthetic ----
     if (!g.real) {
-      const int64_t lo = std::min<int64_t>(first_pos - 3, p0 - 3), hi = p0 + ncols + g.chain + 3;
+      const int64_t lo = std::min<int64_t>(first_pos - 3, p0 - 3), hi0 = p0 + ncols + g.chain + 3;
+      const int64_t hi = g.nrep ? std::min<int64_t>(hi0, lo + kRing) : hi0;   // a replay test: the slack beyond the last column must not wrap over the history rows of the first window
       for (int64_t p = std::max<int64_t>(lo, 0); p < hi; ++p) make_ring_slot(seed, p, adv, &in.ring[(static_cast<size_t>(p) % kRing) * 8192]);
       // chain dispatches reuse pos0 + call so that the ring content cycles: the ring slots written above are for positions lo..hi only,
       // positions beyond hi would alias; chain therefore re-generates slots for every call position (see below).

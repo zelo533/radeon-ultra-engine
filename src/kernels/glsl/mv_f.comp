@@ -3,13 +3,18 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_memory_scope_semantics : require
 #include "rue_bda.glsl"
 // mv_f: dense mat-vec y = W x for BF16 or F32 weights with float activations, COLS columns, up to 8 matrices of the same type
 // and K per dispatch (rows concatenated; they read the same x), output to a row array or a position-chosen ring slot, per-row
 // epilogue hook (mv_epilogue.glsl). Decoders: include/dec_f.glsl. Same grid/table conventions as mv_k.comp.
 // spec 0 WG, 1 LPR (lanes per row, power of two, may exceed the subgroup size), 2 TYPE (0 BF16, 1 F32), 3 COLS, 4 UNR,
-//      6 NMAT, 8 SG (subgroup size, must equal the pipeline's required subgroup size)
+//      6 NMAT, 8 SG (subgroup size, must equal the pipeline's required subgroup size),
+//      9 PLAN (the router product of a verification window, matrix 0 = the 256 router rows at a column stride of 1,024 bytes): the LAST workgroup to finish computes the routing plan of the
+//        window (include/moe_plan.glsl) from the logits of all workgroups; m[5].w / m[5].y = ids / wts, m[6].w = plan, m[6].y = the completion counter (u32, zero before the dispatch, reset
+//        by the last workgroup). No workgroup waits for another one. The table entries m[5], m[6] are free then (NMAT <= 5).
 // Reduction (fixed order): butterfly over min(LPR, SG) lanes, then, when LPR > SG, the LPR/SG partials added in index order by the row's first lane.
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint LPR = 64;
@@ -18,8 +23,12 @@ layout(constant_id = 3) const uint COLS = 1;
 layout(constant_id = 4) const uint UNR = 1;
 layout(constant_id = 6) const uint NMAT = 1;
 layout(constant_id = 8) const uint SG = 32;
+layout(constant_id = 9) const uint PLAN = 0;
 #include "dec_f.glsl"
 #include "mv_epilogue.glsl"
+#define MP_COLS COLS
+#define MP_ON (PLAN != 0u)
+#include "moe_plan.glsl"
 
 struct Mat {
     RoU32 w;
@@ -40,6 +49,7 @@ layout(push_constant, std430) uniform PC {
 } pc;
 
 const uint RG = (LPR > SG) ? LPR / SG : 1u;
+shared uint sh_last;   // PLAN: this workgroup is the last one of the dispatch
 shared float sh[(RG > 1u) ? (gl_WorkGroupSize.x / SG) * COLS : 1u];
 
 void main() {
@@ -103,5 +113,19 @@ void main() {
             uint64_t yaddr = ybase + uint64_t(slot) * uint64_t(pc.ystride) + uint64_t(row) * uint64_t(4);
             mv_epilogue(mi, row, c, acc[c], yaddr);
         }
+    }
+    if (PLAN != 0u) {
+        // release only: an acquire here would drop the vector caches of the kernels that still run, once per workgroup
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+        if (lid == 0u) {
+            RwU32 ct = RwU32(uint64_t(pc.m[6].y));
+            const uint old = atomicAdd(ct.v[0], 1u);
+            sh_last = (old + 1u == gl_NumWorkGroups.x) ? 1u : 0u;
+            if (sh_last != 0u) ct.v[0] = 0u;   // ready for the next layer (which is behind a barrier)
+        }
+        barrier();
+        if (sh_last == 0u) return;
+        memoryBarrierBuffer();                 // acquire: the rows of the other workgroups
+        moe_plan_make(uint64_t(pc.m[0].y), uint64_t(pc.m[5].w), uint64_t(pc.m[5].y), uint64_t(pc.m[6].w));
     }
 }

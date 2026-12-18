@@ -236,6 +236,7 @@ Problem build_k(const KCfg& c) {
 bool valid_variant(const Params& v, const Params& s) {   // NMAT is NOT constrained: a shape with more matrices than the variant's table is run as several dispatches
   const int ty = static_cast<int>(v.get("type")), layout = static_cast<int>(v.get("layout"));
   const int64_t lpr = v.get("lpr"), wg = v.get("wg"), wave = v.get("wave"), red = v.get("red"), K = s.get("k");
+  if (v.get("out") == 1 && v.get("cols") > 8) return false;   // the act32 output form stores one (column, block) pair per wave: its workgroups cover up to 8 columns (the window plan never uses it)
   if (v.get("actd") != 0 && (v.get("cols") < 3 || v.get("unr") != 1)) return false;   // the look-ahead exists for COLS > 2 with one unit in flight (the kernel's other forms ignore it: no duplicate variants)
   if (wg % wave != 0 || lpr > wave || lpr > wg) return false;
   if (v.get("vl") == 16 && (lpr != 32 || ty == kQ6K || layout != 0 || v.get("cols") > 2 || v.get("unr") != 1 || red != 0 || v.get("out") == 1 || v.get("actd") != 0 || wave != 32 || K > 2048)) return false;
@@ -258,7 +259,7 @@ void define_axes(KernelDef& k, int default_type = kQ5K) {
   k.spec_axis("wg", 0, {128, 256}, 128);
   k.spec_axis("lpr", 1, {8, 16, 32, 64}, 32);
   k.spec_axis("type", 2, {0, 1, 2, 3}, default_type);   // 0 Q8_0, 1 Q4_K, 2 Q5_K, 3 Q6_K
-  k.spec_axis("cols", 3, {1, 2, 4, 8}, 1);
+  k.spec_axis("cols", 3, {1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("unr", 4, {1, 2}, 1);
   k.spec_axis("layout", 5, {0, 1}, 0);              // 0 GGUF, 1 LTL-K (Q6_K: 1 only)
   k.spec_axis("nmat", 6, {1, 8}, 1);                // matrices per dispatch table; a shape with more matrices runs as several dispatches (8 = one table for up to 8)

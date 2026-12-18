@@ -93,6 +93,7 @@ struct EngineOptions {
   // Drafting, GPU engine only. "none" = plain decode. "mtp", "dflash2", "copy", "auto" (MTP in thinking text, DFlash2 in the answer, copy on long matches).
   std::string draft = "none";
   std::string drafter;             // the DFlash2 drafter GGUF (RUE_DRAFTER, or Qwen4-35B-A3B-DFlash2-Q8_0.gguf in RUE_DRAFTER_DIR, when empty); "auto" drafts without it
+  int window_rows = 0;             // GPU engine, drafting: the widest verification window in rows (1..16); 0 = RUE_WINDOW_ROWS, else the built-in default
 };
 
 std::unique_ptr<Engine> make_ref_engine(const EngineOptions& options);

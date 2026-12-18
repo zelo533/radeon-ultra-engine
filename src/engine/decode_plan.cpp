@@ -48,6 +48,7 @@ struct PcAttnPart { uint64_t qn, kc, vc, part, sel; uint32_t pos0, pad0; };
 struct PcAttnMerge { uint64_t part, qraw, oq, od, os_, opre, ogated; uint32_t pos0, pad0; };
 struct PcIdxScore { uint64_t iqraw, qnw, pooled, score, iqout; uint32_t pos0, score_stride, pad0, pad1; };
 struct PcIdxSelect { uint64_t score, sel; uint32_t pos0, score_stride, pad0, pad1; };
+struct PcMoePlan { uint64_t logits, ids, wts, plan; };
 struct PcMoeGu { uint64_t gate, up, xq, xd, xs, logits, ids, wts, hq, hd, hs, dbg_i, dbg_f, ctr; uint32_t stride, pad; };
 struct PcMoeDown { uint64_t down, ids, wts, hq, hd, hs, y, sh, dbg_i, rin, rout, lo, ctr; uint32_t stride, lo_stride, gu_n, shd_n; };
 struct PcMoeShd { uint64_t g, u, sg, w, y, dbg, ctr; };
@@ -113,7 +114,7 @@ class Builder {
  public:
   Builder(const DeviceModel& dm, const SeqState& seq, const HeadArrays& head, const PlanExternals& ext, const DecodeConfig& cfg)
       : dm_(dm), seq_(seq), head_(head), ext_(ext), cfg_(cfg), W(cfg.cols), out_(new DecodePlan()) {
-    if (W < 1 || W > 8) fail("build_decode_plan: cols %u (1..8 are built)", W);
+    if (W < 1 || W > kMaxCols) fail("build_decode_plan: cols %u (1..%u are built)", W, kMaxCols);
     out_->cfg = cfg;
   }
 
@@ -168,6 +169,13 @@ class Builder {
     return d;
   }
   void pos_at(uint32_t off) { out_->pos_refs.push_back(PosRef{last_stage_, last_disp_, off}); }
+
+  static void strip_writes(St& st, size_t from, const char* buf) {
+    for (size_t i = from; i < st.s->dispatches.size(); ++i) {
+      auto& w = st.s->dispatches[i].writes;
+      w.erase(std::remove(w.begin(), w.end(), std::string(buf)), w.end());
+    }
+  }
 
   // ---- kernels ----------------------------------------------------------------------------------------------------------------
 
@@ -566,6 +574,7 @@ class Builder {
       pc.ring_stride = dims::gdn_channels;
       pc.z_stride = 4096;
       if (cfg_.window) pc.flags = 3;   // the window never commits its own rows (bit 0); the replayed rows of the previous window are written back first (bit 1)
+      else if (envi("RUE_GDN_NOWB", 0) != 0) pc.flags = 1;   // timing experiment: the plain token does not write the recurrent state back (the output is wrong from the second token on)
       std::memcpy(d.push.data(), &pc, sizeof pc);
       const uint64_t soff = uint64_t(gdn_index) * dims::gdn_heads * dims::gdn_head_dim * dims::gdn_head_dim * 4;
       d.addr(offsetof(PcGdn, ring), ringbuf_name(), ring_base).addr(offsetof(PcGdn, z), "z").addr(offsetof(PcGdn, ba), "ba").addr(offsetof(PcGdn, convw), wconv)
@@ -599,6 +608,9 @@ class Builder {
                       wqn = weight(il, "attn_q_norm.weight"), wkn = weight(il, "attn_k_norm.weight"), wiq = weight(il, "indexer.q_proj.weight"),
                       wik = weight(il, "indexer.k_proj.weight"), wiqn = weight(il, "indexer.q_norm.weight"), wikn = weight(il, "indexer.k_norm.weight");
     const bool sparse = cfg_.sparse;
+    // RUE_R3_GATE 1: the gate rows of attn_q (half of the matrix) are read only by attn_merge, behind the prep and part stages; they are computed by two extra dense dispatches of the attn_part stage instead
+    // of the projection stage (same products, same order: bit-identical). x.a lives for the whole plan, and qraw is written by the part stage and read by the merge stage after its barrier. 1 is the default, 0 = one projection.
+    static const int gate_move = envi("RUE_R3_GATE", 1);
     const uint32_t nblocks = cfg_.kv_cells / dims::block_tokens;
     ws("qraw", 8192 * 4 * W);
     ws("kraw", 512 * 4 * W);
@@ -610,7 +622,18 @@ class Builder {
     A32 o = act32("attn.o", 4096 * W);
     {
       St st = stage(L + ".attn.proj", pgroup("attn_proj", tensor(il, "attn_q.weight").src->type), unit);
-      dense(st, "q", tensor(il, "attn_q.weight").src->type, 2048, h.xa, {Mat{wq, 0, 8192, "qraw", 0}}, Ring{0, 8192 * 4});
+      if (gate_move == 0) {
+        dense(st, "q", tensor(il, "attn_q.weight").src->type, 2048, h.xa, {Mat{wq, 0, 8192, "qraw", 0}}, Ring{0, 8192 * 4});
+      } else {   // the q rows of the 16 heads only (256 of every 512 rows); the gate rows are read only by attn_merge and are computed in the attn_part stage
+        const uint64_t rb = tensor(il, "attn_q.weight").src->row_bytes();
+        const size_t base = st.s->dispatches.size();
+        for (uint32_t h0 = 0; h0 < 16; h0 += 8) {
+          std::vector<Mat> mq;
+          for (uint32_t hh = h0; hh < h0 + 8; ++hh) mq.push_back(Mat{wq, uint64_t(hh) * 512 * rb, 256, "qraw", uint64_t(hh) * 512 * 4});
+          dense(st, "q", tensor(il, "attn_q.weight").src->type, 2048, h.xa, mq, Ring{0, 8192 * 4});
+        }
+        strip_writes(st, base + 1, "qraw");   // the validator takes one writer per buffer and stage; these write disjoint rows
+      }
       if (W == 1) {
         std::vector<Mat> ms = {Mat{wk, 0, 512, "kraw", 0}, Mat{wv, 0, 512, "vraw", 0}, Mat{wik, 0, 128, "ikraw", 0}};
         if (sparse) ms.push_back(Mat{wiq, 0, 512, "iqraw", 0});
@@ -687,6 +710,16 @@ class Builder {
       d.rd("qn").wr("attn.part");
       if (sparse) d.rd("idx.sel");
       pos_at(offsetof(PcAttnPart, pos0));
+      if (gate_move != 0) {   // the gate rows of attn_q: independent of everything this stage does, read by attn_merge in the next stage
+        const uint64_t rb = tensor(il, "attn_q.weight").src->row_bytes();
+        const size_t base = st.s->dispatches.size();
+        for (uint32_t h0 = 0; h0 < 16; h0 += 8) {
+          std::vector<Mat> mg;
+          for (uint32_t hh = h0; hh < h0 + 8; ++hh) mg.push_back(Mat{wq, (uint64_t(hh) * 512 + 256) * rb, 256, "qraw", (uint64_t(hh) * 512 + 256) * 4});
+          dense(st, "qgate", tensor(il, "attn_q.weight").src->type, 2048, h.xa, mg, Ring{0, 8192 * 4});
+        }
+        strip_writes(st, base + 1, "qraw");
+      }
     }
     {
       St st = stage(L + ".attn.merge", "attn_merge", unit);
@@ -730,7 +763,7 @@ class Builder {
     ws("sh.g", 512 * 4 * W);
     ws("sh.u", 512 * 4 * W);
     ws("moe.ids", 8 * 4 * W);
-    if (W > 1) ws("moe.plan", 1024);   // the window plan: moe_gu publishes the distinct experts of the window and the (column, slot) pairs that chose each, moe_down reads it
+    if (W > 1) ws("moe.plan", 2048);   // the window plan: 8 W entries of 16 bytes (glsl/include/moe_plan.glsl, read by moe_gu PLAN and moe_down WIN 3), or: moe_gu publishes the distinct experts of the window and the (column, slot) pairs that chose each, moe_down reads it (up to 8 columns)
     ws("moe.wts", 8 * 4 * W);
     A32 hid = act32("moe.hid", 8 * 512 * W);
     ws("sh.out", 2048 * 4 * W);
@@ -750,6 +783,13 @@ class Builder {
           .addr(offsetof(PcMoeCtr, g), "sh.g").addr(offsetof(PcMoeCtr, u), "sh.u").wr("moe.ctr");
       if (merge >= 2) c0.wr("moe.logits").wr("moe.sg").wr("sh.g").wr("sh.u");
     }
+    // The routing of a window (the top-8 of every column and the list of the distinct experts, glsl/include/moe_plan.glsl). moe_gu computes it in every one of its 128 W workgroups unless
+    // a plan is made once per layer: RUE_FFN_PLAN = 3: by the last workgroup of the router product, inside the router stage (beside the shared expert's gate/up product); 1: windows of
+    // more than 8 columns, by the kernel moe_plan in a stage of its own; 2: the same for every window; 0: never. The same selection (top8.glsl) and the same arithmetic after it: bit-identical.
+    static const int plan_env = envi("RUE_FFN_PLAN", 3);
+    const bool plan_router = W > 1 && plan_env == 3 && merge == 0;
+    const bool plan_stage = W > 1 && !plan_router && (W > 8 ? plan_env != 0 : plan_env == 2) && merge == 0;
+    const bool use_plan = plan_router || plan_stage;
     St merged{nullptr, 0};
     // stage 1: the router (BF16 rows) and the shared expert's gate/up products, independent of each other
     {
@@ -762,7 +802,21 @@ class Builder {
       } else {
         fdense(st, Type::F32, 2048, h.x, {Mat{wrt, 0, 256, "moe.logits", 0}, Mat{wsg, 0, 1, "moe.sg", 0}}, 1024);
       }
+      if (plan_router) {
+        PlanDispatch& d = st.s->dispatches.back();   // the router product: its last workgroup makes the plan (mv_f.comp PLAN)
+        d.pipe.spec.set(9, 1);
+        const uint32_t m5 = offsetof(PcF, m) + 5 * sizeof(PcMat), m6 = offsetof(PcF, m) + 6 * sizeof(PcMat);
+        d.addr(m5 + offsetof(PcMat, w), "moe.ids").addr(m5 + offsetof(PcMat, y), "moe.wts").addr(m6 + offsetof(PcMat, w), "moe.plan")
+            .addr(m6 + offsetof(PcMat, y), ext_buf("moe.rctr", ext_.ctrl + 4096, 64));
+        d.wr("moe.ids").wr("moe.wts").wr("moe.plan");
+      }
       dense(st, "shared_gu", Type::Q8_0, 2048, h.xa, {Mat{wsgate, 0, 512, "sh.g", 0}, Mat{wsup, 0, 512, "sh.u", 0}}, Ring{0, 512 * 4});
+    }
+    if (plan_stage) {
+      St st = stage(L + ".ffn.plan", "moe_plan", unit);
+      PlanDispatch& d = add(st, "moe_plan", pd("moe_plan", {{0, W > 8 ? 512u : 256u}, {1, W}}), 1, 1, sizeof(PcMoePlan));
+      d.addr(offsetof(PcMoePlan, logits), "moe.logits").addr(offsetof(PcMoePlan, ids), "moe.ids").addr(offsetof(PcMoePlan, wts), "moe.wts").addr(offsetof(PcMoePlan, plan), "moe.plan");
+      d.rd("moe.logits").wr("moe.ids").wr("moe.wts").wr("moe.plan");
     }
     // stage 2: the routed gate/up (top-8 prologue inside) beside the shared expert's SwiGLU + act32 + down projection (moe_shd)
     {
@@ -789,14 +843,20 @@ class Builder {
       const int t = iq_type_id(tg.src->type);
       const bool m1 = t == 6;
       // IQ1_M (one layer): the grid in shared memory from the second column on; as a constant table the multi-column loops copy it to scratch (measured: +9 ms per added column)
-      const std::string shader = strf("moe_gu_t%d_tbl%d", t, m1 ? (W > 1 ? 1 : 0) : 4);
-      // one wave per column: 128 threads up to 4 columns, 256 beyond (the kernel returns at once when WG / 32 < COLS)
-      const uint32_t gu_wg = (m1 || W > 4 || (W > 1 && env_long("RUE_GU_WG", 0) == 256)) ? 256u : 128u;
+      static const int gu_sign8 = envi("RUE_GU_SIGN8", 1);
+      const bool gu_s8 = W > 1 && gu_sign8 != 0 && (t == 0 || t == 2 || t == 3 || t == 4 || t == 5) && envi("RUE_GU_DEC1", 1) != 0;
+      const std::string shader = strf("moe_gu_t%d_tbl%d", t, m1 ? (W > 1 ? 1 : 0) : gu_s8 ? 6 : 4);
+      // one wave per column: 128 threads up to 4 columns, 256 up to 8, 512 beyond (the kernel returns at once when WG / 32 < COLS)
+      const uint32_t gu_wg = W > 8 ? 512u : (m1 || W > 4 || (W > 1 && env_long("RUE_GU_WG", 0) == 256)) ? 256u : 128u;
       // window kernels (W > 1; each switch is bit-exact by construction, the switches exist for A/B timing): decode a tile once and dot it with every column that chose the expert (DEC1),
       // the act32 of all columns staged in shared memory (ACTL)
       static const uint32_t gu_dec1 = static_cast<uint32_t>(envi("RUE_GU_DEC1", 1)), gu_actl = static_cast<uint32_t>(envi("RUE_GU_ACTL", 0)), gu_late = static_cast<uint32_t>(envi("RUE_GU_LATE", 1));
       const bool wdec = W > 1 && !m1 && gu_dec1 != 0;
-      PlanDispatch& d = add(st, "moe_gu", pd(shader.c_str(), {{0, gu_wg}, {1, W}, {2, 0}, {3, m1 ? 0u : 1u}, {4, W > 1 && !m1 ? gu_actl : 0u}, {5, static_cast<uint32_t>(merge)}, {6, wdec ? 1u : 0u}, {7, W > 1 ? gu_late : 0u}}), 16, 8 * W, sizeof(PcMoeGu));
+      // RUE_MOE_PRO 1: the plain token's routed-expert kernels request the codebook words first and store them to shared memory behind the first weight loads (one memory round trip fewer
+      // before the first weight request; the same numbers). 1 is the default, 0 = copy the codebook first.
+      static const int moe_pro = envi("RUE_MOE_PRO", 1);
+      const bool gu_pro = moe_pro != 0 && W == 1 && !m1 && gu_wg == 128;
+      PlanDispatch& d = add(st, "moe_gu", pd(shader.c_str(), {{0, gu_wg}, {1, W}, {2, 0}, {3, m1 ? 0u : 1u}, {4, W > 1 && !m1 ? gu_actl : 0u}, {5, static_cast<uint32_t>(merge)}, {6, wdec ? 1u : 0u}, {7, W > 1 ? gu_late : 0u}, {8, gu_pro ? 1u : 0u}, {9, use_plan ? 1u : 0u}}), 16, 8 * W, sizeof(PcMoeGu));
       PcMoeGu pc{};
       pc.stride = static_cast<uint32_t>(tg.alloc.size / 256);
       std::memcpy(d.push.data(), &pc, sizeof pc);
@@ -804,9 +864,14 @@ class Builder {
           .addr(offsetof(PcMoeGu, xs), h.xa.s).addr(offsetof(PcMoeGu, logits), "moe.logits").addr(offsetof(PcMoeGu, ids), "moe.ids").addr(offsetof(PcMoeGu, wts), "moe.wts")
           .addr(offsetof(PcMoeGu, hq), hid.q).addr(offsetof(PcMoeGu, hd), hid.d).addr(offsetof(PcMoeGu, hs), hid.s)
           .addr(offsetof(PcMoeGu, dbg_i), "moe.ids").addr(offsetof(PcMoeGu, dbg_f), "moe.ids");   // debug outputs off (DBG = 0): any valid address
-      d.rd(wge).rd(wue).rd(h.xa.q).rd(h.xa.d).rd(h.xa.s).wr("moe.ids").wr("moe.wts").wr(hid.q).wr(hid.d).wr(hid.s);
+      d.rd(wge).rd(wue).rd(h.xa.q).rd(h.xa.d).rd(h.xa.s).wr(hid.q).wr(hid.d).wr(hid.s);
+      if (!use_plan) d.wr("moe.ids").wr("moe.wts");
       if (merge >= 1) d.addr(offsetof(PcMoeGu, ctr), "moe.ctr").rd("moe.ctr");
-      if (W > 1) d.addr(offsetof(PcMoeGu, ctr), "moe.plan").wr("moe.plan");
+      if (W > 1) {
+        d.addr(offsetof(PcMoeGu, ctr), "moe.plan");
+        if (use_plan) d.rd("moe.plan");
+        else d.wr("moe.plan");
+      }
       if (merge < 2) d.rd("moe.logits");   // merge 2: written by the router of this stage, polled for the sentinel
       if (!shd_first) add_shd();
     }
@@ -817,12 +882,19 @@ class Builder {
       St st = merge >= 1 ? merged : stage(L + ".ffn.down", "moe_down" + tsfx_dn, unit);   // merge: the SAME stage as moe_gu / moe_shd
       const int t = iq_type_id(td.src->type);
       const std::string shader = strf("moe_down_t%d_tbl1", t);
+      static const int moe_pro = envi("RUE_MOE_PRO", 1);   // see the routed gate/up stage
       const uint32_t sps = static_cast<uint32_t>(envi("RUE_FFN_DNSPS", 2));   // slots per wave of moe_down (8 = one wave takes all 8 slots of its row pair)
       // window form (W > 1): every distinct expert of the window decoded once per row pair, the (column, slot) terms summed in slot order afterwards (glsl/moe_down.comp WIN)
-      static const uint32_t dn_win = static_cast<uint32_t>(envi("RUE_FFN_WIN", 0)), dn_winwg = static_cast<uint32_t>(envi("RUE_FFN_WINWG", 256)), dn_g = static_cast<uint32_t>(envi("RUE_FFN_WING", 4));
-      const bool wwin = W > 1 && td.src->type != Type::IQ1_M && dn_win != 0;
+      static const uint32_t dn_win = static_cast<uint32_t>(envi("RUE_FFN_WIN", 3)), dn_winwg = static_cast<uint32_t>(envi("RUE_FFN_WINWG", dn_win == 3 ? 128 : 256)), dn_g = static_cast<uint32_t>(envi("RUE_FFN_WING", 4));
+      const uint32_t dn_w = dn_win == 3 && (!use_plan || W < 3) ? 0u : dn_win != 3 && use_plan ? 0u : dn_win;   // 3 reads the plan of moe_plan.glsl, 1 and 2 the list moe_gu writes when it routes by itself
+      const bool wwin = W > 1 && td.src->type != Type::IQ1_M && dn_w != 0 && (W <= 8 || dn_w == 3);
+      const uint32_t dn_rpg = wwin && dn_w == 3 ? static_cast<uint32_t>(std::max(1L, env_long("RUE_FFN_WINRP", 1))) : 1u;   // WIN 3: row pairs per workgroup
+      // columns per barrier phase of the slot-split form (kernel spec CB): a window of more than 8 columns runs 4 columns between two barriers and shares their epilogues over the waves
+      // (RUE_FFN_DNCB: 0 = the one-column-at-a-time form, n = n columns; the default is 4 for W > 8 and the old form up to 8 columns)
+      const int dn_cb_env = envi("RUE_FFN_DNCB", -1);
+      const uint32_t dn_cb = (merge >= 1 || sps >= 8 || wwin || W == 1) ? 1u : (dn_cb_env >= 0 ? std::max(1u, static_cast<uint32_t>(dn_cb_env)) : (W > 8 ? 4u : 1u));
       const uint32_t wg = wwin ? dn_winwg : sps < 8 ? 32 * 8 / sps : 64;
-      PlanDispatch& d = add(st, "moe_down", pd(shader.c_str(), {{0, wg}, {1, W}, {2, 0}, {3, 1}, {4, 1}, {5, merge >= 1 ? 1u : 0u}, {7, sps}, {8, wwin ? dn_win : 0u}, {9, dn_g}}), wwin || sps < 8 ? 1024u : 1024 / (wg / 32), 1, sizeof(PcMoeDown));
+      PlanDispatch& d = add(st, "moe_down", pd(shader.c_str(), {{0, wg}, {1, W}, {2, 0}, {3, 1}, {4, 1}, {5, merge >= 1 ? 1u : 0u}, {7, sps}, {8, wwin ? dn_w : 0u}, {9, dn_g}, {10, (moe_pro != 0 && W == 1 && !wwin && sps < 8 && wg == 128) ? 1u : 0u}, {12, dn_cb}, {13, dn_rpg}}), wwin || sps < 8 ? 1024u / dn_rpg : 1024 / (wg / 32), 1, sizeof(PcMoeDown));
       PcMoeDown pc{};
       pc.stride = static_cast<uint32_t>(td.alloc.size / 256);
       pc.lo_stride = 260;
@@ -859,22 +931,36 @@ class Builder {
     ws("hd.subtop", uint64_t(nwg) * SUBS * 8 * W);
     ext_buf("head.kappa", head_.kappa, uint64_t(nwg) * 4);
     ext_buf("hd.ctrl", ext_.ctrl, 64);
+    // head_fb counts on one word per column. Up to 8 columns they are the second half of hd.ctrl; a wider window has its own block of 16 words (the words behind hd.ctrl belong to gdn.ctrl)
+    if (W > 8) ext_buf("hd.fbctr", ext_.ctrl + 4032, 64);
     ext_buf("res.result", ext_.result, 48 * 4 * W);
     ext_buf("step", ext_.step, 0);
     {
+      // head_pre takes at most 8 columns (the activation slices of the columns live in shared memory and the reduction groups pad to 8): a window of more columns runs it as one dispatch
+      // per group of 8 columns, side by side in the stage. Every column keeps its own slices of every buffer (the column strides are fixed), the last workgroup of each dispatch
+      // counts on its own word of the control block, and the kernel code is the one of the 8-column window: the words of a column do not depend on the group.
       St st = stage("head.pre", "head_pre", "head");
-      PlanDispatch& d = add(st, "head_pre", pd("head_pre", {{1, W}, {2, NC}, {3, 2}, {5, 4}, {6, 1}, {7, NCW}, {11, 1}, {12, static_cast<uint32_t>(env_long("RUE_HEAD_RED", 1))}}), nwg, 1, sizeof(PcHeadPre));
-      PcHeadPre pc{};
-      pc.rows = head_.rows;
-      pc.nwg = nwg;
-      pc.samp_stride = step::kRowStride;
-      std::memcpy(d.push.data(), &pc, sizeof pc);
-      d.addr(offsetof(PcHeadPre, pre), "head.pre").addr(offsetof(PcHeadPre, b3), "hd.dummy").addr(offsetof(PcHeadPre, xq), xa.q).addr(offsetof(PcHeadPre, xd), xa.d)
-          .addr(offsetof(PcHeadPre, xs), xa.s).addr(offsetof(PcHeadPre, cand_id), "hd.wgtop").addr(offsetof(PcHeadPre, cand_sc), "hd.tau")
-          .addr(offsetof(PcHeadPre, low), "head.low").addr(offsetof(PcHeadPre, kappa), "head.kappa").addr(offsetof(PcHeadPre, uflag), "hd.uflag")
-          .addr(offsetof(PcHeadPre, pairs), "hd.pairs").addr(offsetof(PcHeadPre, cnt), "hd.cnt").addr(offsetof(PcHeadPre, ctrl), "hd.ctrl")
-          .addr(offsetof(PcHeadPre, result), "res.result").addr(offsetof(PcHeadPre, samp), "step", step::kSamp);
-      d.rd("head.pre").rd("head.low").rd("head.kappa").rd(xa.q).rd(xa.d).rd(xa.s).rd("step").wr("hd.wgtop").wr("hd.tau").wr("hd.uflag").wr("hd.pairs").wr("hd.cnt");
+      const uint32_t groups = (W + 7) / 8;   // the columns are spread evenly over the dispatches (they run side by side: 9 columns = 5 + 4)
+      if (groups > 2) fail("head: windows of more than 16 columns need more counter words in the control block");
+      for (uint32_t gi = 0, c0 = 0; gi < groups; ++gi) {
+        const uint32_t n = W / groups + (gi < W % groups ? 1 : 0);
+        PlanDispatch& d = add(st, "head_pre", pd("head_pre", {{1, n}, {2, NC}, {3, 2}, {5, 4}, {6, 1}, {7, NCW}, {11, 1}, {12, static_cast<uint32_t>(env_long("RUE_HEAD_RED", 1))}}), nwg, 1, sizeof(PcHeadPre));
+        PcHeadPre pc{};
+        pc.rows = head_.rows;
+        pc.nwg = nwg;
+        pc.samp_stride = step::kRowStride;
+        std::memcpy(d.push.data(), &pc, sizeof pc);
+        d.addr(offsetof(PcHeadPre, pre), "head.pre").addr(offsetof(PcHeadPre, b3), "hd.dummy").addr(offsetof(PcHeadPre, xq), xa.q, uint64_t(c0) * 2048)
+            .addr(offsetof(PcHeadPre, xd), xa.d, uint64_t(c0) * 256).addr(offsetof(PcHeadPre, xs), xa.s, uint64_t(c0) * 512)
+            .addr(offsetof(PcHeadPre, cand_id), "hd.wgtop", uint64_t(c0) * nwg * 8).addr(offsetof(PcHeadPre, cand_sc), "hd.tau", uint64_t(c0) * nwg * 4)
+            .addr(offsetof(PcHeadPre, low), "head.low").addr(offsetof(PcHeadPre, kappa), "head.kappa").addr(offsetof(PcHeadPre, uflag), "hd.uflag", uint64_t(c0) * nwg * 4)
+            .addr(offsetof(PcHeadPre, pairs), "hd.pairs", uint64_t(c0) * nwg * 4).addr(offsetof(PcHeadPre, cnt), "hd.cnt", uint64_t(c0) * 4)
+            .addr(offsetof(PcHeadPre, ctrl), "hd.ctrl", uint64_t(gi) * 16).addr(offsetof(PcHeadPre, result), "res.result", uint64_t(c0) * 192)
+            .addr(offsetof(PcHeadPre, samp), "step", step::kSamp + uint64_t(c0) * step::kRowStride);
+        d.rd("head.pre").rd("head.low").rd("head.kappa").rd(xa.q).rd(xa.d).rd(xa.s).rd("step");
+        if (gi == 0) d.wr("hd.wgtop").wr("hd.tau").wr("hd.uflag").wr("hd.pairs").wr("hd.cnt");   // (one writer per buffer and stage for the validator; the groups write disjoint slices)
+        c0 += n;
+      }
     }
     {
       const uint32_t fb_gp = static_cast<uint32_t>(env_long("RUE_FB_GP", 16));   // unsafe workgroups of a column in flight (the rest are walked by the same workgroups)
@@ -887,7 +973,7 @@ class Builder {
       std::memcpy(d.push.data(), &pc, sizeof pc);
       d.addr(offsetof(PcHeadFb, pre), "head.pre").addr(offsetof(PcHeadFb, low), "head.low").addr(offsetof(PcHeadFb, xq), xa.q).addr(offsetof(PcHeadFb, xd), xa.d)
           .addr(offsetof(PcHeadFb, xs), xa.s).addr(offsetof(PcHeadFb, wgtop), "hd.wgtop").addr(offsetof(PcHeadFb, pairs), "hd.pairs").addr(offsetof(PcHeadFb, cnt), "hd.cnt")
-          .addr(offsetof(PcHeadFb, subtop), "hd.subtop").addr(offsetof(PcHeadFb, done), "hd.ctrl", 32).addr(offsetof(PcHeadFb, result), "res.result")
+          .addr(offsetof(PcHeadFb, subtop), "hd.subtop").addr(offsetof(PcHeadFb, done), W > 8 ? "hd.fbctr" : "hd.ctrl", W > 8 ? 0 : 32).addr(offsetof(PcHeadFb, result), "res.result")
           .addr(offsetof(PcHeadFb, samp), "step", step::kSamp);
       d.rd("head.pre").rd("head.low").rd(xa.q).rd(xa.d).rd(xa.s).rd("hd.wgtop").rd("hd.pairs").rd("hd.cnt").rd("step").wr("hd.subtop");
     }
@@ -1011,20 +1097,29 @@ class Builder {
     ext_buf("step", ext_.step, 0);
     {
       St st = stage("head.pre", "head_pre", "head");
-      PlanDispatch& d = add(st, "head_pre", pd("head_pre_k", {{1, W}, {2, NC}, {3, 2}, {5, 4}, {6, 1}, {7, NCW}, {11, 1}, {12, static_cast<uint32_t>(env_long("RUE_HEAD_RED", 1))}}), nwg, 1, sizeof(PcHeadPreK));
-      PcHeadPreK pc{};
-      pc.rows = head_.rows;
-      pc.nwg = nwg;
-      pc.samp_stride = step::kRowStride;
-      std::memcpy(d.push.data(), &pc, sizeof pc);
-      d.addr(offsetof(PcHeadPreK, pre), "head.pre").addr(offsetof(PcHeadPreK, b3), "hd.dummy").addr(offsetof(PcHeadPreK, xq), xa.q).addr(offsetof(PcHeadPreK, xd), xa.d)
-          .addr(offsetof(PcHeadPreK, xs), xa.s).addr(offsetof(PcHeadPreK, cand_id), "hd.wgtop").addr(offsetof(PcHeadPreK, cand_sc), "hd.tau")
-          .addr(offsetof(PcHeadPreK, low), "head.low").addr(offsetof(PcHeadPreK, kappa), "head.kappa").addr(offsetof(PcHeadPreK, uflag), "hd.uflag")
-          .addr(offsetof(PcHeadPreK, pairs), "hd.pairs").addr(offsetof(PcHeadPreK, cnt), "hd.cnt").addr(offsetof(PcHeadPreK, ctrl), "hd.ctrl")
-          .addr(offsetof(PcHeadPreK, result), "res.result").addr(offsetof(PcHeadPreK, samp), "step", step::kSamp).addr(offsetof(PcHeadPreK, counts), "hd.counts")
-          .addr(offsetof(PcHeadPreK, sq), "hd.sq").addr(offsetof(PcHeadPreK, wl), "hd.wl").addr(offsetof(PcHeadPreK, kthr), "hd.kthr");
-      d.rd("head.pre").rd("head.low").rd("head.kappa").rd(xa.q).rd(xa.d).rd(xa.s).rd("step").rd("hd.counts").wr("hd.wgtop").wr("hd.tau").wr("hd.uflag").wr("hd.pairs").wr("hd.cnt")
-          .wr("hd.sq").wr("hd.wl").wr("hd.kthr");
+      const uint32_t groups = (W + 7) / 8;   // as in two_stage_head
+      if (groups > 2) fail("khead: windows of more than 16 columns need more counter words in the control block");
+      for (uint32_t gi = 0, c0 = 0; gi < groups; ++gi) {
+        const uint32_t n = W / groups + (gi < W % groups ? 1 : 0);
+        PlanDispatch& d = add(st, "head_pre", pd("head_pre_k", {{1, n}, {2, NC}, {3, 2}, {5, 4}, {6, 1}, {7, NCW}, {11, 1}, {12, static_cast<uint32_t>(env_long("RUE_HEAD_RED", 1))}}), nwg, 1, sizeof(PcHeadPreK));
+        PcHeadPreK pc{};
+        pc.rows = head_.rows;
+        pc.nwg = nwg;
+        pc.samp_stride = step::kRowStride;
+        std::memcpy(d.push.data(), &pc, sizeof pc);
+        d.addr(offsetof(PcHeadPreK, pre), "head.pre").addr(offsetof(PcHeadPreK, b3), "hd.dummy").addr(offsetof(PcHeadPreK, xq), xa.q, uint64_t(c0) * 2048)
+            .addr(offsetof(PcHeadPreK, xd), xa.d, uint64_t(c0) * 256).addr(offsetof(PcHeadPreK, xs), xa.s, uint64_t(c0) * 512)
+            .addr(offsetof(PcHeadPreK, cand_id), "hd.wgtop", uint64_t(c0) * nwg * 8).addr(offsetof(PcHeadPreK, cand_sc), "hd.tau", uint64_t(c0) * nwg * 4)
+            .addr(offsetof(PcHeadPreK, low), "head.low").addr(offsetof(PcHeadPreK, kappa), "head.kappa").addr(offsetof(PcHeadPreK, uflag), "hd.uflag", uint64_t(c0) * nwg * 4)
+            .addr(offsetof(PcHeadPreK, pairs), "hd.pairs", uint64_t(c0) * nwg * 4).addr(offsetof(PcHeadPreK, cnt), "hd.cnt", uint64_t(c0) * 4)
+            .addr(offsetof(PcHeadPreK, ctrl), "hd.ctrl", uint64_t(gi) * 16).addr(offsetof(PcHeadPreK, result), "res.result", uint64_t(c0) * 192)
+            .addr(offsetof(PcHeadPreK, samp), "step", step::kSamp + uint64_t(c0) * step::kRowStride).addr(offsetof(PcHeadPreK, counts), "hd.counts")
+            .addr(offsetof(PcHeadPreK, sq), "hd.sq", uint64_t(c0) * nwg * 1024 * 4).addr(offsetof(PcHeadPreK, wl), "hd.wl", uint64_t(c0) * nwg * NC * 8)
+            .addr(offsetof(PcHeadPreK, kthr), "hd.kthr", uint64_t(c0) * 16);
+        d.rd("head.pre").rd("head.low").rd("head.kappa").rd(xa.q).rd(xa.d).rd(xa.s).rd("step").rd("hd.counts");
+        if (gi == 0) d.wr("hd.wgtop").wr("hd.tau").wr("hd.uflag").wr("hd.pairs").wr("hd.cnt").wr("hd.sq").wr("hd.wl").wr("hd.kthr");
+        c0 += n;
+      }
     }
     {
       const uint32_t gp = static_cast<uint32_t>(env_long("RUE_KFB_GP", 128));   // unsafe workgroups of a column in flight (the rest are walked by the same workgroups)
@@ -1359,6 +1454,7 @@ HeadStore build_head_store(vk::Context& ctx, const gguf::File& model, unsigned t
   ao.kind = vk::Arena::Kind::Device;
   ao.prefer_mapped = true;
   ao.name = "head";
+  ao.stream = true;   // 400 MiB read in full every token: streaming memory
   hs.arena = std::make_unique<vk::Arena>(ctx, ao);
   vk::Allocation pre = hs.arena->alloc(static_cast<size_t>(uint64_t(rows) * head::kPreRow));
   vk::Allocation low = hs.arena->alloc(static_cast<size_t>(uint64_t(rows) * head::kLowRow));

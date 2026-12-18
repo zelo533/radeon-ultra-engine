@@ -16,7 +16,7 @@ struct PC {
 RUE_KERNEL(hc_write) {
   k.doc = "hyper-connection write: R += y * 2 sigmoid(inject / 4) for the 4 streams (stand-alone form of the producers' epilogue)";
   k.spec_axis("wg", 0, {64, 128, 256}, 256);
-  k.spec_axis("cols", 1, {1, 2, 4, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.subgroup_axis("wave", {32}, 32);
   k.valid = [](const Params& v, const Params& shape) {
     if (shape.get("real", 0) != 0) return v.get("wg") == 256 && (v.get("cols") == 1 || v.get("cols") == 4);

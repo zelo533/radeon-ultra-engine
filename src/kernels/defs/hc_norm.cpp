@@ -16,7 +16,7 @@ struct PC {
 
 RUE_KERNEL(hc_norm) {
   k.doc = "per-stream RMS norm of the residual: rinv, act32 of xn (out_act) and/or float xn (out_xn)";
-  k.spec_axis("cols", 1, {1, 2, 3, 5, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("out_act", 2, {0, 1}, 1);
   k.spec_axis("out_xn", 3, {0, 1}, 0);
   k.spec_axis("rndbf", 4, {0, 1}, 0);

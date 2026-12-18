@@ -1,0 +1,87 @@
+#version 450
+// pf_hc_wn: the feed-forward block's residual write-back of a whole chunk FUSED with the stream norm of the next hyper-connection read (one pass over R instead of two).
+//   y[t][i]        the arithmetic of pf_moe_combine.comp with SHG = 1 (canonical slot order, gated shared expert)
+//   R'[t][s][i]  = fma(y, 2 sigmoid(lo[t][256 + s] / 4), R[t][s][i])                     as pf_moe_combine (same operations)
+//   rinv, act32 of xn = (R' * rinv) * gamma                                              as pf_hc_norm (the same functions in the same order: identical words)
+// Workgroup = one token, four waves of 32, wave s owns stream s (lane l: blocks l and 32 + l of the stream). The four waves first compute 512 values of y each into
+// shared memory, then every wave reads all 2,048. Grid: (T, 1, 1).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "rue_bda.glsl"
+#include "hc_write.glsl"
+
+layout(local_size_x = 128) in;
+layout(push_constant, std430) uniform PC {
+    uint64_t pair;       // f32 [T*8][2048]
+    uint64_t sel_w;      // f32 [T*8]
+    uint64_t shared_out; // f32 [T][2048]
+    uint64_t sgate;      // f32 [T]
+    uint64_t R;          // f32 [T][4][2048], in place
+    uint64_t lo;         // f32 [T][lo_stride]
+    uint64_t gamma;      // f32 [8192] of the NEXT read
+    uint64_t rinv;       // f32 [T][4]
+    uint64_t xq, xd, xs; // act32 [T][8192]
+    uint T;
+    uint lo_stride;
+} pc;
+
+shared vec4 sh_y[512];
+
+vec4 ffn_y(uint t, uint v) {     // v: vec4 index 0..511
+    vec4 acc = vec4(0.0);
+    vec4 p[8];
+    float w[8];
+    [[unroll]] for (uint s = 0u; s < 8u; s++) {
+        w[s] = RUE_PTR(RoF32, pc.sel_w, (t * 8u + s) * 4u).v[0];
+        p[s] = RUE_PTR(RoF4, pc.pair, ((t * 8u + s) * 2048u + v * 4u) * 4u).v[0];
+    }
+    [[unroll]] for (uint s = 0u; s < 8u; s++) acc = vec4(fma(w[s], p[s].x, acc.x), fma(w[s], p[s].y, acc.y), fma(w[s], p[s].z, acc.z), fma(w[s], p[s].w, acc.w));
+    precise vec4 sh = RUE_PTR(RoF4, pc.shared_out, (t * 2048u + v * 4u) * 4u).v[0];
+    const float g = hc_sigmoid(RUE_PTR(RoF32, pc.sgate, t * 4u).v[0]);
+    sh = sh * g;
+    acc += sh;
+    return acc;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    if (t >= pc.T) return;
+    const uint s = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint ba = lane * 8u, bb = (32u + lane) * 8u;       // vec4 index of the lane's two blocks
+    const uint rbase = (t * 4u + s) * 8192u;                 // byte offset of the stream
+    vec4 xa[8], xb[8];
+    RoF4 ra = RUE_PTR(RoF4, pc.R, rbase + ba * 16u), rb = RUE_PTR(RoF4, pc.R, rbase + bb * 16u);
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) { xa[j] = ra.v[j]; xb[j] = rb.v[j]; }
+    const float w = hc_inject_weight(RUE_PTR(RoF32, pc.lo, (t * pc.lo_stride + 256u + s) * 4u).v[0]);
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        const uint v = (s * 32u + lane) + 128u * j;
+        sh_y[v] = ffn_y(t, v);
+    }
+    barrier();
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) { xa[j] = hc_write_vec4(xa[j], sh_y[ba + j], w); xb[j] = hc_write_vec4(xb[j], sh_y[bb + j], w); }
+    RwV4 oa = RUE_PTR(RwV4, pc.R, rbase + ba * 16u), ob = RUE_PTR(RwV4, pc.R, rbase + bb * 16u);
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) oa.v[j] = floatBitsToUint(xa[j]);
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) ob.v[j] = floatBitsToUint(xb[j]);
+    // ---- pf_hc_norm on the new values
+    const float p0 = hc_sumsq8(xa), p1 = hc_sumsq8(xb);
+    const float ss = subgroupAdd(p0) + subgroupAdd(p1);
+    // pf_hc_norm writes 1 / sqrt(ss * (1 / 2048) + eps), which the driver compiles to one fused multiply-add and one v_rsq_f32. In this shader the `precise` of hc_q4 reaches the
+    // expression (glslang propagates it backwards) and the driver would emit add, sqrt and rcp: another last bit now and then. Hence the two instructions are spelled out.
+    const float scale = inversesqrt(fma(ss, 1.0 / 2048.0, HC_EPS));
+    if (lane == 0u) RUE_PTR(RwF32, pc.rinv, (t * 4u + s) * 4u).v[0] = scale;
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+        RoF4 gp = RUE_PTR(RoF4, pc.gamma, (s * 512u + (h == 0u ? ba : bb)) * 16u);
+        vec4 n[8];
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) n[j] = ((h == 0u ? xa[j] : xb[j]) * scale) * gp.v[j];
+        const uint gb = (t * 4u + s) * 64u + h * 32u + lane;      // flat act32 block
+        uvec4 qw[2];
+        float d;
+        ivec2 sums;
+        hc_block_quantise(n, qw, d, sums);
+        RwV4 qo = RUE_PTR(RwV4, pc.xq, gb * 32u);
+        qo.v[0] = qw[0]; qo.v[1] = qw[1];
+        RUE_PTR(RwF32, pc.xd, gb * 4u).v[0] = d;
+        RwI32 so = RUE_PTR(RwI32, pc.xs, gb * 8u);
+        so.v[0] = sums.x; so.v[1] = sums.y;
+    }
+}

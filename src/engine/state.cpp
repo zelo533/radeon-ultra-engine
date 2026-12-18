@@ -53,6 +53,7 @@ SeqState::SeqState(vk::Context& ctx, const SeqConfig& cfg) : ctx_(ctx), cfg_(cfg
   ao.kind = vk::Arena::Kind::Device;
   ao.prefer_mapped = false;
   ao.name = "seq-small";
+  ao.stream = true;
   small_arena_ = std::make_unique<vk::Arena>(ctx, ao);
   auto view = [&](vk::Allocation& a, uint64_t off, uint64_t bytes) {
     a.arena = small_arena_.get();
@@ -72,6 +73,7 @@ SeqState::SeqState(vk::Context& ctx, const SeqConfig& cfg) : ctx_(ctx), cfg_(cfg
   vk::ArenaSet::Options so;
   so.prefer_mapped = false;
   so.name = "seq-big";
+  so.stream = true;   // the attention cache: read through once per token, in full
   so.chunk = static_cast<size_t>(std::min<uint64_t>(vk::kMaxArenaBytes, (2 * dims::n_attn * kv_bytes + other_bytes + (1 << 20) - 1) / (1 << 20) * (1 << 20) + (4 << 20)));
   big_ = std::make_unique<vk::ArenaSet>(ctx, so);
   for (uint32_t l = 0; l < dims::n_attn; ++l) {

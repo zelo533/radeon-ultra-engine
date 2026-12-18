@@ -26,12 +26,12 @@ enum { B_IQRAW, B_QNW, B_POOL, B_SCORE, B_IQOUT };
 
 RUE_KERNEL(idx_score) {
   k.doc = "indexer scoring: prepare the 4 indexer queries (norm + RoPE) and score every complete pooled key block (relu of 4 dots, sum, /sqrt(128))";
-  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("bpw", 2, {32, 64, 128, 256, 512}, 64);
   k.subgroup_axis("wave", {32}, 32);
   k.valid = [](const Params& v, const Params& s) { return v.get("cols") == s.get("ncols", 1) || v.get("cols") == 1; };   // cols = 1 = default variant must be valid for every shape
   auto shp = [](int64_t ncols, int64_t pos) { return Params{{"ncols", ncols}, {"pos", pos}, {"off", 0}}; };
-  for (int n : {1, 2, 3, 4, 8}) k.parity_shapes.push_back(shp(n, 2100));
+  for (int n : {1, 2, 3, 4, 8, 12, 16}) k.parity_shapes.push_back(shp(n, 2100));
   for (int pos : {2051, 2052, 2099, 2100, 2101, 4095, 8000, 37999}) k.parity_shapes.push_back(shp(1, pos));
   { Params s = shp(3, 2100); s.set("off", 3); k.parity_shapes.push_back(s); }
   k.parity_shapes.push_back(shp(5, 99990));

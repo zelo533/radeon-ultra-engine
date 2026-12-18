@@ -1,11 +1,15 @@
 #include "engine/window_verify.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <cstring>
 #include <thread>
 
 #include "common/common.hpp"
+#include "engine/anatomy.hpp"
 #include "engine/verify_seq.hpp"
 
 namespace rue::engine {
@@ -19,10 +23,67 @@ struct WindowVerifier::Exec {
   std::unique_ptr<PlanExecutor> ex;
   std::vector<uint32_t> groups;     // command buffers per chained submit (empty = one submit)
   bool profiled = false;
+  // recording ahead of time (WindowVerifier::prepare): the window this executor was (or is being) recorded for, and where the helper is with it
+  // kQueued: waiting for the helper; kPatching: the helper is writing the payloads; kRecording: the payloads are final and whoever is free takes the next command buffer
+  // (the helper, and the verification pass when it needs the executor before the helper is done); kReady: every command buffer is recorded.
+  enum : int { kIdle = 0, kQueued = 1, kPatching = 2, kRecording = 3, kReady = 4 };
+  std::atomic<int> ahead{kIdle};
+  std::atomic<uint32_t> next_cb{0}, done_cb{0};
+  uint32_t ahead_p0 = 0, ahead_replay = 0, ahead_par = 0;
+};
+
+// The helper thread that records command buffers ahead of the verification pass (one per verifier; started by the first prepare()).
+struct WindowVerifier::Ahead {
+  explicit Ahead(WindowVerifier& v) : owner(v), th([this] { loop(); }) {}
+  ~Ahead() {
+    {
+      std::lock_guard<std::mutex> l(mu);
+      stop = true;
+    }
+    cv.notify_all();
+    th.join();
+  }
+  void push(Exec* e) {
+    {
+      std::lock_guard<std::mutex> l(mu);
+      jobs.push_back(e);
+    }
+    cv.notify_one();
+  }
+  void loop() {
+    for (;;) {
+      Exec* e = nullptr;
+      {
+        std::unique_lock<std::mutex> l(mu);
+        cv.wait(l, [this] { return stop || !jobs.empty(); });
+        if (stop) return;
+        e = jobs.front();
+        jobs.erase(jobs.begin());
+      }
+      int exp = Exec::kQueued;
+      if (!e->ahead.compare_exchange_strong(exp, Exec::kPatching, std::memory_order_acq_rel)) continue;   // the verification pass took it back
+      try {
+        owner.set_payloads(*e, e->ahead_p0, e->ahead_replay, e->ahead_par);
+      } catch (...) {   // the verification pass will meet the same error when it records the window itself
+        e->ahead.store(Exec::kIdle, std::memory_order_release);
+        continue;
+      }
+      e->next_cb.store(0, std::memory_order_relaxed);
+      e->done_cb.store(0, std::memory_order_relaxed);
+      e->ahead.store(Exec::kRecording, std::memory_order_release);
+      WindowVerifier::record_shared(*e);
+    }
+  }
+  WindowVerifier& owner;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<Exec*> jobs;
+  bool stop = false;
+  std::thread th;
 };
 
 namespace {
-constexpr uint32_t kAcceptOffset = 2048;   // the accept record inside the result buffer (the head's columns use 48 words each: 8 columns end at 1,536)
+constexpr uint32_t kAcceptOffset = WindowVerifier::accept_offset();   // the accept record inside the result buffer (the head's columns use 48 words each: 16 columns end at 3,072; the record is 2 + 2 W words)
 }
 
 HeadSampling window_sampling(const SamplingParams& s) {
@@ -47,7 +108,7 @@ void WindowVerifier::warm() {
   SeqState& seq = core_.seq();
   if (seq.pos != 0 || !seq.tokens.empty()) fail("WindowVerifier::warm: needs a fresh sequence state");
   for (uint32_t w = 1; w <= opts_.max_width && w <= max_rows(); ++w) {
-    for (int k = 0; k < (opts_.warm_ktop ? 2 : 1); ++k) {
+    for (int k = 0; k < (opts_.warm_ktop && w <= kKlistRows ? 2 : 1); ++k) {
       Exec& e = exec(w, false, k == 1);
       if (opts_.profile_first && !e.profiled) {
         const std::vector<uint32_t> rows(w, 0u);
@@ -64,7 +125,7 @@ void WindowVerifier::warm() {
 WindowVerifier::WindowVerifier(GpuCore& core, const WindowOptions& opts) : core_(core), opts_(opts), logits_form_(opts.logits) {
   if (env_str("RUE_WARM_KTOP") == "0") opts_.warm_ktop = false;   // the K-list plans are then built at the first request that needs them
   if (opts_.split_us <= 0) opts_.split_us = core.options().split_us;
-  opts_.max_width = std::min<uint32_t>(std::max<uint32_t>(opts_.max_width, 1), 8);
+  opts_.max_width = std::min<uint32_t>(std::max<uint32_t>(opts_.max_width, 1), kMaxCols);
   vk::Arena::Options ao;
   ao.bytes = static_cast<size_t>(2 * kStoreBytes + 4096);
   ao.kind = vk::Arena::Kind::Device;
@@ -76,7 +137,7 @@ WindowVerifier::WindowVerifier(GpuCore& core, const WindowOptions& opts) : core_
   stores_->fill_zero(0, static_cast<size_t>(2 * kStoreBytes));
   {   // the sampler parameters of head_final (full-head form): greedy, 16 words per column: flags 0, top_k 0, inv_temp 0, top_p 1, rep 1, inv_rep 1, freq 0, pres 0
     float* pf = core.params_buffer().as<float>();
-    for (uint32_t c = 0; c < 8; ++c) {
+    for (uint32_t c = 0; c < kMaxCols; ++c) {
       std::memset(pf + c * 16, 0, 64);
       pf[c * 16 + 3] = 1.0f; pf[c * 16 + 4] = 1.0f; pf[c * 16 + 5] = 1.0f;
     }
@@ -94,6 +155,7 @@ WindowVerifier::WindowVerifier(GpuCore& core, const WindowOptions& opts) : core_
 }
 
 WindowVerifier::~WindowVerifier() {
+  ahead_.reset();   // the helper finishes the recording it is at
   core_.set_flush_hook(nullptr);
   core_.seq().commit_before = nullptr;
   core_.seq().drop = nullptr;
@@ -108,6 +170,11 @@ uint32_t WindowVerifier::max_rows() const {
   return std::max<uint32_t>(m, 1);
 }
 
+uint32_t WindowVerifier::max_rows_for(const SamplingParams& sampling) const {
+  const uint32_t m = max_rows();
+  return window_supports(sampling) && window_sampling(sampling).klist ? std::min(m, kKlistRows) : m;
+}
+
 RowFeatures WindowVerifier::features() const {
   RowFeatures f;
   f.r_final = core_.seq().rfinal_ring.address;
@@ -115,14 +182,12 @@ RowFeatures WindowVerifier::features() const {
   return f;
 }
 
-WindowVerifier::Exec& WindowVerifier::exec(uint32_t w, bool sparse, bool ktop) {
-  const uint32_t key = (w * 2 + (sparse ? 1 : 0)) * 2 + (ktop ? 1 : 0);
-  auto it = execs_.find(key);
-  if (it != execs_.end()) return *it->second;
-  auto e = std::make_unique<Exec>();
-  e->w = w;
-  e->sparse = sparse;
-  e->ktop = ktop;
+uint64_t WindowVerifier::workspace_bytes(uint32_t* plans) const {
+  if (plans) *plans = static_cast<uint32_t>(execs_.size());
+  return (ws_arena_ ? ws_arena_->capacity() : 0) + private_ws_bytes_;
+}
+
+std::unique_ptr<DecodePlan> WindowVerifier::make_plan(uint32_t w, bool sparse, bool ktop) const {
   DecodeConfig cfg;
   cfg.kv_cells = core_.capacity();
   cfg.sparse = sparse;
@@ -150,8 +215,41 @@ WindowVerifier::Exec& WindowVerifier::exec(uint32_t w, bool sparse, bool ktop) {
   ext.accept = core_.result_buffer().address() + kAcceptOffset;
   ext.rfinal = core_.seq().rfinal_ring.address;
   ext.taps = core_.seq().tap_ring.address;
-  e->dp = build_decode_plan(core_.model(), core_.seq(), core_.head(), ext, cfg);
-  e->ws = std::make_unique<Workspace>(core_.ctx(), e->dp->plan, false);
+  return build_decode_plan(core_.model(), core_.seq(), core_.head(), ext, cfg);
+}
+
+WindowVerifier::Exec& WindowVerifier::exec(uint32_t w, bool sparse, bool ktop) {
+  if (ktop && w > kKlistRows) fail("WindowVerifier: the K-list head is built for windows of at most %u rows (asked for %u)", kKlistRows, w);
+  const uint32_t key = (w * 2 + (sparse ? 1 : 0)) * 2 + (ktop ? 1 : 0);
+  auto it = execs_.find(key);
+  if (it != execs_.end()) return *it->second;
+  auto e = std::make_unique<Exec>();
+  e->w = w;
+  e->sparse = sparse;
+  e->ktop = ktop;
+  e->dp = make_plan(w, sparse, ktop);
+  static const bool share = env_str("RUE_WS_SHARED") != "0";   // RUE_WS_SHARED=0: one arena per plan (the memory of the earlier builds, for A/B)
+  if (!share) {
+    e->ws = std::make_unique<Workspace>(core_.ctx(), e->dp->plan, false);
+    private_ws_bytes_ += e->ws->bytes();
+  } else if (!ws_arena_) {
+    // ONE arena for the workspaces of every window plan (widths, dense / sparse attention, greedy / K-list head): a pass runs one plan at a time and a plan reads only what it or an
+    // earlier stage wrote, so the plans can overlay each other. Sized by the widest plan of each kind (the layout grows with the width); a plan that does not fit is an error.
+    uint64_t need = layout_workspace(e->dp->plan, false).total;
+    for (int v = 0; v < 4; ++v) {
+      const bool sp = (v & 1) != 0, kt = (v & 2) != 0;
+      if (sp && core_.capacity() <= 2051) continue;
+      if (kt && logits_form_) continue;   // the test form has no K-list plans
+      need = std::max(need, layout_workspace(make_plan(kt ? std::min(opts_.max_width, kKlistRows) : opts_.max_width, sp, kt)->plan, false).total);
+    }
+    vk::Arena::Options ao;
+    ao.bytes = static_cast<size_t>(std::max<uint64_t>(need, 256));
+    ao.kind = vk::Arena::Kind::Device;
+    ao.prefer_mapped = true;
+    ao.name = "window-workspace";
+    ws_arena_ = std::make_shared<vk::Arena>(core_.ctx(), ao);
+  }
+  if (share) e->ws = std::make_unique<Workspace>(core_.ctx(), e->dp->plan, false, ws_arena_);
   e->ex = std::make_unique<PlanExecutor>(core_.ctx(), core_.pipelines(), e->dp->plan, *e->ws, ExecOptions{});
   Exec& ref = *e;
   execs_[key] = std::move(e);
@@ -191,15 +289,98 @@ static void rerecord_threads(PlanExecutor& x, unsigned nt) {
   for (auto& t : th) t.join();
 }
 
-void WindowVerifier::patch(Exec& e, uint32_t p0, uint32_t n_replay) {
+void WindowVerifier::set_payloads(Exec& e, uint32_t p0, uint32_t n_replay, uint32_t par) {
   PlanExecutor& x = *e.ex;
   for (const PosRef& r : e.dp->pos_refs) x.set_u32(r.stage, r.disp, r.off, p0);
   for (const GdnRef& g : e.dp->gdn_refs) {
     x.set_u32(g.stage, g.disp, kGdnPushNReplay, n_replay);
-    x.set_u64(g.stage, g.disp, kGdnPushStore, store_addr_[par_] + uint64_t(g.layer) * kStoreLayerBytes);
-    x.set_u64(g.stage, g.disp, kGdnPushReplay, store_addr_[par_ ^ 1] + uint64_t(g.layer) * kStoreLayerBytes);
+    x.set_u64(g.stage, g.disp, kGdnPushStore, store_addr_[par] + uint64_t(g.layer) * kStoreLayerBytes);
+    x.set_u64(g.stage, g.disp, kGdnPushReplay, store_addr_[par ^ 1] + uint64_t(g.layer) * kStoreLayerBytes);
   }
-  rerecord_threads(x, opts_.record_threads);
+}
+
+// Records the command buffers of an executor whose payloads are final, one at a time, taking the next one nobody has taken; the thread that records the last one marks the executor ready.
+void WindowVerifier::record_shared(Exec& e) {
+  const uint32_t n = static_cast<uint32_t>(e.ex->command_buffers());
+  for (;;) {
+    const uint32_t i = e.next_cb.fetch_add(1, std::memory_order_acq_rel);
+    if (i >= n) return;
+    e.ex->rerecord_range(i, i + 1);
+    if (e.done_cb.fetch_add(1, std::memory_order_acq_rel) + 1 == n) e.ahead.store(Exec::kReady, std::memory_order_release);
+  }
+}
+
+void WindowVerifier::patch(Exec& e, uint32_t p0, uint32_t n_replay) {
+  set_payloads(e, p0, n_replay, par_);
+  rerecord_threads(*e.ex, opts_.record_threads);
+}
+
+bool WindowVerifier::take_prepared(Exec& e, uint32_t p0, uint32_t n_replay) {
+  ++astat_.passes;
+  int st = e.ahead.load(std::memory_order_acquire);
+  if (st == Exec::kIdle) return false;
+  if (st == Exec::kQueued && e.ahead.compare_exchange_strong(st, Exec::kIdle, std::memory_order_acq_rel)) {   // not started: do it here, the helper skips it
+    ++astat_.taken_back;
+    return false;
+  }
+  if (st == Exec::kReady) ++astat_.ready;
+  auto pause = [] {
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
+  };
+  if (st == Exec::kPatching || st == Exec::kRecording) ++astat_.waited;
+  while ((st = e.ahead.load(std::memory_order_acquire)) == Exec::kPatching) pause();   // the helper is writing the payloads (a few microseconds)
+  if (st == Exec::kRecording) {   // help with the command buffers that are left, then wait for the ones another thread is at
+    ++astat_.helped;
+    record_shared(e);
+    while ((st = e.ahead.load(std::memory_order_acquire)) == Exec::kRecording) pause();
+  }
+  if (st != Exec::kReady) return false;
+  const bool same = e.ahead_p0 == p0 && e.ahead_replay == n_replay && e.ahead_par == par_;
+  e.ahead.store(Exec::kIdle, std::memory_order_release);
+  if (!same) ++astat_.stale;
+  return same;
+}
+
+std::string WindowVerifier::report() {
+  const AheadStats a = astat_;
+  astat_ = AheadStats{};
+  if (!a.passes) return {};
+  return strf("[window] %llu passes: %llu found recorded by the helper (key matched %llu), %llu met the helper at work (%llu of them helped it), %llu not started (recorded by the pass), the rest not prepared\n", (unsigned long long)a.passes,
+              (unsigned long long)(a.ready + a.waited), (unsigned long long)(a.ready + a.waited - a.stale), (unsigned long long)a.waited, (unsigned long long)a.helped, (unsigned long long)a.taken_back);
+}
+
+void WindowVerifier::prepare(const SamplingParams& sampling) {
+  const unsigned flags = handover_flags();
+  const int n_ahead = ((flags >> 8) & 15) ? static_cast<int>((flags >> 8) & 15) : 4;   // widths recorded ahead: bits 8-11 of the switches (default 4)
+
+  if (!(flags & kHandoverRerecord) || n_ahead <= 0 || logits_form_) return;
+  const uint32_t p0 = core_.seq().pos;
+  const HeadChoice hc = choose_head(sampling);
+  if (!hc.on_card()) return;
+  const bool sparse = core_.sparse_at(p0), ktop = hc.hs.klist;
+  const uint32_t maxw = std::min<uint32_t>({max_rows_for(sampling), opts_.max_width, kMaxCols});
+  // the widths by how often they came: the helper starts with the likeliest
+  std::array<uint32_t, kMaxCols> order;
+  const uint32_t n = widths_by_use(w_hist_, maxw, order);
+  if (!ahead_) ahead_ = std::make_unique<Ahead>(*this);
+  int queued = 0;
+  for (uint32_t i = 0; i < n && queued < n_ahead; ++i) {
+    const uint32_t w = order[i];
+    auto it = execs_.find((w * 2 + (sparse ? 1 : 0)) * 2 + (ktop ? 1 : 0));
+    if (it == execs_.end()) continue;
+    Exec& e = *it->second;
+    if (opts_.profile_first && !e.profiled) continue;
+    int st = e.ahead.load(std::memory_order_acquire);
+    if (st == Exec::kQueued || st == Exec::kPatching || st == Exec::kRecording) continue;   // still on an earlier job (a loaded host): the key must not change under it
+    e.ahead_p0 = p0;
+    e.ahead_replay = pend_m_;
+    e.ahead_par = par_;
+    e.ahead.store(Exec::kQueued, std::memory_order_release);
+    ahead_->push(&e);
+    ++queued;
+  }
 }
 
 void WindowVerifier::run(Exec& e) {
@@ -274,8 +455,12 @@ VerifyResult WindowVerifier::verify(std::span<const uint32_t> rows, const Sampli
   write_rows(e, rows, sampling);
   const double t1 = now_s();
   if (opts_.profile_first && !e.profiled) profile_exec(e, p0);
-  patch(e, p0, pend_m_);
+  const double c_rec0 = Anatomy::get() ? thread_cpu_s() : 0.0;
+  if (!take_prepared(e, p0, pend_m_)) patch(e, p0, pend_m_);
+  for (double& h : w_hist_) h *= 0.98;
+  w_hist_[std::min<uint32_t>(W, kMaxCols)] += 1.0;
   const double t2 = now_s();
+  const double c_rec1 = Anatomy::get() ? thread_cpu_s() : 0.0;
   run(e);
   const double t3 = now_s();
   core_.submitter().wait_poll(0);
@@ -328,6 +513,25 @@ VerifyResult WindowVerifier::verify(std::span<const uint32_t> rows, const Sampli
   const double t5 = now_s();
   res.wall_us = (t5 - t0) * 1e6;
   timing_ = WindowTiming{W, (t1 - t0) * 1e6, (t2 - t1) * 1e6, (t3 - t2) * 1e6, (t4 - t3) * 1e6, res.wall_us};
+  if (Anatomy* an = Anatomy::get(); an && an->live()) {   // measuring: the times of the parts of this pass and its stamp set
+    AnatRound& ar = an->cur();
+    ar.v_t0 = t0;
+    ar.v_write = t1;
+    ar.v_record = t2;
+    ar.v_end = t5;
+    ar.c_rec0 = c_rec0;
+    ar.c_rec1 = c_rec1;
+    ar.c_vend = thread_cpu_s();
+    ar.ver.h_prep = t0;
+    ar.ver.h_sub0 = t2;
+    ar.ver.h_sub1 = t3;
+    ar.ver.h_done = t4;
+    ar.ver.sub = &core_.submitter();
+    ar.ver.used = true;
+    ar.ver.set = core_.submitter().stamps_enabled() ? core_.submitter().last_stamp_set() : 0;
+    const bool one = core_.submitter().marks_on() && e.groups.size() > 1;
+    ar.ver.groups = !core_.submitter().stamps_enabled() || e.groups.empty() ? 0 : (one ? 1 : static_cast<uint32_t>(e.groups.size()));
+  }
   return res;
 }
 

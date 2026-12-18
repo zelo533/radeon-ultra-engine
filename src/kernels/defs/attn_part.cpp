@@ -57,7 +57,7 @@ std::vector<uint32_t> make_sel(uint64_t seed, uint32_t p) {
 
 RUE_KERNEL(attn_part) {
   k.doc = "attention chunk partials (m, l, o[256]) over 64-cell chunks, dense or sparse (selected blocks), GQA 16:2, f16 K/V cache, COLS columns";
-  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("hpw", 2, {1, 2, 4, 8}, 2);   // 2 heads per workgroup was the fastest at every context length (bench sweep)
   k.spec_axis("sparse", 3, {0, 1}, 0);
   k.spec_axis("rsc", 5, {0, 1}, 0);            // scores: the 8 cell sums of a wave reduced together (same tree)
@@ -70,14 +70,18 @@ RUE_KERNEL(attn_part) {
     return (v.get("cols") == s.get("ncols", 1) || v.get("cols") == 1) && (v.get("sparse") == s.get("sparse", 0) || v.get("sparse") == 0) && v.get("dbg") == s.get("dbg", 0);
   };
   auto shp = [](int64_t ncols, int64_t pos, int64_t sparse) { return Params{{"ncols", ncols}, {"pos", pos}, {"off", 0}, {"sparse", sparse}}; };
-  for (int n : {1, 2, 3, 4, 8}) k.parity_shapes.push_back(shp(n, 100, 0));
+  for (int n : {1, 2, 3, 4, 8, 12, 16}) k.parity_shapes.push_back(shp(n, 100, 0));
   for (int pos : {0, 1, 63, 64, 127, 128, 2050}) k.parity_shapes.push_back(shp(1, pos, 0));
   k.parity_shapes.push_back(shp(8, 60, 0));          // the window crosses the chunk boundary at 64
+  k.parity_shapes.push_back(shp(16, 56, 0));         // a wide window across the chunk boundary at 64
+  k.parity_shapes.push_back(shp(16, 2040, 0));       // a wide window up to the 33rd chunk
   k.parity_shapes.push_back(shp(4, 2048, 0));        // the 33rd chunk
   { Params s = shp(3, 100, 0); s.set("off", 2); k.parity_shapes.push_back(s); }
   { Params s = shp(1, 100, 0); s.set("off", 5); k.parity_shapes.push_back(s); }
   for (int pos : {2100, 2101, 2102, 2103, 8000}) k.parity_shapes.push_back(shp(1, pos, 1));
   k.parity_shapes.push_back(shp(4, 2100, 1));
+  k.parity_shapes.push_back(shp(16, 2100, 1));
+  k.parity_shapes.push_back(shp(12, 8001, 1));
   k.parity_shapes.push_back(shp(2, 8001, 1));
   k.parity_shapes.push_back(shp(1, 37999, 1));
   if (have_real()) {

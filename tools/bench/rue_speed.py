@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
-"""rue_speed.py: the four fixed greedy requests, for ANY OpenAI-compatible chat server (rue serve, llama-server, ...).
+"""rue_speed.py: the fixed greedy requests, for ANY OpenAI-compatible chat server (rue serve, llama-server, ...).
 
 Measures from the client side (stream timing + the usage block), so every engine is timed by the same clock,
 and also prints the server's own `timings` block when it sends one (llama.cpp / Strata style).
 
   code     a long Python module from a one-line request, thinking off     (fresh code decode)
   think    a design question, thinking high                               (thinking-text decode)
-  edit8k   two source files (about 8K tokens), rewrite one function       (prompt reading, copy-heavy answer)
-  ctx40k   two bigger source files (about 40K tokens), a question         (long-context reading and decode)
+  ctx5k    one source file (about 5K tokens), rewrite one function        (prompt reading, copy-heavy answer)
+  ctx60k   five source files (about 60K tokens), a question               (long-context reading and decode; needs a context of 65,536)
+  edit8k, ctx40k   the pair used up to version 1.0.1 (two files each, about 8K and 37K tokens); only run when named in --only
 
 Round 1 reads every prompt fresh; later rounds may hit the server's prompt cache (then "read" is not a
 prefill measurement: look at round 1 for prefill and at any round for decode). With two long prompts
-(--only edit8k,ctx40k) the prompts alternate, the cache misses and every round is a full read: the text
+(--only ctx5k,ctx60k) the prompts alternate, the cache misses and every round is a full read: the text
 hash of a prompt must then be the same in every round.
 
   python3 tools/bench/rue_speed.py --port 8080 [--key-file F] [--rounds 2] [--only code,think] [--effort-style strata|kwargs|none]
             [--extra-json '{"cache_prompt": false}'] [--no-stream] [--out results.jsonl] [--tag NAME] [--ctx-dir DIR]
 
-The two long prompts are built from four source files (shlex.py and textwrap.py; argparse.py and statistics.py) that are kept
+The long prompts are built from five source files (shlex.py, textwrap.py, argparse.py, statistics.py, dataclasses.py) that are kept
 in tools/bench/ctx (Python standard library, PSF licence); --ctx-dir or $RUE_BENCH_CTX selects another directory.
 
 decode tok/s (client)  = (completion_tokens - 1) / (time of last text event - time of first text event)
@@ -44,19 +45,25 @@ CTX_HEAD = ("Below are two Python source files. In argparse.py, explain exactly 
             "path in order. Answer in at most 300 words.\n")
 
 
-def two_files(head, a, b):
+EDIT5_HEAD = EDIT_HEAD.replace("Below are two Python source files.", "Below is a Python source file.")
+CTX60_HEAD = CTX_HEAD.replace("two Python source files", "five Python source files")
+
+
+def files(head, *names):
     def rd(n):
         with open(os.path.join(CTX, n), encoding="utf-8") as f:
             return f.read()
-    return head + "\n" + f"=== {a} ===\n" + rd(a) + "\n" + f"=== {b} ===\n" + rd(b)
+    return head + "\n" + "\n".join(f"=== {n} ===\n" + rd(n) for n in names)
 
 
 def tests():
     return [
         ("code", 700, "none", CODE),
         ("think", 700, "high", THINK),
-        ("edit8k", 500, "low", two_files(EDIT_HEAD, "shlex.py", "textwrap.py")),
-        ("ctx40k", 400, "low", two_files(CTX_HEAD, "argparse.py", "statistics.py")),
+        ("edit8k", 500, "low", files(EDIT_HEAD, "shlex.py", "textwrap.py")),
+        ("ctx40k", 400, "low", files(CTX_HEAD, "argparse.py", "statistics.py")),
+        ("ctx5k", 500, "low", files(EDIT5_HEAD, "textwrap.py")),
+        ("ctx60k", 400, "low", files(CTX60_HEAD, "argparse.py", "statistics.py", "dataclasses.py", "textwrap.py", "shlex.py")),
     ]
 
 
@@ -169,7 +176,7 @@ def main():
     for rnd in range(1, a.rounds + 1):
         print(f"--- round {rnd}")
         for name, max_tokens, effort, prompt in tests():
-            if only and name not in only:
+            if name not in only if only else name in ("edit8k", "ctx40k"):
                 continue
             try:
                 res = ask(a, body_for(a, max_tokens, effort, prompt))

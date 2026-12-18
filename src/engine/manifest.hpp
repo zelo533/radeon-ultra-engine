@@ -76,6 +76,7 @@ struct ArenaPlan {
   std::vector<PlacedTensor> tensors;
   uint64_t used = 0;                 // bytes up to the end of the last tensor (the arena is created at this size)
   std::vector<int> layers;           // layer units placed here, in placement order (-1 = global)
+  bool resident = false;             // the extra arena of PlanOptions::resident tensors (kept allocating in the Infinity Cache)
 };
 
 struct PlanOptions {
@@ -83,6 +84,9 @@ struct PlanOptions {
   bool use_codecs = true;            // false: keep the GGUF layout everywhere
   // Optional per-tensor veto (e.g. a role whose kernel reads the GGUF layout): return false to keep the GGUF layout.
   std::function<bool(const ManifestEntry&)> use_codec;
+  // Optional: tensors that go to one extra arena at the end of the plan (ArenaPlan::resident), which the loader maps as ordinary
+  // allocating memory while the other weight arenas are streaming memory (vk/cache_policy.hpp). The extra arena is not split.
+  std::function<bool(const ManifestEntry&)> resident;
 };
 
 struct ModelPlan {

@@ -325,7 +325,7 @@ std::string validate_act32(const std::string& kind, uint32_t n, uint32_t cols, c
 RUE_KERNEL(act32_pack) {
   k.doc = "float vector(s) [COLS][N] -> act32 (q int8, d float per 32, s int32 per 16), built on act32_block(); validated, row-exact across COLS";
   k.spec_axis("wg", 0, {64, 128, 256, 512}, 128);
-  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("path", 2, {0, 1}, 0);   // 0 = values in registers, 1 = through shared memory first
   k.subgroup_axis("wave", {32, 64}, 32);
   k.valid = [](const Params& v, const Params&) { return v.get("wg") % v.get("wave") == 0; };

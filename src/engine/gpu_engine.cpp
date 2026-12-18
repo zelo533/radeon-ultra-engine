@@ -29,6 +29,7 @@
 #include <sstream>
 
 #include "common/common.hpp"
+#include "engine/anatomy.hpp"
 #include "engine/api.hpp"
 #include "engine/copy_drafter.hpp"
 #include "engine/dflash2_drafter.hpp"
@@ -42,6 +43,7 @@
 #include "engine/window_verify.hpp"
 #include "gguf/gguf.hpp"
 #include "tok/tokenizer.hpp"
+#include "vk/cache_policy.hpp"
 
 namespace rue::engine {
 namespace {
@@ -132,9 +134,17 @@ class GpuEngine final : public Engine {
   // (plain steps: the oracle of the exactness tests, no speed-up). Requests whose sampling the verifier cannot serve (the window: top-k / top-p lists, penalties; both:
   // CPU-sampled forms) run the plain loop with commits to the drafters, i.e. no drafting.
   static bool verifier_is_window() { return env_str("RUE_VERIFIER", "window") != "seq"; }
-  std::unique_ptr<Verifier> make_verifier() {
+  // The widest window in rows: --window-rows, else RUE_WINDOW_ROWS, else kDefaultWindowRows. Above 8 the verifier builds the wide plans (start-up time) and the drafters may offer longer runs.
+  static uint32_t window_rows(const EngineOptions& o) {
+    const long n = o.window_rows > 0 ? o.window_rows : env_int("RUE_WINDOW_ROWS", WindowOptions{}.max_width);
+    if (n < 1 || n > static_cast<long>(kMaxCols)) throw Error(strf("window rows %ld: 1..%u are built", n, kMaxCols));
+    return static_cast<uint32_t>(n);
+  }
+  std::unique_ptr<Verifier> make_verifier(const EngineOptions& o) {
     if (!verifier_is_window()) return std::make_unique<SequentialVerifier>(core_);
-    auto w = std::make_unique<WindowVerifier>(core_);
+    WindowOptions wo;
+    wo.max_width = window_rows(o);
+    auto w = std::make_unique<WindowVerifier>(core_, wo);
     w->warm();
     return w;
   }
@@ -142,7 +152,8 @@ class GpuEngine final : public Engine {
 
   void make_kit(const EngineOptions& o) {
     const std::string mode = draft_mode(o);
-    verifier_ = make_verifier();
+    if (Anatomy* an = Anatomy::get()) an->bind(&core_.ctx());
+    verifier_ = make_verifier(o);
     RoundOptions ro;
     ro.draft = mode;
     ro.mtp_depth = static_cast<int>(env_int("RUE_DRAFT_MTP_DEPTH", 0));
@@ -153,7 +164,8 @@ class GpuEngine final : public Engine {
     ro.cost_json = env_str("RUE_DRAFT_COSTS");
     ro.model_rule = env_str("RUE_DRAFT_RULE");
     ro.d2_cut = env_double("RUE_D2_CUT", ro.d2_cut);
-    ro.lambda_rule = env_flag("RUE_POLICY_LAMBDA", true);
+    if (!env_str("RUE_POLICY_LAMBDA").empty()) ro.lambda_rule = ro.lambda_rule_dflash2 = env_flag("RUE_POLICY_LAMBDA");   // 1 / 0: both drafters' offers by E - lambda ms / by the ratio E / ms
+    ro.skip_idle_commit = env_flag("RUE_DRAFT_SKIP_IDLE_COMMIT");
     ro.trace_path = env_str("RUE_ROUND_TRACE");
     ro.d2_ms = env_double("RUE_DRAFT_D2_MS", ro.d2_ms);
     draft::CostTable costs = make_window_cost_table(ro);
@@ -203,6 +215,7 @@ class GpuEngine final : public Engine {
       const std::string m = draft_mode(o);
       c.prefill_taps = m == "dflash2" || m == "auto" || m == "all";   // the DFlash2 drafter needs the five taps of the prompt rows the batched read passes
     }
+    if (Anatomy::get()) c.stamp_sets = 64;   // measuring: GPU timestamps around every submit
     c.model = o.model;
     c.ngram = o.ngram;
     c.kv_cells = static_cast<uint32_t>(std::max(64, o.context));
@@ -255,6 +268,7 @@ bool GpuSession::set_prompt(std::span<const int32_t> tokens, bool reuse_prefix, 
   if (reuse_prefix && mine) {
     use_live = is_prefix(seq.tokens, tokens, T);
     use_ckpt = ckpt_.valid && is_prefix(ckpt_.tokens, tokens, T);
+    if (use_live && e_.rounds() && e_.rounds()->idle_hole_from() < seq.pos) use_live = false;   // a drafter that skipped commits (RUE_DRAFT_SKIP_IDLE_COMMIT) holds stale cells in the live rows: read them again
     if (use_live && use_ckpt) (ckpt_.pos > seq.pos ? use_live : use_ckpt) = false;
   }
   if (use_ckpt) {
@@ -332,6 +346,20 @@ bool GpuSession::set_prompt(std::span<const int32_t> tokens, bool reuse_prefix, 
       };
     }
     uint32_t reached = static_cast<uint32_t>(cached);
+    // The read keeps its weights in the Infinity Cache, decoding does not (vk/cache_policy.hpp): the flag is off while the chunks run. Both changes happen with an idle card.
+    struct ReadThroughCache {
+      GpuCore& core;
+      bool changed = false;
+      double ms = 0;
+      explicit ReadThroughCache(GpuCore& c) : core(c) { if (env_flag("RUE_IC_SWITCH", true)) change(false); }
+      ~ReadThroughCache() { if (changed) change(true); }
+      void change(bool streaming) {
+        const double t = now_s();
+        vkQueueWaitIdle(core.ctx().queue());
+        changed = vk::icache::set_streaming(streaming);
+        if (vk::icache::logging()) std::fprintf(stderr, "ic: streaming memory %s in %.2f ms\n", streaming ? "no-allocate" : "allocating", (now_s() - t) * 1000.0);
+      }
+    } read_mode(core);
     try {
       reached = pf.feed(tokens, static_cast<uint32_t>(cached), static_cast<uint32_t>(T), on_progress);
     } catch (...) {
@@ -416,7 +444,11 @@ GenerateResult GpuSession::generate(const SamplingParams& sampling, int max_toke
     if (report) rounds->reset_stats();
     core.pen_reset();
     GenerateResult rr = rounds->generate(sampling, max_tokens, content_, e_.context_length(), on_tokens);
-    if (report) std::fputs(rounds->stats().report(strf("rounds %d tokens", rr.n_tokens)).c_str(), stderr);
+    if (report) {
+      std::fputs(rounds->stats().report(strf("rounds %d tokens", rr.n_tokens)).c_str(), stderr);
+      std::fputs(rounds->verifier().report().c_str(), stderr);
+    }
+    if (static const bool d2prof = env_flag("RUE_D2_PROFILE"); d2prof && e_.dflash2()) std::fputs(e_.dflash2()->profile_report().c_str(), stderr);
     stats_.generated_tokens = rr.n_tokens;
     stats_.draft_tokens = rounds->last_drafted();
     stats_.draft_accepted = rounds->last_accepted();

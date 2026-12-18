@@ -1,6 +1,6 @@
 // Radeon Ultra Engine, engine: the DFlash2 block drafter on the card, weights and state.
 //
-// DrafterGpu loads the Q8_0 drafter file ($RUE_DRAFTER_DIR/Qwen4-35B-A3B-DFlash2-Q8_0.gguf) into device memory, owns the drafter's own state (K / V ring of 2,048
+// DrafterGpu loads the drafter file (stock: $RUE_DRAFTER_DIR/Qwen4-35B-A3B-DFlash2-Q8_0.gguf; a Q4_K / Q5_K file with Q8_0 selector tables is read as well, see docs/USAGE.md) into device memory, owns the drafter's own state (K / V ring of 2,048
 // positions x 5 layers in f16, a host-visible control block, a host-visible output block) and the head shortlist (rows of the TARGET's Q6_K output.weight in a lane
 // friendly layout, see glsl/dfl_head.comp). The recorded plans live in dflash2_plan.hpp; the computation is defined by src/draft/dflash2_*.cpp (CPU reference).
 //
@@ -31,6 +31,13 @@ constexpr uint32_t kD = 2048, kFf = 6144, kLayers = 5, kRing = 2048, kBlock = 8,
 constexpr uint32_t kProposals = 7, kMaxInject = 8, kMaxPasses = 4;
 constexpr uint32_t kRingChunks = 16, kNPart = kRingChunks + 1;   // dfl_attn: workgroups per kv head (NSUB = 4: 128 slots each) + the block's own keys
 constexpr uint32_t kMaskToken = 248077;
+
+// Weight type of the drafter's matrices (fc, the five layers' q / k / v / o, gate / up / down, the two conv projections): the TYPE constant of mv_k. One type for the whole
+// file (the stock file is Q8_0; a file made with llama-quantize --pure is Q4_K or Q5_K). Selector tables: BF16 (stock) or Q8_0.
+enum MatType : uint32_t { kMatQ8_0 = 0, kMatQ4_K = 1, kMatQ5_K = 2 };
+enum SelType : uint32_t { kSelBf16 = 0, kSelQ8_0 = 1 };
+constexpr uint64_t mat_row_bytes(uint32_t type, uint32_t k) { return type == kMatQ8_0 ? uint64_t(k) / 32 * 34 : type == kMatQ4_K ? uint64_t(k) / 256 * 144 : uint64_t(k) / 256 * 176; }
+constexpr uint64_t sel_row_bytes(uint32_t type) { return type == kSelBf16 ? uint64_t(kRank) * 2 : uint64_t(kRank) / 32 * 34; }
 
 // Control block, host-written (HostBuffer ToDevice). Word offsets are fixed: the kernels read words 0..10 directly.
 struct Ctl {
@@ -88,6 +95,8 @@ class DrafterGpu {
   uint64_t kring = 0, vring = 0;            // [5][2048][2][128] f16
   uint32_t n_vocab = 0;
   bool selector_in_vram = false;
+  uint32_t mat_type = dfl::kMatQ8_0;        // dfl::MatType of every matrix of the file
+  uint32_t sel_type = dfl::kSelBf16;        // dfl::SelType of the two selector tables
 
   vk::HostBuffer& ctl_buffer() { return *ctl_; }
   vk::HostBuffer& out_buffer() { return *out_; }

@@ -9,6 +9,7 @@
 #include "rue_bda.glsl"
 #include "act32.glsl"
 layout(local_size_x_id = 0) in;               // = the subgroup size
+layout(constant_id = 1) const uint PACK = 0;  // 1: the act32 goes to pc.oq in the fragment layout of pf_mb.comp (8 blocks of 640 bytes per 16 tokens, no sums), od and os are not written
 layout(push_constant, std430) uniform PC {
     uint64_t part;    // float [nsplit][T][ldp]
     uint64_t lo_raw;  // float [T][ldr]
@@ -32,6 +33,13 @@ void main() {
         float s = sum_split(t, j) * 0.25;
         float v = s / (1.0 + exp(-s));
         Act32Out o = act32_block(v);
+        if (PACK != 0u) {
+            const uint row = t & 15u, l = lane & 31u;
+            const uint64_t b = pc.oq + uint64_t(((t >> 4) * 8u + blk) * 640u);
+            if ((l & 3u) == 0u) RwU32(b + uint64_t((l >> 4) * 256u + row * 16u + (l & 12u))).v[0] = o.word;
+            if (l == 0u) RwF32(b + uint64_t(512u + ((row & 3u) * 4u + (row >> 2)) * 4u)).v[0] = o.d;
+            continue;
+        }
         act32_store(o, pc.oq, pc.od, pc.os, t * 8u + blk);
     }
 }

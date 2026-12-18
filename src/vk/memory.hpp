@@ -42,6 +42,7 @@ class Arena {
     Kind kind = Kind::Device;
     bool prefer_mapped = true;      // Kind::Device only: use the BAR (DeviceMapped) type when direct_map_available()
     std::string name = "arena";
+    bool stream = false;            // streaming memory: read once per pass, never worth a place in the Infinity Cache (see vk/cache_policy.hpp); only device-local AMD memory is affected
   };
 
   Arena(Context& ctx, const Options& opts);   // throws rue::Error (size, budget, driver failure)
@@ -57,6 +58,7 @@ class Arena {
   VkBuffer buffer() const { return buffer_; }
   uint64_t address(size_t offset = 0) const { return base_address_ + offset; }
   bool host_visible() const { return host_ != nullptr; }
+  bool no_allocate() const { return no_allocate_; }   // the memory is mapped so that reading it does not allocate in the Infinity Cache
   bool direct_mapped_vram() const { return direct_vram_; }   // host_visible AND the memory is device local
   VkMemoryPropertyFlags memory_flags() const { return flags_; }
   uint32_t memory_type() const { return memory_type_; }
@@ -87,6 +89,7 @@ class Arena {
   uint32_t memory_type_ = 0, heap_ = 0;
   uint64_t alloc_bytes_ = 0;
   bool direct_vram_ = false;
+  bool no_allocate_ = false;
 };
 
 // The "step buffer" and friends: a persistently mapped, host-visible buffer addressed by kernels like any other memory.
@@ -122,6 +125,7 @@ class ArenaSet {
     uint64_t reserve = Context::default_reserve();   // VRAM left alone (other processes, the desktop)
     bool prefer_mapped = true;
     std::string name = "weights";
+    bool stream = false;                // every new arena is streaming memory (Arena::Options::stream)
   };
   explicit ArenaSet(Context& ctx);
   ArenaSet(Context& ctx, const Options& opts);

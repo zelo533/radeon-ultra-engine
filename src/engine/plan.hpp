@@ -115,6 +115,9 @@ class Workspace {
   // parity = false: buffers with disjoint lifetimes share memory (first fit by decreasing size).
   // parity = true : one slot per buffer name, no aliasing.
   Workspace(vk::Context& ctx, const StepPlan& plan, bool parity);
+  // The plan's buffers are laid out in `shared`, an arena that other workspaces use too (plans that never run at the same time: a plan reads only what it or an earlier stage
+  // wrote, so its results do not depend on what a plan before it left there). The arena must hold layout_workspace(plan).total bytes.
+  Workspace(vk::Context& ctx, const StepPlan& plan, bool parity, std::shared_ptr<vk::Arena> shared);
   uint64_t address(const std::string& name) const;
   uint64_t offset(const std::string& name) const;
   uint64_t reserved(const std::string& name) const;   // the bytes the layout set aside for the buffer
@@ -128,7 +131,7 @@ class Workspace {
 
  private:
   bool parity_;
-  std::unique_ptr<vk::Arena> arena_;
+  std::shared_ptr<vk::Arena> arena_;
   std::map<std::string, std::pair<uint64_t, uint64_t>> where_;   // name -> (offset, bytes)
   uint64_t sum_ = 0;
 };

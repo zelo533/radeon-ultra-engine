@@ -41,13 +41,15 @@ void make_cols(uint64_t seed, int64_t p, bool adv, float* q, float* k, float* v,
 
 RUE_KERNEL(attn_prep) {
   k.doc = "attention layer prep: q/k RMS norm + RoPE (exact angle), f16 K/V cell append, index-key ring and pooled keys of completed blocks";
-  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.subgroup_axis("wave", {32}, 32);
   k.valid = [](const Params& v, const Params& s) { return v.get("cols") == s.get("ncols", 1) || v.get("cols") == 1; };   // cols = 1 = default variant must be valid for every shape
   auto shp = [](int64_t ncols, int64_t pos, int64_t off) { return Params{{"ncols", ncols}, {"pos", pos}, {"off", off}}; };
-  for (int n : {1, 2, 3, 4, 8}) k.parity_shapes.push_back(shp(n, 40, 0));
-  for (int n : {4, 8}) k.parity_shapes.push_back(shp(n, 0, 0));
+  for (int n : {1, 2, 3, 4, 8, 12, 16}) k.parity_shapes.push_back(shp(n, 40, 0));
+  for (int n : {4, 8, 16}) k.parity_shapes.push_back(shp(n, 0, 0));
   k.parity_shapes.push_back(shp(8, 2096, 0));        // a long position window, aligned to blocks
+  k.parity_shapes.push_back(shp(16, 2096, 0));       // a wide window: four blocks complete inside it
+  k.parity_shapes.push_back(shp(16, 2099, 0));       // the first column completes a block, the 37-slot ring wraps
   k.parity_shapes.push_back(shp(5, 2099, 0));        // crosses a block boundary at the first column
   k.parity_shapes.push_back(shp(4, 34, 0));          // the 37-slot index ring wraps (slots 36, 0, 1, 2 for block 9)
   for (int off : {1, 2, 3, 5}) k.parity_shapes.push_back(shp(1, 40, off));

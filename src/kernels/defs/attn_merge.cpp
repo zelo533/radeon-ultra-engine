@@ -26,18 +26,19 @@ enum { B_PART, B_QRAW, B_OQ, B_OD, B_OS, B_OPRE, B_OGATED };
 
 RUE_KERNEL(attn_merge) {
   k.doc = "attention merge: partials -> o * sigmoid(gate) as act32 [COLS][4096] (dense: chunks 0..p/64, sparse: 32 + tail)";
-  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("sparse", 2, {0, 1}, 0);
   k.subgroup_axis("wave", {32}, 32);
   k.valid = [](const Params& v, const Params& s) {   // the defaults (cols 1, dense) must be valid for every shape; they then run that configuration
     return (v.get("cols") == s.get("ncols", 1) || v.get("cols") == 1) && (v.get("sparse") == s.get("sparse", 0) || v.get("sparse") == 0);
   };
   auto shp = [](int64_t ncols, int64_t pos, int64_t sparse) { return Params{{"ncols", ncols}, {"pos", pos}, {"off", 0}, {"sparse", sparse}}; };
-  for (int n : {1, 2, 3, 4, 8}) k.parity_shapes.push_back(shp(n, 100, 0));
+  for (int n : {1, 2, 3, 4, 8, 12, 16}) k.parity_shapes.push_back(shp(n, 100, 0));
   for (int pos : {0, 63, 64, 2050}) k.parity_shapes.push_back(shp(1, pos, 0));
   k.parity_shapes.push_back(shp(8, 60, 0));
   for (int pos : {2100, 2101, 2102, 2103, 37999}) k.parity_shapes.push_back(shp(1, pos, 1));
   k.parity_shapes.push_back(shp(4, 2100, 1));
+  k.parity_shapes.push_back(shp(16, 2100, 1));
   if (have_real())
     for (int layer : {3, 7, 19, 39}) k.parity_shapes.push_back(Params{{"ncols", 4}, {"pos", 0}, {"off", 0}, {"sparse", 0}, {"real", 1}, {"layer", layer}});
   k.bench_shapes = {shp(1, 99, 0), shp(1, 799, 0), shp(1, 2050, 0), shp(4, 2050, 0), shp(1, 8191, 1), shp(1, 37999, 1)};

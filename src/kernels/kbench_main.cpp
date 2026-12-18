@@ -26,7 +26,7 @@ namespace {
 struct Args {
   std::string cmd, target;
   std::string variant, shape, kind, device;
-  bool sweep = false, json = false, verbose = false;
+  bool sweep = false, json = false, verbose = false, defaults = false;   // defaults: the axes a --variant filter does not name stay at their default (parity)
   int top = 10;
   uint64_t seed = 1;
   BenchOptions bench;
@@ -36,7 +36,7 @@ struct Args {
 [[noreturn]] void usage(const char* msg = nullptr) {
   if (msg) std::fprintf(stderr, "rue-kbench: %s\n", msg);
   std::fprintf(stderr,
-               "usage: rue-kbench list [--json] | info | parity NAME|all [--variant SPEC] [--shape SPEC] [--kind K] [--seed N] [--no-barrier] [-v]\n"
+               "usage: rue-kbench list [--json] | info | parity NAME|all [--variant SPEC] [--defaults] [--shape SPEC] [--kind K] [--seed N] [--no-barrier] [-v]\n"
                "       rue-kbench bench NAME|all [--variant SPEC] [--shape SPEC] [--sweep] [--top N] [--pool-mib N] [--target-us N]\n"
                "                        [--reps N] [--runs N] [--warm-ms N] [--no-barrier] [--no-verify] [--profile] [--mem mapped|local] [--seed N] [--json]\n"
                "       SPEC = axis=value,axis=a|b (see `rue-kbench list`); global option --device INDEX|0xPCIID|NAME\n");
@@ -60,6 +60,7 @@ Args parse(int argc, char** argv) {
     else if (o == "--kind") a.kind = val("--kind");
     else if (o == "--device") a.device = val("--device");
     else if (o == "--sweep") a.sweep = true;
+    else if (o == "--defaults") a.defaults = true;
     else if (o == "--json") a.json = true;
     else if (o == "-v" || o == "--verbose") a.verbose = true;
     else if (o == "--top") a.top = std::atoi(val("--top").c_str());
@@ -127,7 +128,7 @@ int cmd_list(const Args& a) {
       }
       axes += "]";
       std::printf("{\"kernel\":%s,\"shader\":%s,\"doc\":%s,\"axes\":%s,\"variants\":%zu}\n", jstr(k->name).c_str(), jstr(k->shader).c_str(),
-                  jstr(k->doc).c_str(), axes.c_str(), k->variants({}, k->bench_shapes.front(), true).size());
+                  jstr(k->doc).c_str(), axes.c_str(), k->count_variants({}, k->bench_shapes.front(), true));
       continue;
     }
     std::printf("%s  (shader %s)\n  %s\n", k->name.c_str(), k->shader.c_str(), k->doc.c_str());
@@ -138,7 +139,7 @@ int cmd_list(const Args& a) {
       std::printf("  axis %-8s %-14s default %-5lld values %s\n", x.name.c_str(), kind, static_cast<long long>(x.def), vals.c_str());
     }
     std::printf("  default variant: %s; %zu variants valid for the first bench shape\n", k->default_variant().str().c_str(),
-                k->variants({}, k->bench_shapes.front(), true).size());
+                k->count_variants({}, k->bench_shapes.front(), true));
     for (auto& s : k->parity_shapes) std::printf("  parity shape  %s\n", s.str().c_str());
     for (auto& s : k->bench_shapes) std::printf("  bench shape   %s\n", s.str().c_str());
     std::string kinds;
@@ -155,7 +156,7 @@ int cmd_parity(const Args& a, Runner& run) {
   for (const KernelDef* k : select_kernels(a)) {
     for (const Params& shape : select_shapes(*k, a, false)) {
       std::vector<std::string> kinds = a.kind.empty() ? k->kinds : std::vector<std::string>{a.kind};
-      std::vector<Params> vs = k->variants(filter, shape, true);
+      std::vector<Params> vs = k->variants(filter, shape, !a.defaults);
       if (vs.empty()) {
         std::fprintf(out, "parity %s %s: no valid variant for this shape\n", k->name.c_str(), shape.str().c_str());
         continue;

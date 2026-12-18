@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 
 #include "common/common.hpp"
 
@@ -29,12 +30,17 @@ struct PcBook { uint64_t logits, sel_id, sel_w, cnt, estart, items, ctrl, pair; 
 struct PcGu { uint64_t w0, w1, items, ctrl, pair, xq, xd, xs, hq, hd, hs; };
 struct PcDown { uint64_t w0, items, ctrl, pair, hq, hd, hs, out; };
 struct PcComb { uint64_t pair, sel_w, shared_out, sgate, R, lo; uint32_t T, lo_stride; };
+struct PcPackW { uint64_t w, o; uint32_t M, K, row_bytes, pad0; };
+struct PcPackA { uint64_t q, d, s, o; uint32_t K, T; };
+struct PcMb { uint64_t b, a, y, p[6]; uint32_t M, K, T, ldy, order, aux; };
+struct PcWn { uint64_t pair, sel_w, shared_out, sgate, R, lo, gamma, rinv, xq, xd, xs; uint32_t T, lo_stride; };
 struct PcEmb { uint64_t emb, tok, R; uint32_t T, emb_stride; };
 struct PcInRows { uint64_t h, emb, hnorm, enorm, eq, ed, es, hq, hd, hs; uint32_t h_stride, emb_stride; };   // mtp_in_rows (glsl/mtp_in_rows.comp)
 
 static_assert(sizeof(PfPc) == 152 && sizeof(PcHcNorm) == 64 && sizeof(PcFin) == 56 && sizeof(FPc) == 152, "gemm / hc mirrors");
 static_assert(sizeof(PcGdn) == 176 && sizeof(PcPle) == 128 && sizeof(PcKv) == 136 && sizeof(PcAttn) == 104, "sequence mirrors");
 static_assert(sizeof(PcIdxScore) == 40 && sizeof(PcIdxSel) == 32 && sizeof(PcIdxUnion) == 48 && sizeof(PcBook) == 72, "index / moe mirrors");
+static_assert(sizeof(PcPackW) == 32 && sizeof(PcPackA) == 40 && sizeof(PcMb) == 96 && sizeof(PcWn) == 96, "pre-decoded product / fused norm mirrors");
 static_assert(sizeof(PcInRows) == 88, "mtp_in_rows mirror");
 static_assert(sizeof(PcGu) == 88 && sizeof(PcDown) == 64 && sizeof(PcComb) == 56 && sizeof(PcEmb) == 32, "moe mirrors");
 
@@ -170,6 +176,91 @@ class Builder {
         .addr(offsetof(PfPc, p), R).addr(offsetof(PfPc, p) + 8, R).addr(offsetof(PfPc, p) + 16, lo);
     d.rd(wbuf).rd(x.q).rd(x.d).rd(x.s).rd(R).rd(lo).wr(R);
   }
+  // ---- products on pre-decoded operands (pf_mb): the weights of one product are decoded once per chunk into int8 fragments + float scales (scratch of the workspace, reused by
+  // every block), the activations are re-laid into the same fragments; the matrix kernel then reads both from memory, without shared memory, barriers or decoding. Same float
+  // operations in the same order as pf_mm: identical words.
+  // RUE_PF_PRE, bit mask: 1 Q6_K projections (qkvz, attn_q), 2 the other types' projections, 4 Q6_K output products (ssm_out, attn_output), 8 the other types' output products.
+  static int mb_class(int ty) { return ty == 1 || ty == 2 ? 1 : ty == 3 ? 2 : 0; }
+  bool pre_on(int ty, bool out) const {
+    const uint32_t bit = (ty == 3 ? 1u : 2u) << (out ? 2 : 0);
+    return T_ >= knob("PREMIN", 512) && (knob("PRE", 31) & bit) != 0;
+  }
+  //   16 hc_up (Q8_0; the finisher writes the packed activations itself). hc_down was tried too: the product gains 0.9 us per token, the norm that writes the fragments loses 1.2.
+  bool pre_hcup(int ty) const { return ty == 0 && T_ >= knob("PREMIN", 512) && knob("HCSPLIT", 1) == 1 && (knob("PRE", 31) & 16) != 0; }
+  // decode of the M x K matrix into `out` ("pre.w": the projections and output products), as a side dispatch of an earlier stage that does not depend on it
+  void pack_w(St& st, int ty, uint32_t M, uint32_t K, const std::string& wbuf, const std::string& out = "pre.w") {
+    if (out == "pre.w") ws(out, uint64_t(12288 / 16) * (2048 / 32) * 640);      // the largest one: qkvz
+    else ws(out, uint64_t(cdiv(M, 16)) * (K / 32) * 576);
+    PcPackW pc{};
+    pc.M = M; pc.K = K; pc.row_bytes = mm_row_bytes(ty, K);
+    PlanDispatch& d = add(st, "pf_mb_packw", pd(strf("pf_mb_packw_t%d", ty), {}, 64), cdiv(M, 16), cdiv(K, 512), 1, &pc, sizeof pc);
+    d.addr(offsetof(PcPackW, w), wbuf).addr(offsetof(PcPackW, o), out).rd(wbuf).wr(out);
+  }
+  void pack_a(const std::string& name, const std::string& L, uint32_t K, const A32& x) {
+    pt("pre.a", 4096 / 32 * 640 / 16);
+    St st = stage(name, "pre_pack", L);
+    PcPackA pc{};
+    pc.K = K; pc.T = T();
+    PlanDispatch& d = add(st, "pf_mb_packa", pd("pf_mb_packa", {}, 64), cdiv(T(), 16), cdiv(K, 512), 1, &pc, sizeof pc);
+    d.addr(offsetof(PcPackA, q), x.q).addr(offsetof(PcPackA, d), x.d).addr(offsetof(PcPackA, s), x.s).addr(offsetof(PcPackA, o), "pre.a");
+    d.rd(x.q).rd(x.d).rd(x.s).wr("pre.a");
+  }
+  // The workspace is laid out from the superset plan, but chunks below PREMIN tokens run the kernels that decode for themselves: the act32 array only they use (hc.la) is entered
+  // in the superset plan at the stages that write and read it, so that it gets a place with the right lifetime.
+  void small_chunk_buffers(PlanDispatch& d, const std::string& n, uint32_t count, bool write) {
+    if (!ch_.superset) return;
+    const A32 a = act32(n, count);
+    for (const std::string& b : {a.q, a.d, a.s}) { if (write) d.wr(b); else d.rd(b); }
+  }
+  static std::pair<uint32_t, uint32_t> mb_tile(uint32_t tile) {   // tokens x rows per workgroup (pf_mb.comp, last two digits of cfg)
+    switch (tile) {
+      case 0: return {64, 64};
+      case 2: return {64, 96};
+      case 3: return {128, 128};
+      default: fail("prefill: unknown pf_mb tile %u", tile);
+    }
+  }
+  // y = pre.w . pre.a: float output (R empty) or the residual write-back
+  void gemm_pre(St& st, const char* tag, int ty, uint32_t M, uint32_t K, const std::string& y, const std::string& R, const std::string& lo) {
+    const bool res = !R.empty();
+    const uint32_t tile = res ? 0 : knob("PRETILE", mb_class(ty) == 0 ? 2 : 3), order = res ? knob("PRERESORD", 1) : knob("PREORDER", 0);
+    const auto [bt, bw] = mb_tile(tile);
+    PcMb pc{};
+    pc.M = M; pc.K = K; pc.T = T(); pc.ldy = M; pc.order = order; pc.aux = 260;
+    const uint32_t gt = cdiv(T(), bt), gw = cdiv(M, bw);
+    PlanDispatch& d = add(st, tag, pd(strf("pf_mb_cfg%u", (res ? 1000u : 0u) + static_cast<uint32_t>(mb_class(ty)) * 100 + tile), {}, 64), order ? gt : gw, order ? gw : gt, 1, &pc, sizeof pc);
+    d.addr(offsetof(PcMb, b), "pre.w").addr(offsetof(PcMb, a), "pre.a").rd("pre.w").rd("pre.a");
+    if (res) d.addr(offsetof(PcMb, p), R).addr(offsetof(PcMb, p) + 8, R).addr(offsetof(PcMb, p) + 16, lo).rd(R).rd(lo).wr(R);
+    else d.addr(offsetof(PcMb, y), y).wr(y);
+  }
+  // ---- the feed-forward block's residual write-back fused with the stream norm of the NEXT hyper-connection read (pf_hc_wn), RUE_PF_FOLD. The same behind a mixer (float output of the product, then one
+  // pass over R) gained nothing on top of the pre-decoded output products.
+  bool fold_ffn(int il) const { return il >= 1 && il + 1 < 40 && T_ >= knob("PREMIN", 512) && knob("FOLD", 1) != 0; }   // (block 1 changes R between its start and its first read)
+  PlanDispatch& hc_wn(St& st, const std::string& R, const std::string& gamma, PcWn& pc) {
+    pt("hc.rinv", 16);
+    A32 xn = act32("hc.xn", 8192);
+    pc.T = T(); pc.lo_stride = 260;
+    PlanDispatch& d = add(st, "pf_hc_wn", pd("pf_hc_wn", {}, 32), T(), 1, 1, &pc, sizeof pc);
+    d.addr(offsetof(PcWn, R), R).addr(offsetof(PcWn, lo), "hc.lo").addr(offsetof(PcWn, gamma), gamma).addr(offsetof(PcWn, rinv), "hc.rinv")
+        .addr(offsetof(PcWn, xq), xn.q).addr(offsetof(PcWn, xd), xn.d).addr(offsetof(PcWn, xs), xn.s);
+    d.rd(R).rd("hc.lo").rd(gamma).wr(R).wr("hc.rinv").wr(xn.q).wr(xn.d).wr(xn.s);
+    norm_done_ = true;
+    return d;
+  }
+  // a mixer's output product (2,048 x 4,096) against act32 `o` with the residual write-back; the pre-decoded weights were made by side dispatch pack_out()
+  void mix_out(const std::string& L, const char* nm, const char* group, const char* tag, int il, const char* role, const A32& o, const std::string& R) {
+    const int ty = mm_type_id(tensor(il, role).src->type);
+    const std::string wo = weight(il, role);
+    const bool pre = pre_on(ty, true);
+    if (pre) pack_a(L + nm + ".pack", L, 4096, o);
+    St st = stage(L + nm, group, L);
+    if (pre) gemm_pre(st, tag, ty, 2048, 4096, "", R, "hc.lo");
+    else gemm_resid(st, tag, ty, 2048, 4096, wo, o, R, "hc.lo");
+  }
+  void pack_out(St& st, int il, const char* role) {
+    const int ty = mm_type_id(tensor(il, role).src->type);
+    if (pre_on(ty, true)) pack_w(st, ty, 2048, 4096, weight(il, role));
+  }
   struct FM {
     std::string w;      // weight buffer
     uint64_t woff;
@@ -218,10 +309,12 @@ class Builder {
     if (!tap_name.empty()) out_->tap_names.push_back(h.x);
     h.xa = act32("x.a", 2048);
     pt("hc.rinv", 16);
+    const bool pup = pre_hcup(ty);      // hc_up on pre-decoded operands: the finisher writes the fragment layout of pf_mb into the one buffer hc.lp
     A32 xn = act32("hc.xn", 8192);
     pt("hc.part", 260 * 4);
     pt("hc.lo", 260 * 4);
-    A32 la = act32("hc.la", 256);
+    if (pup) pt("hc.lp", 256 / 32 * 640 / 16);
+    A32 la = pup ? A32{"hc.lp", "hc.lp", "hc.lp"} : act32("hc.la", 256);
     // The four stages can run over row windows (HCSPLIT parts, each a multiple of 128 rows): with the whole chunk (T = 4096: R is 128 MiB) the residual
     // array does not fit the 80 MB Infinity Cache between hc_norm and hc_up; in two halves the window read by hc_norm is still in the cache for hc_up
     //. The default is ONE window: measured together with the grid order 0 / six-wave tile of hc_up (which reads R in contiguous
@@ -233,7 +326,7 @@ class Builder {
       if (r0 >= T()) break;
       const uint32_t Th = std::min(per, T() - r0);
       const std::string sfx = nparts == 1 ? "" : strf(".p%u", part);
-      {
+      if (!norm_done_) {
         St st = stage(L + strf(".hc_%s.norm", side) + sfx, gp + "hc_norm", L);
         PcHcNorm pc{};
         pc.T = Th;
@@ -245,6 +338,8 @@ class Builder {
       }
       {
         St st = stage(L + strf(".hc_%s.down", side) + sfx, gp + "hc_down", L);
+        if (side_) { side_(st); side_ = nullptr; }
+        if (pup) pack_w(st, 0, 8192, 256, wu, "hc.wu");
         PfPc pc{};
         const uint32_t dord = knob("HCDOWNORD", 0);   // 0: the five row tiles of a token tile run together (the activations are read once from the cache)
         pc.M = 260; pc.K = 8192; pc.T = Th; pc.row_bytes = mm_row_bytes(ty, 8192); pc.ldy = 260; pc.order = dord; pc.ksteps = 8192 / 64;
@@ -258,13 +353,25 @@ class Builder {
         St st = stage(L + strf(".hc_%s.fin", side) + sfx, gp + "hc_fin", L);
         PcFin pc{};
         pc.T = Th; pc.ldp = 260; pc.ldr = 260; pc.nsplit = 1;
-        PlanDispatch& d = add(st, "pf_mm_hcfin", pd("pf_mm_hcfin", {{0, 64}}, 64), Th, 1, 1, &pc, sizeof pc);
+        PlanDispatch& d = add(st, "pf_mm_hcfin", pd("pf_mm_hcfin", {{0, 64}, {1, pup ? 1u : 0u}}, 64), Th, 1, 1, &pc, sizeof pc);
         d.addr(offsetof(PcFin, part), "hc.part", uint64_t(r0) * 1040).addr(offsetof(PcFin, lo_raw), "hc.lo", uint64_t(r0) * 1040).addr(offsetof(PcFin, oq), la.q, uint64_t(r0) * 256)
             .addr(offsetof(PcFin, od), la.d, uint64_t(r0) * 32).addr(offsetof(PcFin, os), la.s, uint64_t(r0) * 64);
-        d.rd("hc.part").wr("hc.lo").wr(la.q).wr(la.d).wr(la.s);
+        d.rd("hc.part").wr("hc.lo").wr(la.q);
+        if (!pup) d.wr(la.d).wr(la.s);
+        else small_chunk_buffers(d, "hc.la", 256, true);
       }
       {
         St st = stage(L + strf(".hc_%s.up", side) + sfx, gp + "hc_up", L);
+        if (pup) {
+          PcMb pc{};
+          pc.M = 8192; pc.K = 256; pc.T = Th;
+          PlanDispatch& d = add(st, "pf_mm_hcup", pd("pf_mb_cfg2000", {}, 64), 64, cdiv(Th, 32), 1, &pc, sizeof pc);
+          d.addr(offsetof(PcMb, b), "hc.wu").addr(offsetof(PcMb, a), "hc.lp").addr(offsetof(PcMb, y), h.x).addr(offsetof(PcMb, p), R).addr(offsetof(PcMb, p) + 8, "hc.rinv").addr(offsetof(PcMb, p) + 16, gamma)
+              .addr(offsetof(PcMb, p) + 24, h.xa.q).addr(offsetof(PcMb, p) + 32, h.xa.d).addr(offsetof(PcMb, p) + 40, h.xa.s);
+          small_chunk_buffers(d, "hc.la", 256, false);
+          d.rd("hc.wu").rd("hc.lp").rd(R).rd("hc.rinv").rd(gamma).wr(h.x).wr(h.xa.q).wr(h.xa.d).wr(h.xa.s);
+          continue;
+        }
         PfPc pc{};
         const uint32_t hord = knob("HCUPORD", 0);   // 0: the 64 column blocks of a token tile run together (R is read contiguously: -26 % on hc_up), 1: token tiles fastest
         pc.M = 8192; pc.K = 256; pc.T = Th; pc.row_bytes = mm_row_bytes(ty, 256); pc.ldy = 8192; pc.order = hord; pc.aux = knob("HCUPREV", 0);
@@ -278,6 +385,7 @@ class Builder {
         d.rd(wu).rd(la.q).rd(la.d).rd(la.s).rd(R).rd("hc.rinv").rd(gamma).wr(h.x).wr(h.xa.q).wr(h.xa.d).wr(h.xa.s);
       }
     }
+    norm_done_ = false;
     return h;
   }
 
@@ -341,7 +449,7 @@ class Builder {
     const DevTensor& qkv = tensor(il, "attn_qkv_gate.weight");
     const std::string wq = weight(il, "attn_qkv_gate.weight");
     const std::string wba = weight(il, "ssm_beta_alpha.weight"), wconv = weight(il, "ssm_conv1d.weight"), wdt = weight(il, "ssm_dt.bias"), wa = weight(il, "ssm_a"),
-                      wn = weight(il, "ssm_norm.weight"), wo = weight(il, "ssm_out.weight");
+                      wn = weight(il, "ssm_norm.weight");
     const int ty = mm_type_id(qkv.src->type);
     pt("gdn.raw", 12288 * 4);
     pt("gdn.ba", 64 * 4);
@@ -353,9 +461,11 @@ class Builder {
     pt("gdn.eg", 32 * 4);
     pt("gdn.of", 4096 * 4);
     A32 o = act32("gdn.o", 4096);
+    if (pre_on(ty, false)) pack_a(L + ".gdn.proj.pack", L, 2048, h.xa);
     {
       St st = stage(L + ".gdn.proj", "gdn_proj", L);
-      gemm_plain(st, "pf_mm_qkvz", ty, big_cfg(ty), 12288, 2048, wq, 0, h.xa, "gdn.raw", 12288, knob("BIGORDER", 0));
+      if (pre_on(ty, false)) gemm_pre(st, "pf_mm_qkvz", ty, 12288, 2048, "gdn.raw", "", "");
+      else gemm_plain(st, "pf_mm_qkvz", ty, big_cfg(ty), 12288, 2048, wq, 0, h.xa, "gdn.raw", 12288, knob("BIGORDER", 0));
       fgemm(st, "pf_mm_f_ba", static_cast<int>(knob("FSMALL", 5)), 2048, h.x, {FM{wba, 0, 64, 0, "gdn.ba"}});
     }
     const uint64_t ring_base = uint64_t(gi) * dims::gdn_conv_ring * dims::gdn_channels * 4;
@@ -368,6 +478,7 @@ class Builder {
     const auto desc_fin = pd("pf_gdn_p2", {{0, fwg}, {2, lpc}, {3, tb}, {4, tpt}, {6, lazy}, {7, cc}, {8, vmode}, {9, unr}}, 32);
     auto gdn = [&](const char* nm, uint32_t phase, const vk::PipelineDesc& desc, uint32_t gx, uint32_t gy) {
       St st = stage(L + nm, "gdn_scan", L);
+      if (phase == 1) pack_out(st, il, "ssm_out.weight");
       PcGdn pc{};
       pc.T = T(); pc.pos0 = pos0_; pc.raw_stride = 12288; pc.ring_stride = dims::gdn_channels; pc.phase = phase; pc.ring_rows = std::min<uint32_t>(T(), dims::gdn_conv_ring);
       PlanDispatch& d = add(st, "pf_gdn", desc, gx, gy, 1, &pc, sizeof pc);
@@ -392,14 +503,11 @@ class Builder {
       PlanDispatch* d = gdn(".gdn.fin", 2, desc_fin, cdiv(T() * 32, fwg / 32) + cdiv(std::min<uint32_t>(T(), dims::gdn_conv_ring) * 2048, fwg), 1);
       d->rd("gdn.of").wr(o.q).wr(o.s).wr(o.d);
     }
-    {
-      St st = stage(L + ".gdn.out", "gdn_out", L);
-      gemm_resid(st, "pf_mm_ssm_out", mm_type_id(tensor(il, "ssm_out.weight").src->type), 2048, 4096, wo, o, R, "hc.lo");
-    }
+    mix_out(L, ".gdn.out", "gdn_out", "pf_mm_ssm_out", il, "ssm_out.weight", o, R);
   }
 
   void attn_layer(const std::string& L, int il, int ai, const std::string& R, const Hc& h) {
-    const std::string wq = weight(il, "attn_q.weight"), wk = weight(il, "attn_k.weight"), wv = weight(il, "attn_v.weight"), wo = weight(il, "attn_output.weight"),
+    const std::string wq = weight(il, "attn_q.weight"), wk = weight(il, "attn_k.weight"), wv = weight(il, "attn_v.weight"),
                       wqn = weight(il, "attn_q_norm.weight"), wkn = weight(il, "attn_k_norm.weight"), wiq = weight(il, "indexer.q_proj.weight"),
                       wik = weight(il, "indexer.k_proj.weight"), wiqn = weight(il, "indexer.q_norm.weight"), wikn = weight(il, "indexer.k_norm.weight");
     pt("qraw", 8192 * 4);
@@ -410,16 +518,19 @@ class Builder {
     pt("qn", 16 * 256 * 2);
     pt("iqh", 2 * 4 * 128 * 2);
     A32 o = act32("attn.o", 4096);
+    const int ty = mm_type_id(tensor(il, "attn_q.weight").src->type);
+    if (pre_on(ty, false)) pack_a(L + ".attn.proj.pack", L, 2048, h.xa);
     {
       St st = stage(L + ".attn.proj", "attn_proj", L);
-      const int ty = mm_type_id(tensor(il, "attn_q.weight").src->type);
-      gemm_plain(st, "pf_mm_attn_q", ty, big_cfg(ty), 8192, 2048, wq, 0, h.xa, "qraw", 8192, knob("BIGORDER", 0));
+      if (pre_on(ty, false)) gemm_pre(st, "pf_mm_attn_q", ty, 8192, 2048, "qraw", "", "");
+      else gemm_plain(st, "pf_mm_attn_q", ty, big_cfg(ty), 8192, 2048, wq, 0, h.xa, "qraw", 8192, knob("BIGORDER", 0));
       fgemm(st, "pf_mm_f_kvi", static_cast<int>(knob("FKVI", 2)), 2048, h.x, {FM{wk, 0, 512, 0, "kraw"}, FM{wv, 0, 512, 0, "vraw"}, FM{wiq, 0, 512, 0, "iqraw"}, FM{wik, 0, 128, 0, "ikraw"}});
     }
     const std::string kc = strf("st.kv_k.%d", ai), vc = strf("st.kv_v.%d", ai);
     const uint64_t ik_off = uint64_t(ai) * dims::idx_ring * dims::idx_dim * 2, pool_off = uint64_t(ai) * nblocks_ * dims::idx_dim * 2;
     {
       St st = stage(L + ".attn.kv", "attn_kv", L);
+      pack_out(st, il, "attn_output.weight");
       PcKv pc{};
       pc.pos0 = pos0_; pc.T = T();
       PlanDispatch& d = add(st, "pf_kv", pd("pf_kv", {}, 32), T(), 1, 1, &pc, sizeof pc);
@@ -494,10 +605,7 @@ class Builder {
     };
     if (dense_rows) attn(".attn.dense", false);
     if (sparse_rows) attn(".attn.sparse", true);
-    {
-      St st = stage(L + ".attn.out", "attn_out", L);
-      gemm_resid(st, "pf_mm_attn_out", mm_type_id(tensor(il, "attn_output.weight").src->type), 2048, 4096, wo, o, R, "hc.lo");
-    }
+    mix_out(L, ".attn.out", "attn_out", "pf_mm_attn_out", il, "attn_output.weight", o, R);
   }
 
   // ---- feed-forward ------------------------------------------------------------------------------------------------------------------------
@@ -597,7 +705,13 @@ class Builder {
       d.rd(wde).rd("moe.items").rd("moe.ctrl").rd("moe.pair").rd("moe.hq").rd("moe.hd").rd("moe.hs").wr("moe.out");
       gemm_plain(st, "pf_mm_shared_down", 0, static_cast<int>(knob("SHDOWN", 300)), 2048, 512, wsdown, 0, sh, "sh.out", 2048, 1);
     }
-    {
+    if (fold_ffn(il)) {
+      St st = stage(L + ".ffn.write", "hc_wn_ffn", L);
+      PcWn pc{};
+      PlanDispatch& d = hc_wn(st, R, weight(il + 1, "hc_attn_norm.weight"), pc);
+      d.addr(offsetof(PcWn, pair), "moe.out").addr(offsetof(PcWn, sel_w), "moe.sel_w").addr(offsetof(PcWn, shared_out), "sh.out").addr(offsetof(PcWn, sgate), "moe.sg");
+      d.rd("moe.out").rd("moe.sel_w").rd("sh.out").rd("moe.sg");
+    } else {
       St st = stage(L + ".ffn.write", "moe_combine", L);
       PcComb pc{};
       pc.T = T(); pc.lo_stride = 260;
@@ -730,6 +844,8 @@ class Builder {
   ChunkSpec ch_;
   std::unique_ptr<PrefillPlan> out_;
   uint32_t cap_ = 0, T_ = 0, pos0_ = 0, nblocks_ = 0;
+  bool norm_done_ = false;                 // the stage before wrote hc.rinv and hc.xn for the next hyper-connection read (pf_hc_wn)
+  std::function<void(St&)> side_;          // dispatch to put beside the next hc_down (decode of the weights of the block's big projection)
 };
 
 std::unique_ptr<PrefillPlan> Builder::build() {
@@ -762,6 +878,11 @@ std::unique_ptr<PrefillPlan> Builder::build() {
     if (il == 1) {
       ple(L, "R", "R2");
       R = "R2";
+    }
+    {
+      const char* role = is_gdn ? "attn_qkv_gate.weight" : "attn_q.weight";
+      const int ty = mm_type_id(tensor(il, role).src->type);
+      if (pre_on(ty, false)) side_ = [this, il, role, ty, is_gdn](St& st) { pack_w(st, ty, is_gdn ? 12288 : 8192, 2048, weight(il, role)); };
     }
     Hc ha = hc_read(L, il, "attn", R);
     if (is_gdn) gdn_layer(L, il, gdn_idx++, R, ha);

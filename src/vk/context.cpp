@@ -221,6 +221,7 @@ void Context::check_and_create_device(const Options& opts) {
   };
   const bool ext_budget = has_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
   const bool ext_coop = opts.cooperative_matrix && has_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+  const bool ext_calib = env_flag("RUE_CALIB_TS") && has_ext(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);   // measuring only
 
   VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
   VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -318,6 +319,7 @@ void Context::check_and_create_device(const Options& opts) {
   std::vector<const char*> dev_exts;
   if (ext_budget) dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
   if (ecm.cooperativeMatrix) dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+  if (ext_calib) dev_exts.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
 
   float prio = 1.0f;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -332,6 +334,7 @@ void Context::check_and_create_device(const Options& opts) {
   dci.ppEnabledExtensionNames = dev_exts.data();
   RUE_VK(vkCreateDevice(phys_, &dci, nullptr, &dev_));
   vkGetDeviceQueue(dev_, qfi, 0, &queue_);
+  if (ext_calib) fn_calibrated_ = reinterpret_cast<void*>(vkGetDeviceProcAddr(dev_, "vkGetCalibratedTimestampsEXT"));
 
   // ---- fill DeviceInfo ----
   info_.name = pr.deviceName;
@@ -412,6 +415,29 @@ void Context::check_and_create_device(const Options& opts) {
   RUE_VK(vkCreateFence(dev_, &fi, nullptr, &oneshot_fence_));
 
   query_memory();
+}
+
+bool Context::calibrated_now(double* host_s, double* dev_us, double* deviation_us, int tries) const {
+  auto fn = reinterpret_cast<PFN_vkGetCalibratedTimestampsEXT>(fn_calibrated_);
+  if (!fn) return false;
+  VkCalibratedTimestampInfoEXT inf[2] = {{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, nullptr, VK_TIME_DOMAIN_DEVICE_EXT},
+                                         {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, nullptr, VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT}};
+  uint64_t best_dev = 0, best_host = 0, best_dev_ns = UINT64_MAX;
+  for (int i = 0; i < tries; ++i) {
+    uint64_t ts[2] = {0, 0}, dv = 0;
+    if (fn(dev_, 2, inf, ts, &dv) != VK_SUCCESS) return false;
+    if (dv < best_dev_ns) {
+      best_dev_ns = dv;
+      best_dev = ts[0];
+      best_host = ts[1];
+    }
+  }
+  const uint32_t bits = info_.timestamp_valid_bits;
+  const uint64_t x = bits < 64 ? (best_dev & ((1ull << bits) - 1)) : best_dev;
+  *dev_us = static_cast<double>(x) * info_.timestamp_period_ns / 1000.0;
+  *host_s = static_cast<double>(best_host) * 1e-9;
+  if (deviation_us) *deviation_us = static_cast<double>(best_dev_ns) / 1000.0;
+  return true;
 }
 
 void Context::query_memory() {

@@ -1,0 +1,130 @@
+#version 460
+// pf_mb_packw.comp: quantised weight rows -> the weight operand of pf_mb (layout: header of pf_mb.comp): int8 fragments and float scales, decoded exactly as pf_mm.comp's b_store does.
+// Blocks per (16 rows, 32 k): 576 bytes (Q8_0, IQ4_XS: dw), 640 bytes (Q4_K, Q5_K: dw, mw; Q6_K: dw of the two 16-k halves).
+// Grid: x = ceil(M / 16) row tiles, y = K / (128 STEPS). Workgroup: lane = (row 0..15, half h of a 64-k step, step parity c); rows behind M repeat the last row.
+// rue:variant pf_mb_packw_t0 PF_TYPE=0
+// rue:variant pf_mb_packw_t1 PF_TYPE=1
+// rue:variant pf_mb_packw_t2 PF_TYPE=2
+// rue:variant pf_mb_packw_t3 PF_TYPE=3
+// rue:variant pf_mb_packw_t4 PF_TYPE=4
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+#ifndef PF_TYPE
+#define PF_TYPE 0
+#endif
+#if PF_TYPE == 4
+#define IQ_T 1
+#define IQ_TBL_LDS
+#include "dec_iq.glsl"
+#else
+const uint DK_LAYOUT = 0u;
+#include "dec_k.glsl"
+#endif
+layout(local_size_x = 64) in;
+const uint STEPS = 4u;      // pairs of 64-k steps per workgroup (512 k)
+layout(push_constant, std430) uniform PC {
+    uint64_t w;             // weights as the decode kernels keep them (GGUF layout; Q6_K / IQ4_XS: lane-plane layout)
+    uint64_t o;             // packed [ceil(M/16)][K/32] blocks
+    uint M, K, row_bytes, pad0;
+} pc;
+const uint BBLK = (PF_TYPE == 0 || PF_TYPE == 4) ? 576u : 640u;
+
+uint64_t tile_out;
+uint row;
+void put_q(uint g, uint frag, uvec4 v) { RwV4(tile_out + uint64_t(g * BBLK + frag * 256u + row * 16u)).v[0] = v; }
+void put_f(uint g, uint slot, float v) { RwF32(tile_out + uint64_t(g * BBLK + 512u + (BBLK == 576u ? row * 4u : row * 8u) + slot * 4u)).v[0] = v; }
+
+uint q6s(uint x) {   // four bytes 0..63 -> q - 32 as int8
+    uint t = x ^ 0x20202020u, m = t & 0x20202020u;
+    return (t & 0x1F1F1F1Fu) | m | (m << 1) | (m << 2);
+}
+
+void unpack_half(uint64_t rp, uint ks, uint h) {     // half h (32 k, or 16 k of both 32-k blocks for the K-quants with interleaved nibbles) of the 64-k step ks
+    const uint g0 = ks * 2u;
+#if PF_TYPE == 0
+    RoU32 p = RoU32(rp + uint64_t(ks * 68u + h * 32u));
+    uint w[9], v[8];
+    [[unroll]] for (uint j = 0u; j < 9u; j++) w[j] = p.v[j];
+    float d;
+    if (h == 0u) {
+        d = unpackHalf2x16(w[0]).x;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = (w[j] >> 16) | (w[j + 1u] << 16);
+    } else {
+        d = unpackHalf2x16(w[0] >> 16).x;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = w[j + 1u];
+    }
+    put_q(g0 + h, 0u, uvec4(v[0], v[1], v[2], v[3]));
+    put_q(g0 + h, 1u, uvec4(v[4], v[5], v[6], v[7]));
+    put_f(g0 + h, 0u, d);
+#elif PF_TYPE == 1 || PF_TYPE == 2
+    const uint SB_BYTES = PF_TYPE == 1 ? 144u : 176u, QS_OFF = PF_TYPE == 1 ? 16u : 48u, g = ks & 3u;
+    const uint64_t blk = rp + uint64_t((ks >> 2) * SB_BYTES);
+    const uvec4 q = RoV4(blk + uint64_t(QS_OFF + g * 32u + h * 16u)).v[0], m = RoV4(blk).v[0];
+    uvec4 lo, hi, qh = uvec4(0u);
+    if (PF_TYPE == 2) qh = RoV4(blk + uint64_t(16u + h * 16u)).v[0];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        lo[j] = q[j] & DK_M4;
+        hi[j] = (q[j] >> 4) & DK_M4;
+        if (PF_TYPE == 2) {
+            lo[j] |= ((qh[j] >> (2u * g)) & DK_M1) << 4;
+            hi[j] |= ((qh[j] >> (2u * g + 1u)) & DK_M1) << 4;
+        }
+    }
+    put_q(g0, h, lo);
+    put_q(g0 + 1u, h, hi);
+    int sc0, sc1, m0, m1;
+    dk_scmin(m.yzw, g, sc0, sc1, m0, m1);
+    const vec2 dm = unpackHalf2x16(m.x);
+    put_f(g0 + h, 0u, dm.x * float(h == 0u ? sc0 : sc1));
+    put_f(g0 + h, 1u, dm.y * float(h == 0u ? m0 : m1));
+#elif PF_TYPE == 3
+    const uint u = ks >> 1, ul = u & 15u, c = ks & 1u, g = 2u * c + h;
+    const uint64_t sec = rp + uint64_t((u >> 4) * 1680u);
+    const uvec4 qla = RoV4(sec + uint64_t((2u * h) * 256u + ul * 16u)).v[0], qlb = RoV4(sec + uint64_t((2u * h + 1u) * 256u + ul * 16u)).v[0];
+    const uvec4 qh0 = RoV4(sec + uint64_t(1024u + ul * 16u)).v[0], qh1 = RoV4(sec + uint64_t(1280u + ul * 16u)).v[0];
+    const uvec2 sc = RoU32x2(sec + uint64_t(1536u + ul * 8u)).v[0];
+    const float d = unpackHalf2x16(uint(RoU16(sec + uint64_t(1664u + (ul >> 1) * 2u)).v[0])).x;
+    uvec4 v0, v1;
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        v0[j] = q6s((c == 0u ? (qla[j] & DK_M4) : ((qla[j] >> 4) & DK_M4)) | (((qh0[j] >> (2u * g)) & DK_M2) << 4));
+        v1[j] = q6s((c == 0u ? (qlb[j] & DK_M4) : ((qlb[j] >> 4) & DK_M4)) | (((qh1[j] >> (2u * g)) & DK_M2) << 4));
+    }
+    put_q(g0 + h, 0u, v0);
+    put_q(g0 + h, 1u, v1);
+    const uint i = 2u * g, wsc = (i < 4u ? sc.x : sc.y) >> ((i & 3u) * 8u);
+    put_f(g0 + h, 0u, d * float(bitfieldExtract(int(wsc), 0, 8)));
+    put_f(g0 + h, 1u, d * float(bitfieldExtract(int(wsc >> 8), 0, 8)));
+#else
+    const uint sbi = ks * 2u + h;
+    const IqRaw r = iq_load(rp + uint64_t((sbi >> 5) * 544u), sbi & 31u);
+    uint lo[4], hi[4];
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
+        const uint w = r.q[k];
+        const uint X = iq_t32(w & 255u) | (iq_t32((w >> 8) & 255u) << 8), Y = iq_t32((w >> 16) & 255u) | (iq_t32(w >> 24) << 8);
+        lo[k] = (X & 0xFFFFu) | (Y << 16);
+        hi[k] = (X >> 16) | (Y & 0xFFFF0000u);
+    }
+    put_q(g0 + h, 0u, uvec4(lo[0], lo[1], lo[2], lo[3]));
+    put_q(g0 + h, 1u, uvec4(hi[0], hi[1], hi[2], hi[3]));
+    const uint s = sbi & 7u, ls = ((r.m.z >> (4u * (s & 1u))) & 15u) | (((r.m.y >> (2u * s)) & 3u) << 4);
+    put_f(g0 + h, 0u, iq_dscale(r) * float(int(ls) - 32));
+#endif
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationIndex, h = lane & 1u, c = (lane >> 1) & 1u;
+#if PF_TYPE == 4
+    iq_tbl_init(lane, 64u);
+    barrier();
+#endif
+    row = lane >> 2;
+    const uint tile = gl_WorkGroupID.x;
+    const uint64_t rp = pc.w + uint64_t(min(tile * 16u + row, pc.M - 1u)) * uint64_t(pc.row_bytes);
+    tile_out = pc.o + uint64_t(tile) * uint64_t((pc.K >> 5) * BBLK);
+    const uint nsteps = pc.K >> 6, ks0 = gl_WorkGroupID.y * STEPS * 2u;
+    [[unroll]] for (uint j = 0u; j < STEPS; j++) {
+        const uint ks = ks0 + j * 2u + c;
+        if (ks < nsteps) unpack_half(rp, ks, h);
+    }
+}

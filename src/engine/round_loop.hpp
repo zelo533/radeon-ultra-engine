@@ -15,6 +15,7 @@
 // `fixed_k` (test hook): bypass the policy, verify up to fixed_k drafts of the first drafter that offers any (the cut still obeys the rules above).
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <span>
 #include <vector>
@@ -26,11 +27,23 @@ namespace rue::engine {
 
 struct RoundOptions {
   std::string draft = "none";   // none | mtp | dflash2 | copy | auto (which drafters the policy may use); "all" = every drafter present, forced (tests and measurements)
-  // Which MODEL drafter (MTP chain or DFlash2 block) proposes in a round. "" = by mode: mtp -> MTP, dflash2 -> DFlash2, auto / all -> MTP inside the reasoning block (thinking text: its acceptance
-  // is what limits, the MTP chain costs 0.5 ms against 0.85) and DFlash2 in the answer (code: 5.9 tokens per round against 3.9), whichever of the two exists. Overrides (tests, measurements, env RUE_DRAFT_RULE):
-  // "mtp" | "dflash2" force one; "alternate" = DFlash2 in even rounds, MTP in odd ones (exercises both in one run); "adaptive" = the policy's own rate-based choice with exploration (Policy::next_drafter).
+  // Which MODEL drafter (MTP chain or DFlash2 block) proposes in a round. "" = by mode: mtp -> MTP, dflash2 -> DFlash2, auto / all -> by regime: MTP inside the reasoning block (thinking text: its acceptance
+  // is what limits, the MTP chain costs 0.5 ms against 0.85), and in an answer DFlash2 or MTP by the text (AnswerSwitch in round_loop.cpp: DFlash2 while it earns its round, 4 to 6 tokens per round on code and
+  // edits; MTP on prose, about 2), whichever of the two exists. Overrides (tests, measurements, env RUE_DRAFT_RULE): "mtp" | "dflash2" force one; "alternate" = DFlash2 in even rounds, MTP in odd ones
+  // (exercises both in one run); "adaptive" = the policy's own rate-based choice with exploration (Policy::next_drafter); "regime-old" = the earlier default: MTP in every request that samples.
   std::string model_rule;
-  bool lambda_rule = true;      // the policy's cut maximises E - lambda ms (PolicyConfig::lambda_rule); env RUE_POLICY_LAMBDA=0 selects the plain ratio E / ms per round
+  bool lambda_rule = true;      // the policy's cut of MTP offers maximises E - lambda ms (PolicyConfig::lambda_rule); false selects the plain ratio E / ms per round (env RUE_POLICY_LAMBDA=0 sets both rules)
+  bool lambda_rule_dflash2 = false;   // the same for DFlash2 offers: the plain ratio is the default (replay on 33 texts and the card: +1.5 to +4 %); env RUE_POLICY_LAMBDA=1 selects E - lambda ms
+  // A model drafter that the rule does not use in this request is not told about the committed rows: rule "dflash2" or "mtp" with both resident, or the default rule in a request that starts in
+  // the answer (reasoning off: the draft block stays idle until the model opens a reasoning block). That saves its commit (142 us of an 8.6 ms round on code: 1.2 to 1.4 % of the speed) but leaves holes in its cache;
+  // the round loop records where (idle_hole_from) and the session reads those rows again instead of reusing them. Off by default (env RUE_DRAFT_SKIP_IDLE_COMMIT=1).
+  bool skip_idle_commit = false;
+  // Measurement: DFlash2 is not told about the rows of the reasoning block (its ring then holds stale cells when the answer starts): what its commit costs inside the block, and what the answer pays for it.
+  bool skip_d2_in_think = false;
+  // The default rule gives an answer to DFlash2 or MTP by the text (AnswerSwitch in round_loop.cpp): `answer_lo` / `answer_hi` = tokens per round of DFlash2 below / above which the answer goes to MTP /
+  // comes back, `answer_alpha` the weight of a round in the average. answer_switch off: every answer to DFlash2.
+  bool answer_switch = true;
+  double answer_lo = 2.4, answer_hi = 3.0, answer_alpha = 0.05;
   double d2_cut = 0.0;          // > 0: a DFlash2 offer ends before its first proposal with a confidence below this (an experiment: the policy's own cut by cost and calibrated acceptance is the default)
   int mtp_depth = 0;            // chain depth asked of the MTP drafter; 0 = by regime (thinking 3, answer 4)
   int fixed_k = 0;              // > 0: bypass the policy (tests, acceptance measurements)
@@ -98,9 +111,16 @@ class RoundLoop {
                           const std::function<bool(std::span<const int32_t>)>& on_tokens);
 
   // Tells every drafter about rows the model processed outside a round (plain steps of the engine).
-  void commit_rows(uint32_t p0, std::span<const uint32_t> tokens, const RowFeatures& f);
+  void commit_rows(uint32_t p0, std::span<const uint32_t> tokens, const RowFeatures& f, bool lazy = false);
   void commit_rows(uint32_t p0, std::span<const uint32_t> tokens) { commit_rows(p0, tokens, verifier_.features()); }
+  // Every drafter has finished what it kept back (round.hpp: Drafter::settle).
+  void settle();
   void truncate(uint32_t pos);
+  // First position whose rows a drafter did not get (skip_idle_commit) and that is still part of the live sequence; UINT32_MAX = none. The session must not reuse the live sequence past it: the
+  // drafter's cache holds stale cells there, so the rows are read again (a cut at or below it, truncate(), forgets the holes).
+  uint32_t idle_hole_from() const { return idle_hole_from_; }
+  // Measurement hook: env RUE_ROUND_OVERRIDE = a file of `key value` lines (rule, lambda, lambda_dflash2, skip_idle_commit, skip_d2_in_think, mtp_depth, answer_switch, answer_lo, answer_hi, answer_alpha) that replaces those options for every request that starts after the
+  // file changed; it lets one server measure two settings alternately.
   Verifier& verifier() { return verifier_; }
   void set_drafter(int kind, Drafter* d) { drafters_[kind] = d; }   // tests: replace a slot (kMtp, kDflash2, kCopy)
 
@@ -122,6 +142,8 @@ class RoundLoop {
   Hooks hooks_;
   RoundStats stats_;
   int last_drafted_ = 0, last_accepted_ = 0;
+  uint32_t idle_hole_from_ = UINT32_MAX;
+  bool skip_commit_[draft::kNumDrafters] = {false, false, false};   // drafters commit_rows leaves alone for the current request (RoundOptions::skip_idle_commit)
 };
 
 // The round loop of a GPU engine made with a drafter (EngineOptions::draft != none), for tools: statistics and options. nullptr when the engine does not draft.

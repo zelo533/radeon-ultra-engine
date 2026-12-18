@@ -22,17 +22,20 @@
 //   once unless it is the first occurrence of its expert in canonical order (column-major, slot-minor); the others compute the
 //   dot products of every column that selected the expert and write hid[c'][s'] for each. The numbers of column c never depend on
 //   COLS or on the other columns (same instruction sequence per column; subgroupAdd over the same lanes).
+// * Windows in production: PLAN = 1: the routing is read from the plan of include/moe_plan.glsl (one entry per DISTINCT expert, so the first rows of workgroups of the grid work and the rest exit
+//   at once); the search for the first occurrence described above runs only without a plan.
 // * Float arithmetic (canonical): per sub-block acc = fma(float(isum), dscale * act_d, acc), tile 0 then tile 1, then
 //   subgroupAdd over the 32 lanes; h = (g / (1 + exp(-g))) * u; act32_block() of dec 32 rows (act32.glsl).
 // * DBG = 1 additionally writes every integer sum (dbg_i) and the float gate/up sums (dbg_f) for the exact tests.
 // Variants: shader name moe_gu_t<type id>_tbl<0 | 1>: type of BOTH tensors (IQ3_S 0, IQ4_XS 1, IQ3_XXS 2, IQ2_S 3, IQ2_XS 4,
-// IQ2_XXS 5, IQ1_M 6) and the codebook placement (constant data / shared memory).
+// IQ2_XXS 5, IQ1_M 6) and the codebook placement (constant data / shared memory; tbl6: shared memory, signs of 8 weights at a time, DEC1 only).
 // rue:variant moe_gu_t0_tbl0 IQ_T=0 
 // rue:variant moe_gu_t0_tbl1 IQ_T=0 IQ_TBL_LDS=1
 // rue:variant moe_gu_t0_tbl2 IQ_T=0 IQ_TBL_NONE=1
 // rue:variant moe_gu_t0_tbl3 IQ_T=0 IQ_SIGN_TBL=1
 // rue:variant moe_gu_t0_tbl4 IQ_T=0 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
 // rue:variant moe_gu_t0_tbl5 IQ_T=0 IQ_NODEC=1
+// rue:variant moe_gu_t0_tbl6 IQ_T=0 IQ_TBL_LDS=1 IQ_SIGN8=1
 // rue:variant moe_gu_t1_tbl0 IQ_T=1 
 // rue:variant moe_gu_t1_tbl1 IQ_T=1 IQ_TBL_LDS=1
 // rue:variant moe_gu_t1_tbl2 IQ_T=1 IQ_TBL_NONE=1
@@ -45,24 +48,28 @@
 // rue:variant moe_gu_t2_tbl3 IQ_T=2 IQ_SIGN_TBL=1
 // rue:variant moe_gu_t2_tbl4 IQ_T=2 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
 // rue:variant moe_gu_t2_tbl5 IQ_T=2 IQ_NODEC=1
+// rue:variant moe_gu_t2_tbl6 IQ_T=2 IQ_TBL_LDS=1 IQ_SIGN8=1
 // rue:variant moe_gu_t3_tbl0 IQ_T=3 
 // rue:variant moe_gu_t3_tbl1 IQ_T=3 IQ_TBL_LDS=1
 // rue:variant moe_gu_t3_tbl2 IQ_T=3 IQ_TBL_NONE=1
 // rue:variant moe_gu_t3_tbl3 IQ_T=3 IQ_SIGN_TBL=1
 // rue:variant moe_gu_t3_tbl4 IQ_T=3 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
 // rue:variant moe_gu_t3_tbl5 IQ_T=3 IQ_NODEC=1
+// rue:variant moe_gu_t3_tbl6 IQ_T=3 IQ_TBL_LDS=1 IQ_SIGN8=1
 // rue:variant moe_gu_t4_tbl0 IQ_T=4 
 // rue:variant moe_gu_t4_tbl1 IQ_T=4 IQ_TBL_LDS=1
 // rue:variant moe_gu_t4_tbl2 IQ_T=4 IQ_TBL_NONE=1
 // rue:variant moe_gu_t4_tbl3 IQ_T=4 IQ_SIGN_TBL=1
 // rue:variant moe_gu_t4_tbl4 IQ_T=4 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
 // rue:variant moe_gu_t4_tbl5 IQ_T=4 IQ_NODEC=1
+// rue:variant moe_gu_t4_tbl6 IQ_T=4 IQ_TBL_LDS=1 IQ_SIGN8=1
 // rue:variant moe_gu_t5_tbl0 IQ_T=5 
 // rue:variant moe_gu_t5_tbl1 IQ_T=5 IQ_TBL_LDS=1
 // rue:variant moe_gu_t5_tbl2 IQ_T=5 IQ_TBL_NONE=1
 // rue:variant moe_gu_t5_tbl3 IQ_T=5 IQ_SIGN_TBL=1
 // rue:variant moe_gu_t5_tbl4 IQ_T=5 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
 // rue:variant moe_gu_t5_tbl5 IQ_T=5 IQ_NODEC=1
+// rue:variant moe_gu_t5_tbl6 IQ_T=5 IQ_TBL_LDS=1 IQ_SIGN8=1
 // rue:variant moe_gu_t6_tbl0 IQ_T=6 
 // rue:variant moe_gu_t6_tbl1 IQ_T=6 IQ_TBL_LDS=1
 // rue:variant moe_gu_t6_tbl2 IQ_T=6 IQ_TBL_NONE=1
@@ -88,6 +95,9 @@ layout(constant_id = 5) const uint SYNC = 0;     // 1: the stage has no barrier 
 layout(constant_id = 6) const uint DEC1 = 0;     // COLS > 1: decode every tile ONCE and dot it with every column that selected the expert (exact: the integer sums do not depend on the order; dec_iq.glsl iq_decode / iq_dotdec)
 layout(constant_id = 4) const uint ACTL = 0;     // COLS > 1, PIPE = 1: the act32 of all columns is staged in shared memory once per workgroup instead of being loaded again for every hidden row
 layout(constant_id = 7) const uint LATE_TBL = 0; // COLS > 1: the codebook is copied to shared memory only by the workgroups that decode (after the plan), behind the first weight loads
+layout(constant_id = 8) const uint PRO = 0;      // COLS == 1, 128 threads, shared-memory codebook: the codebook words are requested at the very start (into registers) and stored behind the first weight loads, so they arrive in the round trip of the logits and of the weights instead of one of their own
+layout(constant_id = 15) const uint KO = 0;      // PROFILING ONLY (wrong results; COLS > 1, PIPE = 1): knock-outs that show where the per-column time goes. 1: the act32 blocks of all columns are loaded once per wave before the row loop (not per row), 2: no float step (the integer sums are only added), 4: no act32 pack of the hidden values, 8: the hidden values are summed in registers and stored once (not per row), 16: no SwiGLU (g * u)
+layout(constant_id = 9) const uint PLAN = 0;     // COLS > 1: the routing was computed once per layer (include/moe_plan.glsl, pc.ctr = the plan): this workgroup reads the entry of its rank instead of repeating the top-8 of every column; ids / wts are not written here
 layout(constant_id = 3) const uint PIPE = 0;     // 1: software-pipelined loop over the wave's hidden rows (fewer registers, more waves resident)
 layout(push_constant, std430) uniform PC {
     uint64_t gate, up;       // LTL arrays of the gate / up tensors (expert e at e * stride)
@@ -115,7 +125,8 @@ void main() {
     const uint y = gl_WorkGroupID.y;
     const uint c0 = y >> 3, s0 = y & 7u;
     if (COLS > NW) return;   // one wave per column in the plan and in the act32 epilogue: needs WG/32 >= COLS (uniform; the registration never builds such a pipeline)
-    if (COLS == 1u || LATE_TBL == 0u) {
+    if (PRO != 0u && COLS == 1u) iq_tbl_fetch(gl_LocalInvocationID.x);
+    if (COLS == 1u ? PRO == 0u : LATE_TBL == 0u) {
         iq_tbl_init(gl_LocalInvocationID.x, gl_WorkGroupSize.x);
 #ifdef IQ_TBL_LDS
         barrier();
@@ -154,6 +165,18 @@ void main() {
         }
         matchc[0] = true;
         slotc[0] = s0;
+    } else if (PLAN != 0u) {
+        // the plan (include/moe_plan.glsl): entry y: the expert of rank y (canonical order: column-major, slot-minor, first occurrence) or 0xFFFFFFFF when the window has no more than y distinct
+        // experts; nibble c of the next two words = 1 + the slot column c selected this expert in (0: not selected)
+        RoU32 pe = RUE_PTR(RoU32, pc.ctr, y * 16u);
+        e0 = pe.v[0];
+        if (e0 == 0xFFFFFFFFu) return;                       // uniform over the workgroup
+        const uvec2 nb = uvec2(pe.v[1], pe.v[2]);
+        [[unroll]] for (uint c = 0u; c < COLS; c++) {
+            const uint nib = (nb[c >> 3] >> (4u * (c & 7u))) & 15u;
+            slotc[c] = nib == 0u ? 8u : nib - 1u;
+            matchc[c] = nib != 0u;
+        }
     } else {
         if (SYNC >= 2u) {
             if (wave == 0u) moe_wait_logits(uint64_t(pc.logits), COLS, pc.ctr);
@@ -182,8 +205,8 @@ void main() {
             memoryBarrierBuffer();
             if (lane == 0u) atomicAdd(RwU32(pc.ctr).v[0], 1u);
         }
-        if (SYNC == 0u && x == 0u && y == 0u && wave == 0u) {
-            // the window plan for moe_down: the distinct experts in canonical order (pair index c * 8 + s), each with the masks of the pairs that selected it
+        if (SYNC == 0u && COLS <= 8u && x == 0u && y == 0u && wave == 0u) {
+            // the window plan for moe_down (windows of up to 8 columns; the plan has room for 64 (column, slot) pairs, and the production moe_down form does not read it): the distinct experts in canonical order (pair index c * 8 + s), each with the masks of the pairs that selected it
             const uint NP = 8u * COLS;
             const uint ea = lane < NP ? pl_ids[lane] : 0xFFFFFFFFu;
             const uint eb = lane + 32u < NP ? pl_ids[lane + 32u] : 0xFFFFFFFFu;
@@ -235,7 +258,8 @@ void main() {
                 ru[t * HPW + h] = iq_load(ub + uint64_t(off), lane);
             }
 #ifdef IQ_TBL_LDS
-        if (COLS > 1u && LATE_TBL != 0u) barrier();
+        if (PRO != 0u && COLS == 1u) iq_tbl_put(gl_LocalInvocationID.x);
+        if ((COLS > 1u && LATE_TBL != 0u) || (PRO != 0u && COLS == 1u)) barrier();
 #endif
         float accg[COLS * HPW], accu[COLS * HPW];
         [[unroll]] for (uint i = 0u; i < COLS * HPW; i++) { accg[i] = 0.0; accu[i] = 0.0; }
@@ -295,7 +319,8 @@ void main() {
             cu1 = iq_load(ub + uint64_t((hrow * 2u + 1u) * IQ_TILE_BYTES), lane);
         }
 #ifdef IQ_TBL_LDS
-        if (COLS > 1u && LATE_TBL != 0u) barrier();
+        if (PRO != 0u && COLS == 1u) iq_tbl_put(gl_LocalInvocationID.x);   // the first row's weight loads above are in flight
+        if ((COLS > 1u && LATE_TBL != 0u) || (PRO != 0u && COLS == 1u)) barrier();
 #endif
         if (ACTL != 0u && COLS > 1u) {   // the act32 of the columns (ACTL 1: all, 2: only those that selected this workgroup's expert) in shared memory, issued behind the weight loads above
             [[unroll]] for (uint c = 0u; c < COLS; c++) {
@@ -308,6 +333,16 @@ void main() {
                 }
             }
             barrier();
+        }
+        uvec4 ko_q0[COLS * 2], ko_q1[COLS * 2];   // KO 1
+        float ko_dv[COLS * 2], ko_hsum[COLS];
+        [[unroll]] for (uint c = 0u; c < COLS; c++) ko_hsum[c] = 0.0;
+        if ((KO & 1u) != 0u) {
+            [[unroll]] for (uint c = 0u; c < COLS; c++)
+                [[unroll]] for (uint t = 0u; t < 2u; t++) {
+                    ivec2 sv;
+                    act32_load_block(pc.xq, pc.xd, pc.xs, 2048u, c, t * 32u + lane, ko_q0[c * 2u + t], ko_q1[c * 2u + t], ko_dv[c * 2u + t], sv);
+                }
         }
         [[dont_unroll]] for (uint h = 0u; h < HPW; h++) {
             const uint hrow = x * 32u + wave * HPW + h;
@@ -323,9 +358,12 @@ void main() {
             [[unroll]] for (uint t = 0u; t < 2u; t++) {
 #ifdef IQ_HAS_DEC
                 IqDec dg, du;
+                vec2 ig, iu;
                 if (DEC1 != 0u && COLS > 1u) {
                     dg = iq_decode(t == 0u ? cg0 : cg1, lane);
                     du = iq_decode(t == 0u ? cu0 : cu1, lane);
+                    ig = iq_decscale(dg);
+                    iu = iq_decscale(du);
                 }
 #endif
                 [[unroll]] for (uint c = 0u; c < COLS; c++) {
@@ -337,26 +375,37 @@ void main() {
                             q0 = act_q[c * 64u + t * 32u + lane];
                             q1 = act_q[COLS * 64u + c * 64u + t * 32u + lane];
                             dv = act_d[c * 64u + t * 32u + lane];
+                        } else if ((KO & 1u) != 0u) {
+                            q0 = ko_q0[c * 2u + t]; q1 = ko_q1[c * 2u + t]; dv = ko_dv[c * 2u + t];
                         } else {
                             act32_load_block(pc.xq, pc.xd, pc.xs, 2048u, c, t * 32u + lane, q0, q1, dv, sv);
                         }
                         IqRaw a = t == 0u ? cg0 : cg1;
                         IqRaw b = t == 0u ? cu0 : cu1;
-                        int sg, su;
+                        int sg = 0, su = 0;
+                        float fsg, fsu;
 #ifdef IQ_HAS_DEC
                         if (DEC1 != 0u && COLS > 1u) {
-                            sg = iq_dotdec(dg, q0, q1);
-                            su = iq_dotdec(du, q0, q1);
+                            if (DBG != 0u || (KO & 2u) != 0u) { sg = iq_dotdec(dg, q0, q1); su = iq_dotdec(du, q0, q1); }
+                            fsg = iq_dotdecf(dg, ig, q0, q1);
+                            fsu = iq_dotdecf(du, iu, q0, q1);
                         } else
 #endif
                         {
                             sg = iq_isum(a, lane, q0, q1);
                             su = iq_isum(b, lane, q0, q1);
+                            fsg = float(sg);
+                            fsu = float(su);
                         }
-                        precise float fg = iq_dscale(a) * dv;
-                        precise float fu = iq_dscale(b) * dv;
-                        accg[c] = fma(float(sg), fg, accg[c]);
-                        accu[c] = fma(float(su), fu, accu[c]);
+                        if ((KO & 2u) != 0u) {   // no float step: the integer sums are added in the accumulators' bits
+                            accg[c] = intBitsToFloat(floatBitsToInt(accg[c]) + sg);
+                            accu[c] = intBitsToFloat(floatBitsToInt(accu[c]) + su);
+                        } else {
+                            precise float fg = iq_dscale(a) * dv;
+                            precise float fu = iq_dscale(b) * dv;
+                            accg[c] = fma(fsg, fg, accg[c]);
+                            accu[c] = fma(fsu, fu, accu[c]);
+                        }
                         if (DBG != 0u) {
                             uint base = (((c * 8u + slotc[c]) * 2u) * 512u + hrow) * 64u + t * 32u + lane;
                             RUE_PTR(RwI32, pc.dbg_i, base * 4u).v[0] = sg;
@@ -369,8 +418,9 @@ void main() {
                 if (matchc[c]) {
                     float g = subgroupAdd(accg[c]);
                     float u = subgroupAdd(accu[c]);
-                    precise float hv = (g / (1.0 + exp(-g))) * u;
-                    if (lane == 0u) {
+                    precise float hv = (KO & 16u) != 0u ? g * u : (g / (1.0 + exp(-g))) * u;
+                    if ((KO & 8u) != 0u) ko_hsum[c] += hv;
+                    if (lane == 0u && (KO & 8u) == 0u) {
                         shv[c * 32u + wave * HPW + h] = hv;
                         if (DBG != 0u) {
                             uint o = ((c * 8u + slotc[c]) * 512u + hrow) * 2u;
@@ -382,6 +432,8 @@ void main() {
             }
             cg0 = ng0; cg1 = ng1; cu0 = nu0; cu1 = nu1;
         }
+        if ((KO & 8u) != 0u && lane == 0u)
+            [[unroll]] for (uint c = 0u; c < COLS; c++) shv[c * 32u + wave * HPW] = ko_hsum[c];
     }
     barrier();
 
@@ -390,7 +442,7 @@ void main() {
         uint sl = 8u;
         [[unroll]] for (uint c = 0u; c < COLS; c++)
             if (c == wave) sl = slotc[c];
-        if (sl < 8u) {
+        if (sl < 8u && (KO & 4u) == 0u) {
             Act32Out o = ACT32_BLOCK_FROM_SHARED(shv, wave);
             act32_store(o, pc.hq, pc.hd, pc.hs, (wave * 8u + sl) * 16u + x);
         }

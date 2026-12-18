@@ -101,6 +101,10 @@ class Context {
   VkQueue queue() const { return queue_; }
   uint32_t queue_family() const { return info_.queue_family; }
   const DeviceInfo& info() const { return info_; }
+  // Measuring only (env RUE_CALIB_TS=1 and VK_EXT_calibrated_timestamps present): one reading of the card's timestamp clock (microseconds, the unit of
+  // StepSubmitter::stamp_us) next to the host's CLOCK_MONOTONIC (seconds, now_s()), taken together; the pair with the smallest deviation of `tries` is returned.
+  // false when the extension is not enabled. *dev_us_out is in the same scale as stamp_us values.
+  bool calibrated_now(double* host_s, double* dev_us, double* deviation_us = nullptr, int tries = 8) const;
 
   // The one pipeline layout every pipeline shares: no descriptor sets, push constants [0, 256) for the compute stage.
   VkPipelineLayout pipeline_layout() const { return layout_; }
@@ -158,6 +162,7 @@ class Context {
   VkPipelineCache driver_cache_ = VK_NULL_HANDLE;
   VkCommandPool oneshot_pool_ = VK_NULL_HANDLE;
   VkFence oneshot_fence_ = VK_NULL_HANDLE;
+  void* fn_calibrated_ = nullptr;   // PFN_vkGetCalibratedTimestampsEXT (measuring only)
   DeviceInfo info_;
   VkPhysicalDeviceMemoryProperties mem_props_{};
   bool no_direct_map_ = false;

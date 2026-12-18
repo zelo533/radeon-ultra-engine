@@ -15,6 +15,7 @@
 
 #include "common/common.hpp"
 #include "kernels/kernel.hpp"
+#include "kernels/defs/mv_host.hpp"
 #include "kernels/support/act32.hpp"
 
 using namespace rue;
@@ -103,6 +104,7 @@ struct PcRow { uint64_t x, x1, dyn, base, res, gamma, hout, nout, oq, od, os; ui
 
 RUE_KERNEL(dfl_rowop) {
   k.doc = "drafter row glue: [conv(dyn) +] [residual] [rms norm * gamma] -> float rows and / or act32 (one workgroup per row)";
+  k.spec_axis("wg", 0, {256, 512, 1024}, 256);   // threads per row: 8, 4 or 2 values each
   k.spec_axis("conv", 1, {0, 1}, 1);
   k.spec_axis("side", 2, {0, 1}, 0);
   k.spec_axis("res", 3, {0, 1}, 0);
@@ -318,13 +320,8 @@ RUE_KERNEL(dfl_tappack) {
 namespace {
 struct PcAt { uint64_t qraw, kraw, vraw, qnw, knw, kring, vring, part, ctl; uint32_t qstride, kvstride, pad0, pad1; };
 }
-RUE_KERNEL(dfl_attn) {
-  k.doc = "drafter block attention partials: 64 queries per kv head over a ring chunk (window 2048) or the block's own 8 rows (causal)";
-  k.spec_axis("nsub", 1, {1, 2, 4}, 2);
-  k.subgroup_axis("wave", {32}, 32);
-  k.parity_shapes = {Params{{"pos", 0}}, Params{{"pos", 3}}, Params{{"pos", 100}}, Params{{"pos", 2047}}, Params{{"pos", 2048}}, Params{{"pos", 2051}}, Params{{"pos", 5000}}};
-  k.bench_shapes = {Params{{"pos", 400}}, Params{{"pos", 2048}}};
-  k.generate = [](const GenCtx& c) {
+namespace {
+Problem gen_attn(const GenCtx& c, double ts) {   // ts: tolerance scale (1 for the f32 kernel, more for the matrix-core one: queries and weights are rounded to f16)
     const int64_t pos = c.shape.get("pos");
     const uint32_t nsub = c.variant.u32("nsub"), kNrc = 64 / nsub, chunk = 32 * nsub;
     const bool adv = c.kind == "adversarial";
@@ -410,18 +407,37 @@ RUE_KERNEL(dfl_attn) {
             double m = *std::max_element(sc.begin(), sc.end()), l = 0;
             for (size_t j = 0; j < sc.size(); ++j) { const double e = std::exp(sc[j] - m); l += e; for (int i = 0; i < 128; ++i) o[i] += e * vtmp[j][i]; }
             // the m of the shader is the max over the same keys; tolerance: scores carry f32 rounding of a 128-term dot of size up to ~100
-            if (std::fabs(double(pp[128]) - m) > 3e-3 * (1 + std::fabs(m))) return strf("g %d chunk %u query %d: m = %.6g want %.6g", g, ch, qi, double(pp[128]), m);
-            if (std::fabs(double(pp[129]) - l) > 2e-3 * l + 1e-6) return strf("g %d chunk %u query %d: l = %.6g want %.6g", g, ch, qi, double(pp[129]), l);
+            if (std::fabs(double(pp[128]) - m) > 3e-3 * ts * (1 + std::fabs(m))) return strf("g %d chunk %u query %d: m = %.6g want %.6g", g, ch, qi, double(pp[128]), m);
+            if (std::fabs(double(pp[129]) - l) > 2e-3 * ts * l + 1e-6) return strf("g %d chunk %u query %d: l = %.6g want %.6g", g, ch, qi, double(pp[129]), l);
             double mo = 0;
             for (int i = 0; i < 128; ++i) mo = std::max(mo, std::fabs(o[i]));
             for (int i = 0; i < 128; ++i)
-              if (std::fabs(double(pp[i]) - o[i]) > 2e-3 * mo + 1e-5) return strf("g %d chunk %u query %d dim %d: o = %.6g want %.6g (max |o| %.3g)", g, ch, qi, i, double(pp[i]), o[i], mo);
+              if (std::fabs(double(pp[i]) - o[i]) > 2e-3 * ts * mo + 1e-5) return strf("g %d chunk %u query %d dim %d: o = %.6g want %.6g (max |o| %.3g)", g, ch, qi, i, double(pp[i]), o[i], mo);
           }
       return "";
     };
     p.note = strf("pos %lld", (long long)pos);
     return p;
-  };
+}
+}  // namespace
+
+RUE_KERNEL(dfl_attn) {
+  k.doc = "drafter block attention partials: 64 queries per kv head over a ring chunk (window 2048) or the block's own 8 rows (causal)";
+  k.spec_axis("nsub", 1, {1, 2, 4}, 2);
+  k.subgroup_axis("wave", {32}, 32);
+  k.parity_shapes = {Params{{"pos", 0}}, Params{{"pos", 3}}, Params{{"pos", 100}}, Params{{"pos", 2047}}, Params{{"pos", 2048}}, Params{{"pos", 2051}}, Params{{"pos", 5000}}};
+  k.bench_shapes = {Params{{"pos", 400}}, Params{{"pos", 2048}}};
+  k.generate = [](const GenCtx& c) { return gen_attn(c, 1.0); };
+}
+
+// dfl_attn_mm: the same on the matrix cores (queries and softmax weights rounded to f16): same problems and references, wider tolerances
+RUE_KERNEL(dfl_attn_mm) {
+  k.doc = "drafter block attention partials on the matrix cores (WMMA): as dfl_attn, queries and softmax weights rounded to f16: 4 x the tolerances (8 x on the extreme data)";
+  k.spec_axis("nsub", 1, {1, 2, 4}, 2);
+  k.subgroup_axis("wave", {32}, 32);
+  k.parity_shapes = {Params{{"pos", 0}}, Params{{"pos", 3}}, Params{{"pos", 100}}, Params{{"pos", 2047}}, Params{{"pos", 2048}}, Params{{"pos", 2051}}, Params{{"pos", 5000}}};
+  k.bench_shapes = {Params{{"pos", 400}}, Params{{"pos", 2048}}};
+  k.generate = [](const GenCtx& c) { return gen_attn(c, c.kind == "adversarial" ? 8.0 : 4.0); };
 }
 
 // =============================================================================================================================================================
@@ -704,7 +720,8 @@ struct PcSl { uint64_t pred, succ, gate, cand, logit, score, ctl; };
 struct PcWk { uint64_t score, cand, logit, out_i, out_f; };
 }
 RUE_KERNEL(dfl_selscore) {
-  k.doc = "drafter selector: pair scores score[r][a][b] = dot(succ[cand[r][b]], pred[pid] .* gate_r) + logit[r][b] (BF16 tables)";
+  k.doc = "drafter selector: pair scores score[r][a][b] = dot(succ[cand[r][b]], pred[pid] .* gate_r) + logit[r][b] (tables BF16 or Q8_0)";
+  k.spec_axis("tab", 1, {0, 1}, 0);   // 0 BF16 tables, 1 Q8_0 tables
   k.subgroup_axis("wave", {32}, 32);
   k.parity_shapes = {Params{{"vocab", 64}}, Params{{"vocab", 5000}}};
   k.bench_shapes = {Params{{"vocab", 248320}}};
@@ -712,17 +729,39 @@ RUE_KERNEL(dfl_selscore) {
     const uint32_t V = c.shape.u32("vocab");
     const bool adv = c.kind == "adversarial";
     Rng& r = c.rng;
+    const bool q8 = c.variant.get("tab") != 0;
     std::vector<uint16_t> pred(size_t(V) * 256), succ(size_t(V) * 256);
     for (auto& e : pred) e = f_to_bf16(static_cast<float>(r.normal() * (adv ? 4.0 : 0.3)));
     for (auto& e : succ) e = f_to_bf16(static_cast<float>(r.normal() * (adv ? 4.0 : 0.3)));
+    // the tables as the reference sees them: the BF16 values, or the Q8_0 blocks (34 bytes: f16 scale, 32 int8) made from them and dequantised
+    std::vector<float> PRF(size_t(V) * 256), SUF(size_t(V) * 256);
+    std::vector<uint8_t> prb, sub8;
+    auto make_q8 = [&](const std::vector<uint16_t>& src, std::vector<float>& deq, std::vector<uint8_t>& blocks) {
+      for (size_t b = 0; b < size_t(V) * 8; ++b) {
+        float m = 0;
+        for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(bf16_to_f(src[b * 32 + i])));
+        const uint16_t dh = f32_to_f16(m / 127.0f);
+        const float d = f16_to_f32(dh);
+        blocks.push_back(uint8_t(dh & 255)); blocks.push_back(uint8_t(dh >> 8));
+        for (int i = 0; i < 32; ++i) {
+          const int q = d == 0.0f ? 0 : std::max(-127, std::min(127, int(std::lrintf(bf16_to_f(src[b * 32 + i]) / d))));
+          blocks.push_back(uint8_t(int8_t(q)));
+          deq[b * 32 + i] = d * float(q);
+        }
+      }
+    };
+    if (q8) { make_q8(pred, PRF, prb); make_q8(succ, SUF, sub8); }
+    else {
+      for (size_t i = 0; i < pred.size(); ++i) { PRF[i] = bf16_to_f(pred[i]); SUF[i] = bf16_to_f(succ[i]); }
+    }
     std::vector<float> gate = normals(r, 7 * 256, adv ? 5.0 : 1.0), logit(8 * 16);
     std::vector<uint32_t> cand(8 * 16), ctl(16, 0);
     for (auto& e : cand) e = r.below(V);
     for (auto& e : logit) e = static_cast<float>(r.normal() * 3 + 12);
     ctl[8] = r.below(V);
     Problem p;
-    p.bufs.push_back(in_buf("pred", bytes_of(pred), Role::Weights));
-    p.bufs.push_back(in_buf("succ", bytes_of(succ), Role::Weights));
+    p.bufs.push_back(in_buf("pred", q8 ? prb : bytes_of(pred), Role::Weights));
+    p.bufs.push_back(in_buf("succ", q8 ? sub8 : bytes_of(succ), Role::Weights));
     p.bufs.push_back(in_buf("gate", bytes_of(gate)));
     p.bufs.push_back(in_buf("cand", bytes_of(cand)));
     p.bufs.push_back(in_buf("logit", bytes_of(logit)));
@@ -731,8 +770,6 @@ RUE_KERNEL(dfl_selscore) {
     p.launches = [=](const std::vector<uint64_t>& a, unsigned) { return std::vector<Launch>{Launch::make(PcSl{a[0], a[1], a[2], a[3], a[4], a[5], a[6]}, 7, 16)}; };
     p.weight_bytes = 0;
     p.validate = [=](const Blobs& h, const Blobs& got, unsigned) -> std::string {
-      const uint16_t* PR = reinterpret_cast<const uint16_t*>(h[0].data());
-      const uint16_t* SU = reinterpret_cast<const uint16_t*>(h[1].data());
       const float* G = fp(h[2]); const uint32_t* CA = up(h[3]); const float* LO = fp(h[4]); const float* S = fp(got[5]);
       for (uint32_t row = 1; row <= 7; ++row)
         for (uint32_t a = 0; a < 16; ++a)
@@ -740,7 +777,7 @@ RUE_KERNEL(dfl_selscore) {
             const uint32_t pid = row == 1 ? up(h[6])[8] : CA[(row - 1) * 16 + a], sid = CA[row * 16 + b];
             double s = 0, ab = 0;
             for (int i = 0; i < 256; ++i) {
-              const double t = double(SU[size_t(sid) * 256 + i] == 0 ? 0.0f : bf16_to_f(SU[size_t(sid) * 256 + i])) * double(bf16_to_f(PR[size_t(pid) * 256 + i]) * G[(row - 1) * 256 + i]);
+              const double t = double(SUF[size_t(sid) * 256 + i]) * double(PRF[size_t(pid) * 256 + i] * G[(row - 1) * 256 + i]);
               s += t; ab += std::fabs(t);
             }
             const double want = s + LO[row * 16 + b], got_v = S[(row * 16 + a) * 16 + b];
@@ -794,6 +831,73 @@ RUE_KERNEL(dfl_walk) {
       return "";
     };
     p.reference = [=](const Blobs&, unsigned, Reference&) {};
+    return p;
+  };
+}
+
+// =============================================================================================================================================================
+// dfl_cproj: 512-row projection (mv_k arithmetic, 8 columns, K = 2048) + the side-0 convolution and its act32, one stage
+namespace {
+struct PcCp { uint64_t xq, xd, xs, w, dyn, x, base, oq, od, os; uint32_t row_bytes, dyns; };
+static_assert(sizeof(PcCp) == 88, "dfl_cproj push constants");
+}
+RUE_KERNEL(dfl_cproj) {
+  k.doc = "drafter conv glue in one stage: 512-row projection of the 8 normed rows (Q8_0 / Q4_K / Q5_K, mv_k arithmetic) + side-0 dynamic convolution + act32; rows 256..511 stored as floats";
+  k.spec_axis("type", 2, {0, 1, 2}, 0);   // 0 Q8_0, 1 Q4_K, 2 Q5_K
+  k.subgroup_axis("wave", {32}, 32);
+  k.kinds = {"random", "adversarial"};
+  k.parity_shapes = {Params{{"cols", 8}}};
+  k.bench_shapes = {Params{{"cols", 8}}};
+  k.generate = [](const GenCtx& c) {
+    const int ty = static_cast<int>(c.variant.get("type"));
+    const bool adv = c.kind == "adversarial";
+    Rng& r = c.rng;
+    const uint32_t K = 2048, rb = mvh::row_bytes_of(ty, K);
+    std::shared_ptr<std::vector<uint8_t>> W = std::make_shared<std::vector<uint8_t>>(mvh::gen_blocks(ty, c.kind, 512, K, r));
+    std::shared_ptr<std::vector<Act32>> A = std::make_shared<std::vector<Act32>>();
+    std::vector<uint8_t> xq(8 * K), xdb(8 * K / 8), xsb(8 * K / 4);
+    for (uint32_t col = 0; col < 8; ++col) {
+      A->push_back(mvh::make_act(c.kind, K, r));
+      std::memcpy(xq.data() + col * K, (*A)[col].q.data(), K);
+      std::memcpy(xdb.data() + col * (K / 8), (*A)[col].d.data(), K / 8);
+      std::memcpy(xsb.data() + col * (K / 4), (*A)[col].s.data(), K / 4);
+    }
+    std::vector<float> x = normals(r, 8 * K, adv ? 30.0 : 1.5), base = normals(r, 4 * K, 0.7, 0.3);
+    Problem p;
+    p.bufs.push_back(in_buf("xq", xq));                                  // 0
+    p.bufs.push_back(in_buf("xd", xdb));                                 // 1
+    p.bufs.push_back(in_buf("xs", xsb));                                 // 2
+    p.bufs.push_back(in_buf("w", *W, Role::Weights));                    // 3
+    p.bufs.push_back(out_buf("dyn", 8 * 512 * 4));                       // 4
+    p.bufs.push_back(in_buf("x", bytes_of(x)));                          // 5
+    p.bufs.push_back(in_buf("base", bytes_of(base)));                    // 6
+    p.bufs.push_back(out_buf("oq", 8 * K));                              // 7
+    p.bufs.push_back(out_buf("od", 8 * K / 8));                          // 8
+    p.bufs.push_back(out_buf("os", 8 * K / 4));                          // 9
+    p.launches = [=](const std::vector<uint64_t>& a, unsigned) {
+      PcCp pc{a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], rb, 512};
+      return std::vector<Launch>{Launch::make(pc, 128)};
+    };
+    p.weight_bytes = uint64_t(512) * rb;
+    p.reference = [=](const Blobs&, unsigned, Reference&) {};
+    p.validate = [=](const Blobs& h, const Blobs& got, unsigned) -> std::string {
+      // projection of every row and column with the emulation of mv_k's float order (WG 128, LPR 32: one unit per lane, butterfly)
+      std::vector<float> P(8 * 512);
+      for (uint32_t col = 0; col < 8; ++col)
+        for (uint32_t row = 0; row < 512; ++row) P[col * 512 + row] = mvh::emul_row(ty, W->data() + size_t(row) * rb, K, (*A)[col], 32);
+      const float* DY = fp(got[4]);
+      for (uint32_t col = 0; col < 8; ++col)
+        for (uint32_t row = 256; row < 512; ++row)
+          if (std::memcmp(&DY[col * 512 + row], &P[col * 512 + row], 4) != 0) return strf("dyn[%u][%u] = %.9g want %.9g (side 1 rows are the mv_k words)", col, row, DY[col * 512 + row], P[col * 512 + row]);
+      const float* X = fp(h[5]); const float* BA = fp(h[6]);
+      std::vector<float> y(8 * K);
+      for (uint32_t t = 0; t < 8; ++t)
+        for (uint32_t ch = 0; ch < K; ++ch) {
+          const float w0 = P[t * 512 + ch / 16] + BA[ch], w1 = P[t * 512 + 128 + ch / 16] + BA[ch + K];
+          y[t * K + ch] = std::fma(w1, t > 0 ? X[(t - 1) * K + ch] : 0.0f, w0 * X[t * K + ch]);
+        }
+      return a32_close(y.data(), 8 * K, reinterpret_cast<const int8_t*>(got[7].data()), fp(got[8]), reinterpret_cast<const int32_t*>(got[9].data()), "act32 of the convolved rows");
+    };
     return p;
   };
 }

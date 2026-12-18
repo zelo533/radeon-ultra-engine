@@ -18,7 +18,8 @@
 // START = 1: the input rows are the block's token embeddings: row 0 from x, rows >= 1 from x1 (floats, 2048).
 // Used for: the first norm of the block, conv + act32 (before the q/k/v and the FFN products), conv + residual + norm (after the attention and the FFN),
 // the norm of the injected context vector, the final norm.
-layout(local_size_x = 256) in;
+layout(local_size_x_id = 0) in;
+layout(constant_id = 0) const uint WG = 256;   // threads of a row's workgroup: 256, 512 or 1024 (8, 4 or 2 values per thread; the engine runs 1024: a stage of eight rows is latency bound)
 layout(constant_id = 1) const uint CONV = 0;
 layout(constant_id = 2) const uint SIDE = 0;
 layout(constant_id = 3) const uint RES = 0;
@@ -43,16 +44,18 @@ layout(push_constant, std430) uniform PC {
     uint xs;      // row stride of x / res / hout / nout in floats
     uint dyns;    // row stride of dyn in floats
 } pc;
-shared float sh_ss[8];
+const uint EPT = 2048u / WG;   // values (act32 blocks) per thread
+const uint NW = WG / 32u;      // waves
+shared float sh_ss[NW];
 
 void main() {
     const uint t = gl_WorkGroupID.x;
     const uint lane = gl_SubgroupInvocationID;
     const uint wave = gl_SubgroupID;
     // phase 1: every load of the row (nothing is stored before them, so they are all in flight together)
-    float xv[8], xp[8], w0[8], w1[8], rv[8], gv[8];
-    [[unroll]] for (uint j = 0u; j < 8u; j++) {
-        const uint idx = (wave * 8u + j) * 32u + lane;
+    float xv[EPT], xp[EPT], w0[EPT], w1[EPT], rv[EPT], gv[EPT];
+    [[unroll]] for (uint j = 0u; j < EPT; j++) {
+        const uint idx = (wave * EPT + j) * 32u + lane;
         if (START != 0u) xv[j] = (t == 0u) ? pc.x.v[idx] : pc.x1.v[idx];
         else xv[j] = pc.x.v[t * pc.xs + idx];
         if (CONV != 0u) {
@@ -64,9 +67,9 @@ void main() {
         if (RES != 0u) rv[j] = pc.res.v[t * pc.xs + idx];
         if (NORM != 0u) gv[j] = pc.gamma.v[idx];
     }
-    float v[8];
+    float v[EPT];
     float ss = 0.0;
-    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+    [[unroll]] for (uint j = 0u; j < EPT; j++) {
         float y = xv[j];
         if (CONV != 0u) y = fma(w1[j], xp[j], w0[j] * xv[j]);
         if (RES != 0u) y += rv[j];
@@ -79,18 +82,18 @@ void main() {
         if (lane == 0u) sh_ss[wave] = ss;
         barrier();
         float tot = 0.0;
-        [[unroll]] for (uint w = 0u; w < 8u; w++) tot += sh_ss[w];
+        [[unroll]] for (uint w = 0u; w < NW; w++) tot += sh_ss[w];
         scale = 1.0 / sqrt(tot * (1.0 / 2048.0) + 1e-6);
     }
-    [[unroll]] for (uint j = 0u; j < 8u; j++) {
-        const uint idx = (wave * 8u + j) * 32u + lane;
+    [[unroll]] for (uint j = 0u; j < EPT; j++) {
+        const uint idx = (wave * EPT + j) * 32u + lane;
         if (W_H != 0u) pc.hout.v[t * pc.xs + idx] = v[j];
         float n = v[j];
         if (NORM != 0u) n = (v[j] * scale) * gv[j];
         if (W_N != 0u) pc.nout.v[t * pc.xs + idx] = (RND != 0u) ? dfl_bf16(n) : n;
         if (A32 != 0u) {
             Act32Out o = act32_block(n);
-            act32_store(o, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), t * 64u + wave * 8u + j);
+            act32_store(o, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), t * 64u + wave * EPT + j);
         }
     }
 }

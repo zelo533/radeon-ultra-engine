@@ -116,9 +116,19 @@ AcceptStats::AcceptStats() {
 
 double AcceptStats::conf_bin_prior(int bin) { return bin >= kConfBins - 1 ? 0.95 : 0.97 * (bin + 0.5) / kConfBins; }
 
+void AcceptStats::set_prior_table(int d, const PriorTable& t, double weight) {
+  table_[d] = t;
+  table_w_[d] = weight;
+}
+
 double AcceptStats::p(int d, int r, int bin, int pos1) const {
   const int pb = pos_bucket(pos1);
   bin = std::min(std::max(bin, 0), kConfBins - 1);
+  if (d != kCopy && table_[d].set[r]) {
+    const double t = table_[d].p[r][bin][std::min(pos1, kPriorPos) - 1];
+    const Cell& c = cell_[d][r][bin][pb];
+    return (c.h + table_w_[d] * t) / (c.s + table_w_[d]);
+  }
   double parent = d == kCopy ? copy_prior_[std::min(bin, 3)] : prior_[d][r];
   const double all = (all_h_[d][r] + w_ * parent) / (all_s_[d][r] + w_);
   if (d != kCopy) parent = conf_prior_[d] ? conf_bin_prior(bin) : all;
@@ -162,6 +172,8 @@ Policy::Policy(const PolicyConfig& cfg, const CostTable& costs) : cfg_(cfg), cos
     for (int r = 0; r < kNumRegimes; ++r) stats_.set_prior(d, r, cfg.prior_c[d][r]);
   for (int b = 0; b < 4; ++b) stats_.set_copy_prior(b, cfg.copy_prior[b]);
   for (int d = 0; d < kNumDrafters; ++d) stats_.set_conf_prior(d, cfg.conf_prior[d]);
+  for (int d = 0; d < kNumDrafters; ++d)
+    if (cfg.prior_table[d]) stats_.set_prior_table(d, *cfg.prior_table[d], cfg.prior_table_weight);
   copy_cap_ = cfg.copy_cap_start;
   mtp_steps_ = cfg.mtp_depth;
   // the initial drafter rates are the predictions under the priors (band 0): best k of the expected-tokens / round-time ratio
@@ -229,10 +241,15 @@ Decision Policy::decide(const std::vector<Proposals>& offers, int64_t ctx_len, i
   if (!best.had_offers) return best;
 
   double best_k1_rate = 0.0;
-  // value of a candidate: E - lambda ms with lambda = the achieved rate of the model drafter (tokens per ms), or the plain ratio E / ms without one
-  const double lam = (cfg_.lambda_rule && model) ? rate_[regime][model->drafter] : 0.0;
-  auto score_of = [&](double e, double ms) { return lam > 0.0 ? e - lam * ms : e / ms; };
-  double best_score = score_of(1.0, 1.0 / best.plain_rate);
+  // Value of a candidate: E - lambda ms with lambda = the achieved rate of the model drafter (tokens per ms) times lambda_scale; or, without that rule, the ratio E / ms of this round. A ratio
+  // scale below 1 (ratio_scale) prices the ms at that fraction of the round's own best ratio instead: windows between the ratio rule's and verify-everything.
+  const bool use_lambda = model && (model->drafter == kDflash2 ? cfg_.lambda_rule_dflash2 : cfg_.lambda_rule);
+  const bool use_ratio_scale = !use_lambda && cfg_.ratio_scale != 1.0;
+  const double lam = use_lambda ? cfg_.lambda_scale * rate_[regime][model->drafter] : 0.0;
+  struct Cand { int drafter; bool hybrid; int k; double e, ms; const Proposals* src; };
+  std::vector<Cand> cands;
+  double best_ratio = best.plain_rate;
+  auto score_of = [&](double e, double ms, double lam_use) { return use_lambda || use_ratio_scale ? e - lam_use * ms : e / ms; };
   auto consider = [&](int drafter, bool hybrid, const std::vector<double>& E, const Proposals& src, int kcap) {
     const double t_draft = (drafter == kCopy) ? 0.0 : model_draft_ms(drafter);
     const int kmax = std::min<int>(std::min<int>(static_cast<int>(E.size()) - 1, kcap), kMaxRows - 1);
@@ -240,26 +257,17 @@ Decision Policy::decide(const std::vector<Proposals>& offers, int64_t ctx_len, i
       const double ms = costs_.verify(band, k + 1) + t_draft + costs_.host_ms;
       const double rate = E[static_cast<size_t>(k)] / ms;
       best_k1_rate = std::max(best_k1_rate, rate);
-      const double sc = score_of(E[static_cast<size_t>(k)], ms);
-      if (sc > best_score) {
-        best_score = sc;
-        best.drafter = drafter;
-        best.k = k;
-        best.hybrid = hybrid;
-        best.exp_tokens = E[static_cast<size_t>(k)];
-        best.round_ms = ms;
-        best.rate = rate;
-        best.tokens.assign(src.tok.begin(), src.tok.begin() + k);
-        best.conf.clear();
-        if (!src.conf.empty()) best.conf.assign(src.conf.begin(), src.conf.begin() + std::min<size_t>(src.conf.size(), static_cast<size_t>(k)));
-      }
+      best_ratio = std::max(best_ratio, rate);
+      cands.push_back({drafter, hybrid, k, E[static_cast<size_t>(k)], ms, &src});
     }
   };
   if (model) consider(model->drafter, false, expected_tokens(*model, regime), *model, kMaxRows - 1);
+  Proposals c;   // the copy offer, cut to copy_max; the candidates point at it, so it outlives the block
   if (copy && copy->copy_len >= cfg_.copy_min_len) {
-    Proposals c = *copy;
+    c = *copy;
     if (static_cast<int>(c.tok.size()) > cfg_.copy_max) c.tok.resize(static_cast<size_t>(cfg_.copy_max));
-    consider(kCopy, false, expected_tokens(c, regime), c, std::min(copy_cap_, cfg_.copy_max));
+    const int kcopy = std::min({copy_cap_, cfg_.copy_max, c.copy_len >= cfg_.copy_wide_min_len ? kMaxRows - 1 : 7});
+    consider(kCopy, false, expected_tokens(c, regime), c, kcopy);
     // hybrid: the copy continuation extends the model's proposals when it agrees with all of them
     if (model && cfg_.allow_hybrid && c.tok.size() > model->tok.size()) {
       size_t a = 0;
@@ -276,7 +284,26 @@ Decision Policy::decide(const std::vector<Proposals>& offers, int64_t ctx_len, i
           surv *= pc;
           E[j + 1] = E[j] + surv;
         }
-        consider(model->drafter, true, E, c, std::min(copy_cap_, cfg_.copy_max));
+        consider(model->drafter, true, E, c, kcopy);
+      }
+    }
+  }
+  {
+    const double lam_use = use_lambda ? lam : cfg_.ratio_scale * best_ratio;
+    double best_score = score_of(1.0, 1.0 / best.plain_rate, lam_use);
+    for (const Cand& c : cands) {
+      const double sc = score_of(c.e, c.ms, lam_use);
+      if (sc > best_score) {
+        best_score = sc;
+        best.drafter = c.drafter;
+        best.k = c.k;
+        best.hybrid = c.hybrid;
+        best.exp_tokens = c.e;
+        best.round_ms = c.ms;
+        best.rate = c.e / c.ms;
+        best.tokens.assign(c.src->tok.begin(), c.src->tok.begin() + c.k);
+        best.conf.clear();
+        if (!c.src->conf.empty()) best.conf.assign(c.src->conf.begin(), c.src->conf.begin() + std::min<size_t>(c.src->conf.size(), static_cast<size_t>(c.k)));
       }
     }
   }

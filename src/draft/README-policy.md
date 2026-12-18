@@ -15,6 +15,9 @@ policy_json.hpp          small JSON reader (traces, gen.json, cost tables)
 policy_test.cpp          unit: cost model reproduces DESIGN-windows 10 (535 tok/s for scenario b), statistics, decisions, fallback, copy ramp, hybrid
 policy_gen_main.cpp      rue-policy-gen: greedy generation on the CPU reference that records routing, logits top-8 and h_nextn (W0 / W5 / W6 input)
 policy_replay_main.cpp   rue-policy-replay: replay of policy variants on traces with an editable cost model; sweep of plain step x per-column cost
+policy_sweep_main.cpp    rue-policy-sweep: the policy replayed with DFlash2 proposals on many recorded texts and many settings in one process (cut rule, lambda scale, calibration tables, leave-one-text-out,
+                         cut features, price of a round); --convert makes a table from a capture and its study
+anchor_table.hpp         the table of the drafter's proposals at every anchor of a text (the engine writes it with RUE_ANATOMY_SHADOW=1): the input of rue-policy-sweep and rue-anatomy-sim
 policy_version.*         anchor translation unit
 tools/replay/            w0_union.py (expert-union growth), mtp_summary.py (MTP acceptance), mtp_chain_compare.py (reference chain vs llama.cpp)
 tools/oracle/oracle_mtpchain.{cpp,cmake,sh}   llama.cpp's MTP draft chain as an oracle

@@ -31,7 +31,7 @@ void cin_from_gv(const float* gv, const float* gconv, float* cin) {
 RUE_KERNEL(ple_mix) {
   k.doc = "n-gram injection mix: gate, gated value, dilated causal conv over a position-indexed ring, R += gv + conv";
   k.spec_axis("wg", 0, {128, 256}, 256);
-  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 8}, 1);
+  k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
   k.spec_axis("tap", 2, {0, 1}, 1);
   k.subgroup_axis("wave", {32}, 32);
   k.valid = [](const Params& v, const Params& shape) {

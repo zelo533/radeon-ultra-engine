@@ -24,7 +24,7 @@
 
 namespace rue::draft {
 
-constexpr int kMaxBlock = 8;      // block size of this drafter (rows of a forecast)
+constexpr int kMaxBlock = 32;     // most rows a forecast can hold (the drafter's own block is 8 rows: Dflash2Config::block_size; the studies ask for more)
 constexpr int kMaxTopK = 16;      // selector candidates per row
 
 // A weight matrix as stored in a GGUF file: n rows of k elements (dims [k, n]), rows contiguous.
@@ -98,6 +98,29 @@ struct ForecastDebug {                            // optional: intermediate valu
   std::map<std::string, std::vector<float>> nodes0;   // layer 0 intermediates under llama.cpp's node names (inp_noise_embd, noise_norm-0, ...)
 };
 
+// ---- measurement hooks (studies only; the engine does not use them) ----------------------------------------------------------------
+// A subset of the target's output head rows (the card's shortlist): ids ascending, rows gathered into `store` (Q6_K rows as in the file).
+struct HeadSet {
+  std::vector<int32_t> ids;
+  std::vector<uint8_t> store;
+  Mat mat;
+  static HeadSet gather(const Mat& head, std::vector<int32_t> ids);   // ids sorted ascending, distinct
+};
+
+struct ForecastOpts {
+  int rows = 0;                          // block rows including the anchor row (0 = Dflash2Config::block_size); at most kMaxBlock
+  int64_t block_pos = -1;                // position of the anchor row (-1 = st.n_pos); the committed cells stay 0 .. st.n_pos - 1 (a larger value leaves a gap)
+  const HeadSet* head = nullptr;         // restricted head (null: all 248,320 rows)
+  std::vector<int32_t> extra_ids;        // further head rows read in this call (the card's recent-token ring); only with `head`
+  const int32_t* truth = nullptr;        // optional [rows - 1]: the tokens at positions block_pos + 1 .. block_pos + rows - 1 (fills Forecast::rewalk)
+  std::vector<float>* blk_kv = nullptr;  // out: K then V of the block rows after the F16 rounding, [2][n_layer][rows][n_kv * head_dim]
+};
+
+struct Rewalk {                          // the selector walk redone after a verification that ended with a token other than the walk's
+  int32_t token[kMaxBlock][kMaxBlock] = {};   // token[a][r]: proposal of row r (r >= a + 2) when the first a proposals were accepted and the next token is `truth[a + 1]`
+  float conf[kMaxBlock][kMaxBlock] = {};
+};
+
 class Dflash2 {
  public:
   Dflash2(const Dflash2Weights& w, const Dflash2Options& o = {});
@@ -109,6 +132,10 @@ class Dflash2 {
   // The draft block at positions pos .. pos+7 for the anchor token (the last committed token, not yet in the context).
   // The state is not modified (the provisional block rows live in scratch). pos must equal state.n_pos.
   Forecast forecast(const Dflash2State& st, int anchor, int64_t pos, ForecastDebug* dbg = nullptr) const;
+  // The study form: one transformer pass, one Forecast per mask of allowed ids (masks null / empty: one forecast with the head of `o`).
+  // A mask restricts the candidates (and so the walk) to those ids; it needs the full head (o.head == null).
+  std::vector<Forecast> forecast_multi(const Dflash2State& st, int anchor, const ForecastOpts& o, const std::vector<const uint8_t*>& masks = {},
+                                       Rewalk* rewalk = nullptr, ForecastDebug* dbg = nullptr) const;
   const Dflash2Weights& weights() const { return w_; }
 
  private:

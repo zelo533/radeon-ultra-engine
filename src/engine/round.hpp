@@ -26,16 +26,18 @@
 // logits of every committed row, whatever the drafts were; and a rejected row leaves no trace in any state.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "common/common.hpp"
 #include "engine/api.hpp"
 
 namespace rue::engine {
 
-// Rows a window can hold: 1..8 exact widths; wider buckets (12, 16, 24, 32) are for copy runs.
+// Rows a window can hold at most (the policy tables and the step buffer): 1..16 exact widths are built (WindowVerifier, kMaxCols); the rest is room for wider windows.
 inline constexpr uint32_t kMaxWindowRows = 32;
 
 // Per-row features of the rows of the most recent verify() call, on the device. Feature slot r belongs to row r of
@@ -70,6 +72,8 @@ class Verifier {
   virtual ~Verifier() = default;
   // Largest rows.size() verify() accepts in the current state (context left, attention mode, ...); at least 1.
   virtual uint32_t max_rows() const = 0;
+  // The same for a request with these sampling settings: a verifier whose wide windows do not serve every sampling form (the K-list head) says so here.
+  virtual uint32_t max_rows_for(const SamplingParams& sampling) const { (void)sampling; return max_rows(); }
   // Position of the anchor of the next call (= tokens processed so far).
   virtual uint32_t position() const = 0;
   // Runs rows.size() rows (see the file comment). `sampling` selects greedy or keyed sampling; with sampling, row r
@@ -77,6 +81,11 @@ class Verifier {
   virtual VerifyResult verify(std::span<const uint32_t> rows, const SamplingParams& sampling) = 0;
   // The features of the rows of the last verify() call.
   virtual RowFeatures features() const = 0;
+  // The next verify() call will start at position() with these sampling settings, but not yet: the verifier may use the time (the host is waiting for a drafter) to get ready, e.g. record
+  // command buffers. It must not touch the card, and it may not change what verify() returns.
+  virtual void prepare(const SamplingParams& sampling) { (void)sampling; }
+  // One line of statistics about the verifier's own work since the last call (RUE_ROUND_STATS); empty when it has none.
+  virtual std::string report() { return {}; }
 };
 
 struct Proposal {
@@ -100,6 +109,36 @@ class Drafter {
   virtual Proposal propose(uint32_t anchor, uint32_t pos, uint32_t k, const SamplingParams& sampling) = 0;
   // The sequence was cut back or replaced: forget everything from position `pos` on (0 = everything).
   virtual void truncate(uint32_t pos) = 0;
+
+  // ---- hand-over between a verification pass and the next forecast (the round loop's use; the defaults make a drafter behave as if none of this existed)
+  // Same as commit(), but the drafter may keep the work back and do it together with the propose() that follows (one submit instead of two), as long as it has done it before
+  // the next verification pass overwrites the feature slots of `f`: the round loop calls settle() before every verify() and when generate() ends.
+  virtual void commit_lazy(uint32_t p0, std::span<const uint32_t> tokens, const RowFeatures& f) { commit(p0, tokens, f); }
+  // Starts, without waiting for it, the work the propose() of this anchor will need (pending commit and forecast on the card), so that the host can do its own bookkeeping meanwhile.
+  // propose() with the same anchor, pos and k then only waits and reads the result. Returns true when something was started. A drafter that cannot start work early returns false.
+  virtual bool prelaunch(uint32_t anchor, uint32_t pos, uint32_t k, const SamplingParams& sampling) { (void)anchor; (void)pos; (void)k; (void)sampling; return false; }
+  // The next round will not call this drafter's propose(): start what commit_lazy() kept back on the card without waiting for it (settle() waits). The host then overlaps its own
+  // work (the callback, the other drafter's forecast) with it.
+  virtual void commit_async() {}
+  // Everything kept back by commit_lazy() / prelaunch() is finished (the card has stopped using the feature slots and the drafter's state is complete).
+  virtual void settle() {}
 };
+
+// Switches of the hand-over between the drafter and the verifier (env RUE_HANDOVER, a sum of the bits; default kHandoverDefault, 0 = none of them):
+//   1  the commit of the DFlash2 drafter (the inject of the committed rows) is submitted together with the forecast that follows it
+//   2  the verification window's command buffers for the likely next widths are re-recorded on a helper thread while the forecast runs
+//   4  the forecast is submitted before the round's statistics and the client's callback, so that they overlap with it
+//   8  the same merge for the MTP drafter (catch-up passes and chain in one submit)
+//   bits 8-11 (256 x n): how many widths the helper of bit 2 records ahead (default 4)
+inline constexpr unsigned kHandoverMerge = 1, kHandoverRerecord = 2, kHandoverPrelaunch = 4, kHandoverMtp = 8;
+inline constexpr unsigned kHandoverDefault = kHandoverMerge | kHandoverRerecord | kHandoverPrelaunch | kHandoverMtp;
+inline std::atomic<unsigned>& handover_state() {
+  static std::atomic<unsigned> v{[] {
+    const std::string e = env_str("RUE_HANDOVER");
+    return e.empty() ? kHandoverDefault : static_cast<unsigned>(std::stoul(e));
+  }()};
+  return v;
+}
+inline unsigned handover_flags() { return handover_state().load(std::memory_order_relaxed); }
 
 }  // namespace rue::engine

@@ -1,0 +1,44 @@
+#version 460
+// pf_mb_packa.comp: act32 columns of a chunk -> the activation operand of pf_mb (layout: header of pf_mb.comp; blocks of 640 bytes per (16 tokens, 32 k)).
+// Grid: x = ceil(T / 16) token tiles, y = ceil(K / (64 STEPS)). Workgroup: lane = (token row 0..15, 16-byte part 0..3 of a 64-k step).
+// The rows behind the chunk's last token (T not a multiple of 16) repeat the last token: nothing that was not written is read.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+layout(local_size_x = 64) in;
+const uint STEPS = 8u;      // 64-k steps per workgroup (512 k = four cache lines of every token)
+layout(push_constant, std430) uniform PC {
+    uint64_t q, d, s;       // act32: int8 [T][K], float [T][K/32], int32 [T][K/16]
+    uint64_t o;             // packed [ceil(T/16)][K/32] blocks of 640 bytes
+    uint K, T;
+} pc;
+void main() {
+    const uint lane = gl_LocalInvocationIndex, part = lane & 3u, row = lane >> 2;
+    const uint tile = gl_WorkGroupID.x, t = min(tile * 16u + row, pc.T - 1u);
+    const uint sb = part & 1u;                       // lanes 0 and 1 of a token carry the scales of the step's two 32-k blocks
+    const uint ks0 = gl_WorkGroupID.y * STEPS;
+    const uint64_t qp = pc.q + uint64_t(t * pc.K + part * 16u), dp = pc.d + uint64_t((t * (pc.K >> 5) + sb) * 4u), sp = pc.s + uint64_t((t * (pc.K >> 4) + sb * 2u) * 4u);
+    const uint64_t op = pc.o + uint64_t(tile * (pc.K >> 5) * 640u);
+    const uint ti = (row & 3u) * 4u + (row >> 2);    // token row = e * 4 + q at q * 4 + e
+    uvec4 qv[STEPS];
+    float dv[STEPS], xv[STEPS];
+    const uint n = min(STEPS, (pc.K >> 6) - ks0);
+    for (uint j = 0u; j < n; j++) {
+        const uint ks = ks0 + j;
+        qv[j] = RoV4(qp + uint64_t(ks * 64u)).v[0];
+        if (part < 2u) {
+            dv[j] = RoF32(dp + uint64_t(ks * 8u)).v[0];
+            const uvec2 s2 = RoU32x2(sp + uint64_t(ks * 16u)).v[0];
+            xv[j] = float(int(s2.x) + int(s2.y));
+        }
+    }
+    for (uint j = 0u; j < n; j++) {
+        const uint64_t blk = op + uint64_t(((ks0 + j) * 2u) * 640u);
+        RwV4(blk + uint64_t((part >> 1) * 640u + (part & 1u) * 256u + row * 16u)).v[0] = qv[j];
+        if (part < 2u) {
+            const uint64_t sc = blk + uint64_t(sb * 640u + 512u + ti * 4u);
+            RwF32(sc).v[0] = dv[j];
+            RwF32(sc + 64ul).v[0] = xv[j];
+        }
+    }
+}

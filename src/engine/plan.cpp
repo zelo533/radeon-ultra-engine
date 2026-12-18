@@ -214,7 +214,16 @@ Workspace::Workspace(vk::Context& ctx, const StepPlan& plan, bool parity) : pari
   ao.kind = vk::Arena::Kind::Device;
   ao.prefer_mapped = true;
   ao.name = parity ? "workspace-parity" : "workspace";
-  arena_ = std::make_unique<vk::Arena>(ctx, ao);
+  arena_ = std::make_shared<vk::Arena>(ctx, ao);
+}
+
+Workspace::Workspace(vk::Context&, const StepPlan& plan, bool parity, std::shared_ptr<vk::Arena> shared) : parity_(parity) {
+  WorkspaceLayout l = layout_workspace(plan, parity);
+  if (!shared || shared->capacity() < l.total)
+    fail("workspace: the shared arena holds %llu bytes, the plan needs %llu", (unsigned long long)(shared ? shared->capacity() : 0), (unsigned long long)l.total);
+  where_ = l.where;
+  sum_ = l.sum;
+  arena_ = std::move(shared);
 }
 
 uint64_t Workspace::offset(const std::string& name) const {

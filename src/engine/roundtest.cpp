@@ -117,6 +117,14 @@ class ScriptedDrafter final : public Drafter {
   int32_t stop_id_;
 };
 
+// --window-rows N: the widest verification window of the rig and of the engines of mode engine (0 = RUE_WINDOW_ROWS, else the verifier's default of 8)
+int g_window_rows = 0;
+uint32_t window_rows_of_rig() {
+  const long n = g_window_rows > 0 ? g_window_rows : env_long("RUE_WINDOW_ROWS", WindowOptions{}.max_width);
+  if (n < 1 || n > static_cast<long>(kMaxCols)) fail("window rows %ld: 1..%u are built", n, kMaxCols);
+  return static_cast<uint32_t>(n);
+}
+
 // ---- the rig: card, verifier, drafters, loop -----------------------------------------------------------------------------------------------------
 struct Rig {
   std::unique_ptr<GpuCore> core;
@@ -136,7 +144,9 @@ struct Rig {
     core = std::make_unique<GpuCore>(go);
     window = env_str("RUE_VERIFIER", "window") != "seq";
     if (window) {
-      auto w = std::make_unique<WindowVerifier>(*core);
+      WindowOptions wo;
+      wo.max_width = window_rows_of_rig();
+      auto w = std::make_unique<WindowVerifier>(*core, wo);
       w->warm();
       ver = std::move(w);
     } else {
@@ -510,6 +520,7 @@ int mode_engine(uint32_t ctx, const std::string& draft_mode) {
   {
     EngineOptions o;
     o.context = static_cast<int>(ctx);
+    o.window_rows = g_window_rows;
     o.draft = "none";
     auto eng = make_gpu_engine(o);
     engine_flows(*eng, plain, false);
@@ -517,6 +528,7 @@ int mode_engine(uint32_t ctx, const std::string& draft_mode) {
   {
     EngineOptions o;
     o.context = static_cast<int>(ctx);
+    o.window_rows = g_window_rows;
     o.draft = draft_mode;
     auto eng = make_gpu_engine(o);
     RoundLoop* rl = gpu_engine_rounds(*eng);
@@ -728,7 +740,8 @@ int main(int argc, char** argv) {
     else if (a == "--out") out = next();
     else if (a == "--draft") draft_mode = next();
     else if (a == "--rule") setenv("RUE_DRAFT_RULE", next().c_str(), 1);
-    else fail("usage: rue-roundtest --mode basic|stops|engine|acc|cost [--prompt code|think|both] [--tokens N] [--kv CELLS] [--row-ms X] [--out FILE] [--draft MODE] [--rule RULE]");
+    else if (a == "--window-rows") g_window_rows = std::atoi(next().c_str());
+    else fail("usage: rue-roundtest --mode basic|stops|engine|acc|cost [--prompt code|think|both] [--tokens N] [--kv CELLS] [--row-ms X] [--out FILE] [--draft MODE] [--rule RULE] [--window-rows N]");
   }
   try {
     if (env_str("RUE_MODEL").empty() || env_str("RUE_NGRAM").empty()) {

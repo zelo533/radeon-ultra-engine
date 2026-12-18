@@ -3,13 +3,13 @@
 The computation is defined by the CPU reference `src/draft/dflash2_*.cpp` (README-dflash2.md there); this is its GPU form. How it fits the engine: docs/ARCHITECTURE.md.
 
 ```
-src/engine/dflash2_gpu.{hpp,cpp}     DrafterGpu: Q8_0 drafter file -> device memory, K / V ring, head shortlist + recent-token ring, control and output blocks
+src/engine/dflash2_gpu.{hpp,cpp}     DrafterGpu: drafter file (Q8_0, or Q4_K / Q5_K matrices with Q8_0 selector tables) -> device memory, K / V ring, head shortlist + recent-token ring, control and output blocks
 src/engine/dflash2_plan.{hpp,cpp}    DrafterPlans: inject(m rows, pass) and forecast() as StepPlans, recorded once into command buffers (PlanExecutor)
 src/engine/dflash2_gpu_main.cpp      rue-dflash2-gpu: parity | accept | cost       (CTest gpu_dflash2_parity / _accept / _cost, label gpu;model)
-src/kernels/glsl/dfl_*.comp          rowop, swiglu, kvwrite, tappack, attn, attn_merge, head, topk1, topk2, selscore, walk  (+ include/dfl_common.glsl)
+src/kernels/glsl/dfl_*.comp          rowop, cproj, swiglu, kvwrite, tappack, attn, attn_mm, attn_merge, head, topk1, topk2, selscore, walk  (+ include/dfl_common.glsl)
 src/kernels/defs/dfl_kernels.cpp     their harness registrations with CPU references (rue-kbench parity|bench dfl_*)
 ```
-Reused kernels: `mv_k` (Q8_0 x act32, COLS 8, up to 8 matrices per dispatch), `mv_f` (BF16 selector_hidden), `act32.glsl`. Not edited: decode_plan.cpp (its `pd`, `PcK`, `PcF`, `PcMat`
+Reused kernels: `mv_k` (Q8_0 / Q4_K / Q5_K x act32, COLS 8, up to 8 matrices per dispatch; the configuration of every product is a table in dflash2_plan.cpp, `mv_cfg`, from `rue-kbench bench mv_k --sweep`), `mv_f` (BF16 selector_hidden), `act32.glsl`. Not edited: decode_plan.cpp (its `pd`, `PcK`, `PcF`, `PcMat`
 and the mv_k parameters are copied into dflash2_plan.cpp), the trunk loader and state files.
 
 ## Interface for the round loop
@@ -36,6 +36,19 @@ D.out()->token[1..7], conf[1..7], cand[r][16], logit[r][16], choice[r];         
 * **limits**: positions < 131,072 (the RoPE angle reduction of `dfl_common.glsl`), window 2,048 (query at p sees keys p - 2047 .. p, causal inside the block), 7 proposals + the anchor row.
 * **head**: logits only for the rows of the shortlist (ids ascending, filled from the campaign prompts' ids, then id order, plus the 320 special ids) and the recent-token ring; a draft token outside both is
   never proposed (acceptance effect: README-dflash2.md). `DrafterOptions::shortlist = 0` = every row (exact, +0.8 ms per round).
+
+## The drafter file
+
+`--drafter FILE` (or `RUE_DRAFTER`) names the file. The stock file is Q8_0 (every matrix Q8_0, selector tables BF16). A smaller file has ONE type for all matrices, Q5_K or Q4_K, and the two selector tables in Q8_0
+(`selector_hidden` stays BF16, norms and conv bases F32); the loader takes the type of `fc.weight` and checks that every other matrix has it. `tools/drafter-requantize.sh` makes such a file from the BF16 GGUF
+with llama.cpp's `llama-quantize` (a few seconds). The Q8_0 selector tables are read by `dfl_selscore` (spec QT = 1: a lane dequantises half of a 34-byte block); the K-quant matrices go through the same
+`mv_k` / `pf_mm` kernels as Q8_0 (spec TYPE; the batched inject adds 1000 x type to the `pf_mm` configuration).
+
+## Stages of the forecast (per layer, `rue-dflash2-gpu cost` prints the stage-group times)
+
+`cproj` (one stage: the 512-row conv projection of the normed rows with mv_k's arithmetic, and for the side-0 rows the dynamic convolution + act32, `dfl_cproj`; `RUE_D2_CPROJ=0` runs `convproj` + `conv` as two stages),
+`qkv`, `attn` (`dfl_attn_mm`: queries and softmax weights in f16 on the matrix cores, f32 accumulation; `RUE_D2_ATTN=f32` selects the f32 kernel `dfl_attn`), `merge`, `wo`, `convres`, `ffn cproj`, `gateup`, `swiglu`, `down`, `resid`.
+The row kernel `dfl_rowop` runs the 2,048 values of a row on `RUE_D2_ROWWG` threads (1,024 by default; 256 and 512 are the other forms): a stage of eight rows is latency bound and takes less with more threads and fewer values each (convres 5.4 us with 256, 3.4 with 1,024).
 
 ## In the round loop
 

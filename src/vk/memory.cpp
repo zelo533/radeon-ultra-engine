@@ -1,5 +1,7 @@
 #include "vk/memory.hpp"
 
+#include "vk/cache_policy.hpp"
+
 #include <algorithm>
 #include <cstring>
 
@@ -51,6 +53,7 @@ Arena::Arena(Context& ctx, const Options& opts) : ctx_(ctx), name_(opts.name) {
   fi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
   VkResult last = VK_ERROR_OUT_OF_DEVICE_MEMORY;
   bool allocated = false;
+  const bool wants_stream = icache::wants_stream(name_, opts.stream);
   for (Context::MemClass cls : order) {
     uint32_t t = ctx.find_memory_type(mr.memoryTypeBits, cls);
     if (t == UINT32_MAX) continue;
@@ -58,7 +61,14 @@ Arena::Arena(Context& ctx, const Options& opts) : ctx_(ctx), name_(opts.name) {
     ai.pNext = &fi;
     ai.allocationSize = mr.size;
     ai.memoryTypeIndex = t;
-    last = vkAllocateMemory(dev, &ai, nullptr, &memory_);
+    // streaming memory: the map call made inside vkAllocateMemory carries the no-allocate flag (device-local AMD memory only)
+    const bool ask = wants_stream && (ctx.info().types[t].flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && ctx.info().vendor_id == 0x1002;
+    {
+      icache::ScopedMark mark(mr.size, ask);
+      last = vkAllocateMemory(dev, &ai, nullptr, &memory_);
+      no_allocate_ = last == VK_SUCCESS && mark.applied();
+      if (last == VK_SUCCESS) icache::log_allocation(name_, mr.size, ask, no_allocate_);
+    }
     if (last == VK_SUCCESS) {
       memory_type_ = t;
       allocated = true;
@@ -221,6 +231,7 @@ Allocation ArenaSet::alloc(size_t bytes, size_t align) {
   ao.kind = Arena::Kind::Device;
   ao.prefer_mapped = opts_.prefer_mapped;
   ao.name = opts_.name + "#" + std::to_string(arenas_.size());
+  ao.stream = opts_.stream;
   arenas_.push_back(std::make_unique<Arena>(ctx_, ao));
   return arenas_.back()->alloc(bytes, align);
 }

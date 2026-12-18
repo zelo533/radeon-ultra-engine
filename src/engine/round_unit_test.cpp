@@ -78,22 +78,28 @@ struct FakeDrafter final : Drafter {
 struct Run {
   std::vector<int32_t> out;
   RoundStats st;
-  int mtp = 0, d2 = 0;
+  int mtp = 0, d2 = 0;                // propose() calls
+  int mtp_commits = 0, d2_commits = 0;
+  uint32_t hole_from = UINT32_MAX, hole_after_cut = 0;
 };
 
 // a request: prompt of 6 tokens, optionally opening the thinking block, `n` tokens
-Run run(const std::string& draft, const std::string& rule, bool thinking, bool with_mtp, bool with_d2, int n, double cut = 0.0, std::vector<float> d2conf = {}) {
+Run run(const std::string& draft, const std::string& rule, bool thinking, bool with_mtp, bool with_d2, int n, double cut = 0.0, std::vector<float> d2conf = {}, size_t d2good = 100,
+        bool answer_switch = true, bool skip_idle = false, bool skip_d2_think = false) {
   FakeVerifier v;
   std::vector<int32_t> content = {5, 17, 99, 4, 321};
   if (thinking) content.push_back(kThinkOpen);
   v.seq = content;
   v.pos = content.size() - 1;
   v.think_start = thinking ? content.size() : static_cast<size_t>(1) << 30;
-  FakeDrafter mtp("mtp", &v, 100, {0.9f, 0.9f, 0.9f, 0.9f}), d2("dflash2", &v, 100, d2conf.empty() ? std::vector<float>{0.95f, 0.95f, 0.9f, 0.9f, 0.8f, 0.7f, 0.3f} : d2conf);
+  FakeDrafter mtp("mtp", &v, 100, {0.9f, 0.9f, 0.9f, 0.9f}), d2("dflash2", &v, d2good, d2conf.empty() ? std::vector<float>{0.95f, 0.95f, 0.9f, 0.9f, 0.8f, 0.7f, 0.3f} : d2conf);
   RoundOptions ro;
   ro.draft = draft;
   ro.model_rule = rule;
   ro.d2_cut = cut;
+  ro.answer_switch = answer_switch;
+  ro.skip_idle_commit = skip_idle;
+  ro.skip_d2_in_think = skip_d2_think;
   RoundLoop::Hooks h;
   h.is_stop = [](int32_t) { return false; };
   h.think_open = kThinkOpen;
@@ -106,6 +112,11 @@ Run run(const std::string& draft, const std::string& rule, bool thinking, bool w
   r.st = loop.stats();
   r.mtp = mtp.proposes;
   r.d2 = d2.proposes;
+  r.hole_from = loop.idle_hole_from();
+  loop.truncate(r.hole_from == UINT32_MAX ? 0 : r.hole_from);
+  r.hole_after_cut = loop.idle_hole_from();
+  r.mtp_commits = mtp.commits;
+  r.d2_commits = d2.commits;
   return r;
 }
 
@@ -167,6 +178,35 @@ int main() {
       check(c5.st.rows_hist[8] == 0, strf("cut 0.5: no 8-row window (c0 had %llu)", (unsigned long long)c0.st.rows_hist[8]));
       Run c9 = run("dflash2", "", false, true, true, 60, 0.99);
       check(c9.out == pa && c9.st.plain_rounds == c9.st.rounds, "cut 0.99: every offer is cut away, plain rounds only");
+    }
+    {
+      std::printf("== the answer switch: DFlash2 runs the answer while it earns its round, MTP takes it over when it does not\n");
+      const std::vector<int32_t> pl = plain(false, 400);
+      Run strong = run("auto", "", false, true, true, 400);
+      check(strong.out == pl && strong.mtp == 0 && strong.d2 > 0, strf("a DFlash2 that is right keeps the answer (mtp %d, dflash2 %d)", strong.mtp, strong.d2));
+      Run weak = run("auto", "", false, true, true, 400, 0.0, {}, 0);
+      check(weak.out == pl && weak.mtp > weak.d2 && weak.d2 > 0, strf("a DFlash2 that is always wrong hands the answer to MTP and probes it now and then (mtp %d, dflash2 %d)", weak.mtp, weak.d2));
+      Run fixed = run("auto", "", false, true, true, 400, 0.0, {}, 0, false);
+      check(fixed.out == pl && fixed.mtp == 0 && fixed.d2 > 0, "answer_switch off: DFlash2 keeps the answer whatever its acceptance");
+      Run think = run("auto", "", true, true, true, 160, 0.0, {}, 0);
+      check(think.out == plain(true, 160) && think.mtp > 0, "a weak DFlash2 and a thinking text: MTP in the reasoning block, stream equals the model");
+    }
+    {
+      std::printf("== skipping the commit of the drafter a request leaves idle\n");
+      const std::vector<int32_t> pl = plain(false, 60);
+      Run keep = run("auto", "", false, true, true, 60);
+      Run skip = run("auto", "", false, true, true, 60, 0.0, {}, 100, true, true);
+      check(skip.out == pl && keep.mtp_commits > 0 && skip.mtp_commits == 0 && skip.d2_commits > 0, strf("answer request: MTP commits %d -> %d, DFlash2 commits %d", keep.mtp_commits, skip.mtp_commits, skip.d2_commits));
+      Run think = run("auto", "", true, true, true, 120, 0.0, {}, 100, true, true);
+      check(think.out == plain(true, 120) && think.mtp_commits > 0, "a request that starts in the reasoning block keeps both drafters current");
+      Run fd = run("auto", "dflash2", false, true, true, 60, 0.0, {}, 100, true, true);
+      check(fd.out == pl && fd.mtp_commits == 0 && fd.d2_commits > 0, "rule dflash2: MTP commits skipped");
+      Run sd = run("auto", "", true, true, true, 120, 0.0, {}, 100, true, false, true);
+      Run kd = run("auto", "", true, true, true, 120);
+      check(sd.out == plain(true, 120) && sd.d2_commits < kd.d2_commits && sd.mtp_commits == kd.mtp_commits && sd.hole_from != UINT32_MAX,
+            strf("skip_d2_in_think: DFlash2 commits %d -> %d, stream equals the model, holes recorded from %u", kd.d2_commits, sd.d2_commits, sd.hole_from));
+      check(skip.hole_from == 4 && keep.hole_from == UINT32_MAX && think.hole_from == UINT32_MAX, strf("the first skipped position is recorded (%u), none without a skip (%u / %u)", skip.hole_from, keep.hole_from, think.hole_from));
+      check(skip.hole_after_cut == UINT32_MAX, "a cut at the start of the holes forgets them");
     }
     std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "PASSED", g_fail);
     return g_fail ? 1 : 0;

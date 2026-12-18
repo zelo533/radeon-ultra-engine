@@ -118,9 +118,14 @@ ModelPlan plan_model(const gguf::File& model, const ManifestOptions& mo, const P
   plan.arena_of.assign(m.entries.size(), -1);
   plan.slot_of.assign(m.entries.size(), -1);
   std::map<int, Unit> units;
+  std::vector<uint32_t> resident_items;
   for (uint32_t i = 0; i < m.entries.size(); ++i) {
     const ManifestEntry& e = m.entries[i];
     if (e.where != Where::Device) continue;
+    if (po.resident && po.resident(e)) {
+      resident_items.push_back(i);
+      continue;
+    }
     Unit& u = units[e.layer];
     u.layer = e.layer;
     u.items.push_back(i);
@@ -177,6 +182,32 @@ ModelPlan plan_model(const gguf::File& model, const ManifestOptions& mo, const P
         if (pt.codec) plan.converted_bytes += t.nbytes;
         ap.tensors.push_back(pt);
       }
+    }
+    ap.used = off;
+    plan.total_bytes += off;
+    plan.arenas.push_back(std::move(ap));
+  }
+  if (!resident_items.empty()) {
+    ArenaPlan ap;
+    ap.resident = true;
+    ap.layers.push_back(-1);
+    uint64_t off = 0;
+    for (uint32_t ei : resident_items) {
+      const gguf::Tensor& t = *m.entries[ei].tensor;
+      PlacedTensor pt;
+      pt.entry = ei;
+      pt.offset = off;
+      pt.bytes = t.nbytes;
+      if (po.use_codecs && (!po.use_codec || po.use_codec(m.entries[ei]))) {
+        const quant::LtlCodec* c = quant::ltl_codec(t.type);
+        if (c && c->tile_bytes && t.nbytes % c->tile_bytes == 0) pt.codec = c;
+      }
+      off += align_up_u64(t.nbytes, kTensorAlign);
+      plan.arena_of[ei] = static_cast<int32_t>(plan.arenas.size());
+      plan.slot_of[ei] = static_cast<int32_t>(ap.tensors.size());
+      plan.payload_bytes += t.nbytes;
+      if (pt.codec) plan.converted_bytes += t.nbytes;
+      ap.tensors.push_back(pt);
     }
     ap.used = off;
     plan.total_bytes += off;

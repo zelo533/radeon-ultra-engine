@@ -80,7 +80,7 @@ It is meant for people who own a similar Radeon card, and for their AI coding ag
 * **One model file.** Every number here, for the engine and for the card tuning alike, was measured with one model file, `Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_S-00001-of-00002.gguf` (the uncensored, abliterated build of Qwen4-35B-A3B in the 3-bit GSQ-RCO IQ3_S quantisation, with its n-gram table), on one Radeon RX 7900 XT. Another file, another quantisation or another card will give other numbers.
 * It is not a general GGUF runner, not an official AMD project, and not a way to run other models.
 * **Drafting never changes the output**: the text with `--draft mtp`, `dflash2`, `copy` or `auto` equals the text without drafting (see "What exact means" below).
-* Plain decode of 300 tokens per second was not reached. A token of this model streams about 2.2 GB (2,094.7 MB of weights, 126 MB of recurrent state, some attention cache); with every wait between its 347 dependent stages removed, a synthetic token with the engine's real stage list takes 2,832 us (353 tokens per second), and the engine takes 3,969 us (252 through the server is 77 % of the 328 tokens per second that streaming the file's 2.41 GB at the measured ceiling would allow). Two exact levers were measured outside the engine, the Infinity Cache flag above and a barrier-free chain of stages; projected plain speed with them built is about 282 expected and about 321 at the upper bound on the stock card, projections and not measurements (`docs/STATUS.md`, 1). Changes of the weights were examined on paper only and are not part of this engine.
+* Plain decode of 300 tokens per second was not reached. A token of this model streams about 2.2 GB (2,094.7 MB of weights, 126 MB of recurrent state, some attention cache); with every wait between its 347 dependent stages removed, a synthetic token with the engine's real stage list takes 2,832 us (353 tokens per second), and the engine took 3,969 us in v1.0.0 and 3,686 us in v1.2.0 (272 through the server is 82 % of the 328 tokens per second that streaming the file's 2.41 GB at the measured ceiling would allow). Two exact levers were measured outside the engine, the Infinity Cache flag above and a barrier-free chain of stages; projected plain speed with them built is about 282 expected and about 321 at the upper bound on the stock card, projections and not measurements (`docs/STATUS.md`, 1). Changes of the weights were examined on paper only and are not part of this engine.
 
 ## Requirements
 
@@ -96,7 +96,7 @@ git clone https://github.com/zelo533/radeon-ultra-engine.git && cd radeon-ultra-
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build -L unit        # tests that need neither a model file nor the card
-build/src/cli/rue version             # rue 1.0.1 (Radeon Ultra Engine)
+build/src/cli/rue version             # rue 1.2.0 (Radeon Ultra Engine)
 ```
 
 Tested in a Fedora 45 container with GCC 16.2.1, CMake 4.3.0, Ninja 1.13.2, glslc (shaderc 2026.4), Python 3.15.2 and Vulkan headers 1.4.363. On 16 threads the build took about 70 seconds without the oracle option and 130 seconds with it, the build tree is about 900 MB, and `ctest -L unit` took about 7 minutes (19 tests, 20 with the oracle option). The build prints a few compiler warnings in test programs and no errors. Other compilers and distributions were not tried.
@@ -133,7 +133,7 @@ Plain decode, the two model drafters and the copy drafter, batched prompt readin
 
 * Tested on one card, one driver, one model file and one compiler. No Windows build.
 * Sampling at temperature above 0 runs on the card and drafts for top-k 1 to 32 (1 to 25 with penalties), any top-p and any penalties, and for the whole vocabulary without penalties; top-p without a top-k, penalties without a top-k and top-k above the limits do not draft and partly use a CPU sampler.
-* Verification windows are at most 8 rows and the context limit is 65,536. One sequence is live on the card at a time.
+* Verification windows hold 8 rows by default and up to 16 with `--window-rows`, whose card study is unfinished (`docs/STATUS.md`, 3); the context limit is 65,536. One sequence is live on the card at a time.
 * The output head's error-bound table is valid for one model file; for another file the engine uses the exact head (7 % slower). The bound is measured, not proved.
 * A request that continues a cached conversation can give different (equally valid) text from a read of the whole prompt.
 * Sampled code with `--draft auto` reaches 461 to 486, not 500 (the policy uses the model's own draft block when a request samples).

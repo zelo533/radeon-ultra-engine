@@ -170,6 +170,9 @@ Notation: `W` columns; costs are per added column beyond the first unless stated
 
 ### 4.2 Routed experts (`moe_gu`, `moe_down`)
 
+(As built since: the plan below is made once per layer by the last workgroup of the router product, not in every workgroup of the gate prologue, and the terms of `moe_down` go to shared memory instead of a register
+array; `docs/FINDINGS.md`, 5.2, has the measurements.)
+
 - **Plan inside the gate prologue** (no extra stage): every workgroup computes the top-8 of all W columns redundantly (8 rounds
   of `subgroupClusteredMax` per column, about 0.4 us per column) and builds, in LDS, for each `(c, s)` the *first occurrence* flag
   of its expert in canonical order (column-major, slot-minor) and for the expert the list of `(c', s')` that picked it (at most W entries; one nibble per column holding slot+1, as Citron's `qwen4_ffn_plan` [S]).

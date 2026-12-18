@@ -1,0 +1,237 @@
+#version 460
+// pf_mb.comp: dense quantised GEMM of PROMPT READING from PRE-DECODED operands (prefix pf_mb; companion of pf_mm.comp, same arithmetic, bit-identical output).
+//   Y[t][i] = sum_k W[i][k] * x[t][k]
+// pf_mm decodes the weights into shared-memory tiles inside the kernel and reads every 16 x 16 matrix operand from shared memory. This kernel has no shared memory, no barrier and no
+// decoder: both operands were written once per chunk as 16 x 16 int8 FRAGMENTS (256 consecutive bytes, 16 bytes per row) followed by the scales of their 32 k values:
+//   weights (pf_mb_packw): [row tile of 16][k / 32] block of PF_BBLK bytes: fragment k 0..15, fragment k 16..31 (row r at r * 16), then per row
+//        K-quants  {float dw = d * scale, float mw = dmin * min}      Q6_K {dw of k 0..15, dw of k 16..31}      Q8_0 / IQ4_XS {dw}
+//   activations (pf_mb_packa): [token tile of 16][k / 32] block of 640 bytes: the two fragments, 16 floats da, 16 floats sum(q_x), token e * 4 + q at index q * 4 + e
+// Every wave works alone on (16 TMW) tokens x (16 TNW) rows; a lane reads the 16 bytes of row lane % 16 of a fragment with one 128-bit load.
+//
+// Arithmetic: pf_mm.comp with PF_MAGIC = 1, operation by operation: per scale group f = bits(int32 sum started at 0x4B400000), t = fma(dw, f, -dw * 12582912),
+// [t = fma(-mw, xs, t)], acc = fma(da, t, acc), groups in k order. dw * 12582912 is made with ldexp so that the compiler does not see the relation (it would undo the fma).
+//
+// cfg = out * 1000 + scale class * 100 + tile (out 2, hc_up: its own tile list). scale class: 0 one scale per 32 (Q8_0, IQ4_XS), 1 scale + minimum per 32 (Q4_K, Q5_K), 2 one scale per 16 (Q6_K)
+// rue:variant pf_mb_cfg0 PF_SC=0 PF_TMW=4 PF_TNW=4
+// rue:variant pf_mb_cfg100 PF_SC=1 PF_TMW=4 PF_TNW=4
+// rue:variant pf_mb_cfg200 PF_SC=2 PF_TMW=4 PF_TNW=4
+// rue:variant pf_mb_cfg2 PF_SC=0 PF_TMW=4 PF_TNW=6
+// rue:variant pf_mb_cfg102 PF_SC=1 PF_TMW=4 PF_TNW=6
+// rue:variant pf_mb_cfg202 PF_SC=2 PF_TMW=4 PF_TNW=6
+// rue:variant pf_mb_cfg3 PF_SC=0 PF_TMW=4 PF_TNW=4 PF_WM=2 PF_WN=2
+// rue:variant pf_mb_cfg103 PF_SC=1 PF_TMW=4 PF_TNW=4 PF_WM=2 PF_WN=2
+// rue:variant pf_mb_cfg203 PF_SC=2 PF_TMW=4 PF_TNW=4 PF_WM=2 PF_WN=2
+// rue:variant pf_mb_cfg1000 PF_SC=0 PF_TMW=4 PF_TNW=4 PF_OUT=1
+// rue:variant pf_mb_cfg1100 PF_SC=1 PF_TMW=4 PF_TNW=4 PF_OUT=1
+// rue:variant pf_mb_cfg1200 PF_SC=2 PF_TMW=4 PF_TNW=4 PF_OUT=1
+// rue:variant pf_mb_cfg2000 PF_SC=0 PF_TMW=2 PF_TNW=8 PF_OUT=2
+// rue:variant pf_mb_cfg2002 PF_SC=0 PF_TMW=3 PF_TNW=8 PF_OUT=2
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+#if PF_OUT == 2
+#include "act32.glsl"
+#endif
+
+#ifndef PF_SC
+#define PF_SC 0
+#endif
+#ifndef PF_TMW
+#define PF_TMW 4
+#endif
+#ifndef PF_TNW
+#define PF_TNW 4
+#endif
+#ifndef PF_WM
+#define PF_WM 1
+#endif
+#ifndef PF_WN
+#define PF_WN 1
+#endif
+#ifndef PF_OUT
+#define PF_OUT 0
+#endif
+
+layout(local_size_x = 64 * PF_WM * PF_WN) in;
+
+// Grid: order 1: x = token tiles, y = row tiles; order 0: x = row tiles, y = token tiles (a tile = the workgroup's 16 TMW WM tokens x 16 TNW WN rows).
+layout(push_constant, std430) uniform PC {
+    uint64_t b;        // packed weights
+    uint64_t a;        // packed activations
+    uint64_t y;        // OUT 0: float [T][ldy]
+    uint64_t p0, p1, p2;   // OUT 1 (residual write-back, see pf_mm.comp): R in, R out, lo_raw (stride aux)
+    uint64_t p3, p4, p5;   // OUT 2 (hc_up, pf_mm OUT 4: M = 8192, K = 256, x mixed from the four streams): p0 R, p1 rinv, p2 gamma, y = x float, p3 .. p5 = act32 q, d, s of x
+    uint M, K, T, ldy, order, aux;
+} pc;
+
+const uint TMW = uint(PF_TMW), TNW = uint(PF_TNW);
+const uint ABLK = 640u, BBLK = PF_SC == 0 ? 576u : 640u;
+
+#define MA coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MC coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MF coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+struct Ops {
+    MA fa[2u * PF_TMW];
+    MB fb[2u * PF_TNW];
+    vec4 da[PF_TMW], xs[PF_TMW];
+    vec2 sw[PF_TNW];
+};
+
+uint64_t ab[PF_TMW];
+uint64_t bb[PF_TNW];
+uint r4, q16;     // byte offsets of the lane: row * 4, quarter * 16
+
+void ops_load(out Ops o, uint g) {
+    [[unroll]] for (uint m = 0u; m < TMW; m++) {
+        const uint64_t p = ab[m] + uint64_t(g * ABLK);
+        coopMatLoad(o.fa[2u * m], RoV4(p).v, 0u, 1u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(o.fa[2u * m + 1u], RoV4(p).v, 16u, 1u, gl_CooperativeMatrixLayoutRowMajor);
+        o.da[m] = RoF4(p + uint64_t(q16)).v[32];
+        o.xs[m] = PF_SC == 1 ? RoF4(p + uint64_t(q16)).v[36] : vec4(0.0);
+    }
+    [[unroll]] for (uint n = 0u; n < TNW; n++) {
+        const uint64_t p = bb[n] + uint64_t(g * BBLK);
+        coopMatLoad(o.fb[2u * n], RoV4(p).v, 0u, 1u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(o.fb[2u * n + 1u], RoV4(p).v, 16u, 1u, gl_CooperativeMatrixLayoutColumnMajor);
+#if PF_SC == 0
+        o.sw[n] = vec2(RoF32(p + uint64_t(r4)).v[128], 0.0);
+#else
+        o.sw[n] = uintBitsToFloat(RoU32x2(p + uint64_t(r4 * 2u)).v[64]);
+#endif
+    }
+}
+
+MF accf[PF_TMW * PF_TNW];
+
+#if PF_OUT == 2
+shared float sh_st[PF_WM * PF_TMW * 16 * 32];     // 32 output columns x the tokens of every wave
+#endif
+
+float bias(float dw) { return ldexp(dw * 1.5, 23); }   // dw * 12582912, exact
+
+void ops_run(in Ops o) {
+    const MC zero = MC(0x4B400000);
+    MC ci[PF_TMW * PF_TNW];
+#if PF_SC == 2
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        [[unroll]] for (uint n = 0u; n < TNW; n++)
+            [[unroll]] for (uint m = 0u; m < TMW; m++) ci[m * TNW + n] = coopMatMulAdd(o.fa[2u * m + h], o.fb[2u * n + h], zero);
+        [[unroll]] for (uint n = 0u; n < TNW; n++) {
+            const float dw = o.sw[n][h], dm = bias(dw);
+            [[unroll]] for (uint m = 0u; m < TMW; m++)
+                [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                    const float t = fma(dw, intBitsToFloat(ci[m * TNW + n][e]), -dm);
+                    accf[m * TNW + n][e] = fma(o.da[m][e], t, accf[m * TNW + n][e]);
+                }
+        }
+    }
+#else
+    [[unroll]] for (uint n = 0u; n < TNW; n++) {
+        [[unroll]] for (uint m = 0u; m < TMW; m++) ci[m * TNW + n] = coopMatMulAdd(o.fa[2u * m], o.fb[2u * n], zero);
+        [[unroll]] for (uint m = 0u; m < TMW; m++) ci[m * TNW + n] = coopMatMulAdd(o.fa[2u * m + 1u], o.fb[2u * n + 1u], ci[m * TNW + n]);
+        const float dw = o.sw[n].x, dm = bias(dw);
+        [[unroll]] for (uint m = 0u; m < TMW; m++)
+            [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                float t = fma(dw, intBitsToFloat(ci[m * TNW + n][e]), -dm);
+                if (PF_SC == 1) t = fma(-o.sw[n].y, o.xs[m][e], t);
+                accf[m * TNW + n][e] = fma(o.da[m][e], t, accf[m * TNW + n][e]);
+            }
+    }
+#endif
+}
+
+void main() {
+    const uint wid = gl_SubgroupID, wm = wid / uint(PF_WN), wn = wid % uint(PF_WN);
+    const uint lane = gl_SubgroupInvocationID, lane16 = lane & 15u, hl = lane >> 4;
+    r4 = lane16 * 4u;
+    q16 = hl * 16u;
+    const uint gw = pc.order != 0u ? gl_WorkGroupID.y : gl_WorkGroupID.x, gt = pc.order != 0u ? gl_WorkGroupID.x : gl_WorkGroupID.y;
+    const uint tt0 = (gt * uint(PF_WM) + wm) * TMW, wt0 = (gw * uint(PF_WN) + wn) * TNW;      // first token tile / row tile of the wave
+    const uint ntt = (pc.T + 15u) >> 4, nwt = (pc.M + 15u) >> 4, ng = pc.K >> 5;
+    [[unroll]] for (uint m = 0u; m < TMW; m++) ab[m] = pc.a + uint64_t(min(tt0 + m, ntt - 1u)) * uint64_t(ng * ABLK);
+#if PF_OUT == 2
+    const uint i0 = gw * 32u;      // order 0: x = the 64 blocks of 32 columns; tile n = stream n / 2, columns i0 + 16 (n % 2) ..
+    [[unroll]] for (uint n = 0u; n < TNW; n++) bb[n] = pc.b + uint64_t((n >> 1) * 128u + (i0 >> 4) + (n & 1u)) * uint64_t(ng * BBLK);
+#else
+    [[unroll]] for (uint n = 0u; n < TNW; n++) bb[n] = pc.b + uint64_t(min(wt0 + n, nwt - 1u)) * uint64_t(ng * BBLK);
+#endif
+    [[unroll]] for (uint x = 0u; x < TMW * TNW; x++) accf[x] = MF(0.0);
+
+    for (uint g = 0u; g < ng; g++) {
+        Ops o;
+        ops_load(o, g);
+        ops_run(o);
+    }
+
+    const uint tw0 = tt0 * 16u, rw0 = wt0 * 16u;
+#if PF_OUT == 0
+    [[unroll]] for (uint m = 0u; m < TMW; m++)
+        [[unroll]] for (uint n = 0u; n < TNW; n++) {
+            const uint i = rw0 + n * 16u + lane16;
+            [[unroll]] for (uint e = 0u; e < 4u; e++) {
+                const uint t = tw0 + m * 16u + e * 4u + hl;
+                if (t < pc.T && i < pc.M) RUE_PTR(RwF32, pc.y, (t * pc.ldy + i) * 4u).v[0] = accf[m * TNW + n][e];
+            }
+        }
+#elif PF_OUT == 2
+    // hc_up: x = 0.25 * (((t0 + t1) + t2) + t3), t_s = sigmoid(G_s) * ((R * rinv) * gamma); float and act32 (the epilogue of pf_mm OUT 4)
+    const uint stb = wm * TMW * 16u * 32u;
+    [[unroll]] for (uint m = 0u; m < TMW; m++)
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            const uint t = min(tw0 + m * 16u + e * 4u + hl, pc.T - 1u);
+            float rv[4];
+            [[unroll]] for (uint s4 = 0u; s4 < 4u; s4++) rv[s4] = RUE_PTR(RoF32, pc.p1, (t * 4u + s4) * 4u).v[0];
+            [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                const uint col = i0 + j * 16u + lane16;
+                float tt[4];
+                [[unroll]] for (uint s4 = 0u; s4 < 4u; s4++) {
+                    const float g = accf[m * TNW + s4 * 2u + j][e];
+                    const float xn = (RUE_PTR(RoF32, pc.p0, ((t * 4u + s4) * 2048u + col) * 4u).v[0] * rv[s4]) * RUE_PTR(RoF32, pc.p2, (s4 * 2048u + col) * 4u).v[0];
+                    tt[s4] = (1.0 / (1.0 + exp(-g))) * xn;
+                }
+                const float xv = 0.25 * (((tt[0] + tt[1]) + tt[2]) + tt[3]);
+                if (tw0 + m * 16u + e * 4u + hl < pc.T) RUE_PTR(RwF32, pc.y, (t * 2048u + col) * 4u).v[0] = xv;
+                sh_st[stb + (m * 16u + e * 4u + hl) * 32u + j * 16u + lane16] = xv;
+            }
+        }
+    memoryBarrierShared();
+    subgroupBarrier();
+    [[dont_unroll]] for (uint c = 0u; c < TMW * 8u; c++) {      // two tokens per pass (one per half wave)
+        const uint tl = c * 2u + (lane >> 5), t = tw0 + tl;
+        const Act32Out o = act32_block(sh_st[stb + tl * 32u + (lane & 31u)]);
+        if (t < pc.T) act32_store(o, pc.p3, pc.p4, pc.p5, t * 64u + gw);
+    }
+#else
+    // residual write-back: R'[t][s][i] = fma(y, w_s, R[t][s][i]) (the loads of R of one token tile are issued before its stores: R may be written in place)
+    [[unroll]] for (uint m = 0u; m < TMW; m++) {
+        float wgt[4][4], rin[4][PF_TNW][4];
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            const uint t = min(tw0 + m * 16u + e * 4u + hl, pc.T - 1u);
+            [[unroll]] for (uint s4 = 0u; s4 < 4u; s4++) wgt[e][s4] = RUE_PTR(RoF32, pc.p2, (t * pc.aux + 256u + s4) * 4u).v[0];
+            [[unroll]] for (uint n = 0u; n < TNW; n++) {
+                const uint i = min(rw0 + n * 16u + lane16, pc.M - 1u);
+                [[unroll]] for (uint s4 = 0u; s4 < 4u; s4++) rin[e][n][s4] = RUE_PTR(RoF32, pc.p0, ((t * 4u + s4) * 2048u + i) * 4u).v[0];
+            }
+        }
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
+            const uint t = tw0 + m * 16u + e * 4u + hl;
+            if (t < pc.T) {
+                float wg4[4];
+                [[unroll]] for (uint s4 = 0u; s4 < 4u; s4++) wg4[s4] = 2.0 / (1.0 + exp(-(wgt[e][s4] * 0.25)));
+                [[unroll]] for (uint n = 0u; n < TNW; n++) {
+                    const uint i = rw0 + n * 16u + lane16;
+                    if (i < pc.M) {
+                        const float yv = accf[m * TNW + n][e];
+                        [[unroll]] for (uint s4 = 0u; s4 < 4u; s4++) RUE_PTR(RwF32, pc.p1, ((t * 4u + s4) * 2048u + i) * 4u).v[0] = fma(yv, wg4[s4], rin[e][n][s4]);
+                    }
+                }
+            }
+        }
+    }
+#endif
+}

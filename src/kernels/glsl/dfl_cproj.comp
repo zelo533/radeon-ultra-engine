@@ -1,0 +1,100 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "rue_bda.glsl"
+const uint DK_LAYOUT = 0u;   // GGUF block layout
+#include "dec_k.glsl"
+#include "act32.glsl"
+// dfl_cproj: the dynamic-convolution glue of one drafter sublayer in ONE stage: the 512-row projection of the sublayer's normed input (mv_k arithmetic, 8 columns, K = 2048,
+// one 64-weight unit per lane, 32 lanes per row, 4 rows per workgroup, the same fma chain and butterfly as mv_k with WG 128 / LPR 32: the projected values are the same words)
+// and, for the rows of side 0, the convolution itself followed by the act32 quantisation that feeds the q / k / v (or gate / up) products.
+//
+// Rows of the projection p[t][0..511] (t = block row 0..7): side s tap k group g at s * 256 + k * 128 + g (dflash2: dyn). The convolution of side 0 (dfl_rowop, CONV = 1, SIDE = 0, no norm):
+//     w_k[c]  = p[t][k * 128 + c / 16] + base[c + 2048 * k]                 (k = 0, 1; base = the sublayer's conv base [4][2048], tap k of side 0)
+//     y[t][c] = fma(w_1[c], x[t - 1][c], w_0[c] * x[t][c])                  (x[-1] = 0; x = the normed input as float rows, 8 x 2048)
+// Workgroup w < 64 owns the 32 channels 32 w .. 32 w + 31 = the four projection rows 2 w, 2 w + 1 (tap 0, groups 2 w, 2 w + 1) and 128 + 2 w, 129 + 2 w (tap 1) and finishes those
+// channels of all 8 rows: act32 block w of every row t (flat block t * 64 + w). Workgroups 64 .. 127 project the rows 256 .. 511 (side 1: tap 0 / tap 1 coefficients of the residual
+// convolution that follows the attention / FFN product) and store them as floats p[t][row] for dfl_rowop.
+// spec 2 TYPE (0 Q8_0, 1 Q4_K, 2 Q5_K; GGUF layout of the rows).
+layout(local_size_x = 128) in;
+layout(constant_id = 2) const uint TYPE = 0;
+const uint K = 2048u, COLS = 8u, LPR = 32u;
+layout(push_constant, std430) uniform PC {
+    RoU32 xq;       // act32 of the normed input rows (8 columns of K)
+    RoU32 xd;
+    RoU32 xs;
+    RoU32 w;        // the 512 x 2048 projection matrix of the file
+    RwF32 dyn;      // [8][512] floats: rows 256 .. 511 are stored here
+    RoF32 x;        // [8][2048] floats: the normed input rows (the convolution's operand)
+    RoF32 base;     // [4][2048] conv base of the sublayer
+    RwU32 oq;       // act32 of the convolved rows
+    RwF32 od;
+    RwI32 os;
+    uint row_bytes;
+    uint dyns;      // row stride of dyn in floats (512)
+} pc;
+shared float sh_p[COLS * 4];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x, lane = lid & 31u, grp = lid >> 5, wgi = gl_WorkGroupID.x;
+    const bool conv = wgi < 64u;
+    // the projection row of this row group
+    const uint row = conv ? ((grp < 2u) ? 2u * wgi + grp : 128u + 2u * wgi + (grp - 2u)) : 256u + (wgi - 64u) * 4u + grp;
+    const uint64_t rowaddr = uint64_t(pc.w) + uint64_t(row * pc.row_bytes);
+    // loads of the convolution's operands first (they are consumed after the reduction): wave grp serves the columns grp and grp + 4 (channel 32 wgi + lane)
+    const uint ch = 32u * wgi + lane;
+    float xa[2], xb[2], b0 = 0.0, b1 = 0.0;
+    if (conv) {
+        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+            const uint t = grp + 4u * j;
+            xa[j] = pc.x.v[t * 2048u + ch];
+            xb[j] = (t > 0u) ? pc.x.v[(t - 1u) * 2048u + ch] : 0.0;
+        }
+        b0 = pc.base.v[ch];
+        b1 = pc.base.v[ch + 2048u];
+    }
+    float acc[COLS];
+    [[unroll]] for (uint c = 0u; c < COLS; c++) acc[c] = 0.0;
+    // one unit per lane (K / 64 = 32 = LPR)
+    DkW8 w8; DkW4 w4; DkW5 w5;
+    if (TYPE == 0u) w8 = dk_load_q8(rowaddr, lane);
+    else if (TYPE == 1u) w4 = dk_load_q4(rowaddr, lane);
+    else w5 = dk_load_q5(rowaddr, lane);
+    DkP8 p8; DkP45 p45;
+    if (TYPE == 0u) p8 = dk_prep_q8(w8);
+    else if (TYPE == 1u) p45 = dk_prep_q4(w4, lane);
+    else p45 = dk_prep_q5(w5, lane);
+    [[unroll]] for (uint c = 0u; c < COLS; c++) {
+        const DkAct64 a = dk_act64(uint64_t(pc.xq) + uint64_t(c) * uint64_t(K), uint64_t(pc.xd) + uint64_t(c) * uint64_t(K / 8u), uint64_t(pc.xs) + uint64_t(c) * uint64_t(K / 4u), lane);
+        if (TYPE == 0u) acc[c] = dk_dot_q8(p8, a, acc[c]);
+        else acc[c] = dk_dot_q45(p45, a, acc[c]);
+    }
+    [[unroll]] for (uint c = 0u; c < COLS; c++) {
+        float s = acc[c];
+        for (uint o = LPR / 2u; o > 0u; o >>= 1) s += subgroupShuffleXor(s, o);
+        acc[c] = s;
+    }
+    if (!conv) {
+        if (lane == 0u) {
+            [[unroll]] for (uint c = 0u; c < COLS; c++) pc.dyn.v[c * pc.dyns + row] = acc[c];
+        }
+        return;
+    }
+    if (lane == 0u) {
+        [[unroll]] for (uint c = 0u; c < COLS; c++) sh_p[c * 4u + grp] = acc[c];
+    }
+    barrier();
+    // convolution + act32 of block wgi for the columns grp and grp + 4; lane = channel within the block (channels 0..15: group 2 wgi, 16..31: group 2 wgi + 1)
+    [[unroll]] for (uint j = 0u; j < 2u; j++) {
+        const uint t = grp + 4u * j;
+        const uint g = lane >> 4;
+        const float w0 = sh_p[t * 4u + g] + b0;
+        const float w1 = sh_p[t * 4u + 2u + g] + b1;
+        const float y = fma(w1, xb[j], w0 * xa[j]);
+        Act32Out o = act32_block(y);
+        act32_store(o, uint64_t(pc.oq), uint64_t(pc.od), uint64_t(pc.os), t * 64u + wgi);
+    }
+}

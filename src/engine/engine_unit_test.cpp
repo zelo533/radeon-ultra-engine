@@ -384,9 +384,20 @@ void test_window_sampling() {
   CHECK(window_sampling(t).noise && window_sampling(t).temperature == 1.0f && !window_sampling(g).noise && !window_sampling(t1).noise);
 }
 
+void test_widths_by_use() {
+  std::array<double, kMaxCols + 1> use{};
+  std::array<uint32_t, kMaxCols> out{};
+  CHECK(widths_by_use(use, 8, out) == 8 && out[0] == 1 && out[7] == 8);
+  use[16] = 3.0; use[8] = 2.0; use[11] = 2.0;
+  CHECK(widths_by_use(use, kMaxCols, out) == kMaxCols && out[0] == 16 && out[1] == 8 && out[2] == 11 && out[3] == 1 && out[15] == 15);
+  CHECK(widths_by_use(use, 8, out) == 8 && out[0] == 8 && out[1] == 1 && out[7] == 7);   // a cap below the widest used width
+  CHECK(widths_by_use(use, 99, out) == kMaxCols);
+}
+
 }  // namespace
 
 int main() {
+  test_widths_by_use();
   test_window_sampling();
   test_validator();
   test_workspace();

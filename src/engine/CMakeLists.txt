@@ -3,7 +3,7 @@
 find_package(Threads REQUIRED)
 
 include(RueShaders)
-add_library(rue_engine STATIC manifest.cpp loader.cpp state.cpp host_step.cpp plan.cpp sysinfo.cpp decode_plan.cpp gpu_core.cpp dflash2_gpu.cpp dflash2_plan.cpp prefill_plan.cpp gpu_prefill.cpp window_verify.cpp prefill_taps.cpp)
+add_library(rue_engine STATIC manifest.cpp loader.cpp state.cpp host_step.cpp plan.cpp sysinfo.cpp decode_plan.cpp gpu_core.cpp dflash2_gpu.cpp dflash2_plan.cpp prefill_plan.cpp gpu_prefill.cpp window_verify.cpp prefill_taps.cpp anatomy.cpp)
 # (verify_seq.cpp and mtp_drafter.cpp are appended to rue_engine below, the round loop and the copy drafter to rue_serve)
 # the engine's own small shaders (decode_*.comp); they use the act32 include of src/kernels
 rue_add_shaders(rue_engine SYMBOL rue::engine::decode_shaders GLOB "glsl/*.comp"
@@ -132,7 +132,10 @@ if(TARGET rue_draft)
   add_test(NAME gpu_dflash2_parity COMMAND rue-dflash2-gpu parity --text code)
   add_test(NAME gpu_dflash2_accept COMMAND rue-dflash2-gpu accept --text code,think,edit)
   add_test(NAME gpu_dflash2_cost COMMAND rue-dflash2-gpu cost --reps 50)
-  set_tests_properties(gpu_dflash2_parity gpu_dflash2_accept gpu_dflash2_cost PROPERTIES LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 900)
+  # the same with a requantised drafter file (tools/drafter-requantize.sh) named Qwen4-35B-A3B-DFlash2-Q5_K.gguf / -Q4_K.gguf in RUE_DRAFTER_DIR; skipped when it is not there
+  add_test(NAME gpu_dflash2_accept_q5k COMMAND rue-dflash2-gpu accept --text code,think,edit --drafter-name Qwen4-35B-A3B-DFlash2-Q5_K.gguf)
+  add_test(NAME gpu_dflash2_accept_q4k COMMAND rue-dflash2-gpu accept --text code,think,edit --drafter-name Qwen4-35B-A3B-DFlash2-Q4_K.gguf)
+  set_tests_properties(gpu_dflash2_parity gpu_dflash2_accept gpu_dflash2_cost gpu_dflash2_accept_q5k gpu_dflash2_accept_q4k PROPERTIES LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 900)
 endif()
 
 # ---- the reference verifier (plain steps), the MTP drafter, the round loop, the exactness tests ----
@@ -164,6 +167,31 @@ if(TARGET rue_tok)
   add_test(NAME gpu_window_cross2051 COMMAND rue-wintest --mode cross --p0 2030 --tokens 60 --kv 4096)
   add_test(NAME gpu_window_ctx8k COMMAND rue-wintest --mode cross --p0 8000 --tokens 120 --kv 8448)
   set_tests_properties(gpu_window_cases gpu_window_features gpu_window_chain_code gpu_window_chain_think_sampled gpu_window_cross2051 gpu_window_ctx8k PROPERTIES LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+  # Windows of 9 to 16 rows (the verifier's cap above its default of 8): every accept count of every width in both forms (logits form: all 248,320 logits of every committed row compared
+  # bit for bit; production head: the fused head and the accept walk on the card), at the end of the bench prompt, at long contexts (2,030 / 2,040: windows cut at 2,051, 2,051: the first
+  # sparse window, 8,000), chains of random windows 1..16 with greedy and sampled requests, and the K-list head (served in windows of at most 8 rows).
+  add_test(NAME gpu_window_cases_wide COMMAND rue-wintest --mode cases --prompt bench --wmin 9 --wmax 16 --kv 2048)
+  add_test(NAME gpu_window_cases_wide_code COMMAND rue-wintest --mode cases --prompt code --wmin 9 --wmax 16 --sparse-nacc --kv 2048)
+  add_test(NAME gpu_window_cases_wide_at2030 COMMAND rue-wintest --mode cases --at 2030 --wmin 2 --wmax 16 --sparse-nacc --kv 4096)
+  add_test(NAME gpu_window_cases_wide_at2040 COMMAND rue-wintest --mode cases --at 2040 --wmin 2 --wmax 16 --sparse-nacc --kv 4096)
+  add_test(NAME gpu_window_cases_wide_at2051 COMMAND rue-wintest --mode cases --at 2051 --wmin 2 --wmax 16 --sparse-nacc --kv 4096)
+  add_test(NAME gpu_window_cases_wide_at8000 COMMAND rue-wintest --mode cases --at 8000 --wmin 2 --wmax 16 --sparse-nacc --kv 8448)
+  add_test(NAME gpu_window_cases_klist_wide COMMAND rue-wintest --mode cases --prompt bench --wmin 2 --wmax 16 --forms 2 --temp 1 --seed 7 --top-k 20 --top-p 0.95 --pres 0.5 --kv 2048)
+  add_test(NAME gpu_window_chain_code_wide COMMAND rue-wintest --mode chain --prompt code --tokens 2000 --kv 4096 --chain-wlo 1 --chain-whi 16)
+  add_test(NAME gpu_window_chain_code_wide_logits COMMAND rue-wintest --mode chain --prompt code --tokens 600 --kv 4096 --chain-wlo 9 --chain-whi 16 --logits)
+  add_test(NAME gpu_window_chain_think_sampled_wide COMMAND rue-wintest --mode chain --prompt think --tokens 2000 --kv 4096 --temp 1 --seed 7 --chain-wlo 1 --chain-whi 16)
+  add_test(NAME gpu_window_chain_klist_wide COMMAND rue-wintest --mode chain --prompt think --tokens 1000 --kv 4096 --temp 1 --seed 7 --top-k 20 --top-p 0.95 --pres 0.5 --chain-wlo 1 --chain-whi 16)
+  add_test(NAME gpu_window_cross2051_wide COMMAND rue-wintest --mode cross --p0 2030 --tokens 120 --kv 4096 --chain-wlo 2 --chain-whi 16)
+  add_test(NAME gpu_window_cross2051_wide_at COMMAND rue-wintest --mode cross --p0 2051 --tokens 120 --kv 4096 --chain-wlo 9 --chain-whi 16)
+  add_test(NAME gpu_window_ctx8k_wide COMMAND rue-wintest --mode cross --p0 8000 --tokens 120 --kv 8448 --chain-wlo 2 --chain-whi 16)
+  set_tests_properties(gpu_window_cases_wide gpu_window_cases_wide_code gpu_window_cases_wide_at2030 gpu_window_cases_wide_at2040 gpu_window_cases_wide_at2051 gpu_window_cases_wide_at8000
+                       gpu_window_cases_klist_wide gpu_window_chain_code_wide gpu_window_chain_code_wide_logits gpu_window_chain_think_sampled_wide gpu_window_chain_klist_wide
+                       gpu_window_cross2051_wide gpu_window_cross2051_wide_at gpu_window_ctx8k_wide PROPERTIES LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 3000)
+  # the per-kernel row exactness at every column count 9..16 (tools/window/kbench_widths.sh)
+  if(TARGET rue-kbench)
+    add_test(NAME gpu_window_kernels_wide COMMAND ${CMAKE_SOURCE_DIR}/tools/window/kbench_widths.sh $<TARGET_FILE:rue-kbench>)
+    set_tests_properties(gpu_window_kernels_wide PROPERTIES LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 3000)
+  endif()
 endif()
 
 # ---- the draft block's cache written by the batched prompt read; cells against the 8-row passes, cost of the read ----
@@ -200,6 +228,9 @@ if(TARGET rue_tok AND TARGET rue_serve)
   add_test(NAME gpu_pfpoison_pats COMMAND rue-pfpoison --text ${RUE_PFPOISON_TEXT} --suite repro --n 5300 --pats 0,0x7c007c00,0xfc00fc00,0x7bff7bff,0x00010001,0xffffffff,0x3f800000,0x00000001,0x7f7fffff,0xbc00bc00,0x00000007)   # +-inf, largest, denormal, all-ones, f32 1.0 / denormal / largest, -1.0, a small integer
   add_test(NAME gpu_pfpoison_chunkcap COMMAND rue-pfpoison --text ${RUE_PFPOISON_TEXT} --n 2400 --chunk 16 --cases "2051,2300;2300,2301;4,2100" --pats 0,0x7fc07fc0,0x57a1e0f1,0x57a1e000)   # a chunk capacity below the 64-row warm-up plan
   add_test(NAME gpu_pfpoison_lifetime COMMAND rue-pfpoison --text ${RUE_PFPOISON_TEXT} --lifetime --n 5300 --cases "2300,2900;4099,5300" --pats 0,0x7fc07fc0,0x57a1e0f1)   # every workspace byte outside a buffer's declared lifetime is overwritten after every stage (lifetimes of the running chunk plan, laid over the workspace the superset plan's layout gave the buffers)
+  # the reading kernels on pre-decoded operands and the fused write-back against the kernels that decode for themselves: every residual and the sequence state bit for bit
+  add_test(NAME gpu_prefill_switches COMMAND rue-pfpoison --text ${RUE_PFPOISON_TEXT} --n 5300 --resid --cases "4096,5300;700,1300;2300,3000;513,1100" --pats 0x57a1e0f1,0x7fc07fc0 --alt RUE_PF_PRE=0,RUE_PF_FOLD=0)
+  set_tests_properties(gpu_prefill_switches PROPERTIES ENVIRONMENT "RUE_PF_PRE=31;RUE_PF_FOLD=1" LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 1500)
   # controls: these must report a difference ("RESULT: FAIL" in the tool's output). They pass only on that line: any other failure (a mistyped option, a Vulkan error, an unreadable text file,
   # a crash) leaves the control red, and a missing model is a skip (exit code 77).
   add_test(NAME gpu_pfpoison_control_lifetime COMMAND rue-pfpoison --text ${RUE_PFPOISON_TEXT} --lifetime --lifetime-hit qn@L3.attn.kv --n 2400 --cases "2300,2400" --pats 0,0x7fc07fc0)   # a buffer destroyed before its reader
@@ -213,8 +244,13 @@ if(TARGET rue_tok AND TARGET rue_serve)
   add_test(NAME gpu_window_cases_poison COMMAND rue-wintest --mode cases --prompt code)
   add_test(NAME gpu_window_cross_poison COMMAND rue-wintest --mode cross --p0 2030 --tokens 60 --kv 4096)
   add_test(NAME gpu_window_chain_sampled_poison COMMAND rue-wintest --mode chain --prompt think --tokens 2000 --kv 4096 --temp 1 --seed 7)
+  add_test(NAME gpu_window_cases_wide_poison COMMAND rue-wintest --mode cases --prompt code --wmin 9 --wmax 16 --kv 2048)
+  add_test(NAME gpu_window_cases_wide_at2051_poison COMMAND rue-wintest --mode cases --at 2051 --wmin 2 --wmax 16 --sparse-nacc --kv 4096)
+  add_test(NAME gpu_window_cross_wide_poison COMMAND rue-wintest --mode cross --p0 2030 --tokens 120 --kv 4096 --chain-wlo 2 --chain-whi 16)
+  add_test(NAME gpu_window_chain_wide_poison COMMAND rue-wintest --mode chain --prompt think --tokens 2000 --kv 4096 --temp 1 --seed 7 --chain-wlo 1 --chain-whi 16)
   add_test(NAME gpu_decode_head_poison COMMAND rue-gpuparity --mode headcmp --tokens 256 --kv 1024)
   add_test(NAME gpu_decode_lookahead_gumbel_poison COMMAND rue-gpuparity --mode lookahead --tokens 200 --kv 1024 --temp 1 --seed 7)
+  set_tests_properties(gpu_window_cases_wide_poison gpu_window_cases_wide_at2051_poison gpu_window_cross_wide_poison gpu_window_chain_wide_poison PROPERTIES ENVIRONMENT "${RUE_POISON_ENV}" LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 3000)
   set_tests_properties(gpu_window_cases_poison gpu_window_cross_poison gpu_window_chain_sampled_poison gpu_decode_head_poison gpu_decode_lookahead_gumbel_poison PROPERTIES ENVIRONMENT "${RUE_POISON_ENV}" LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 1500)
   # The token stream of rue-gpuparity --mode bench (700 greedy / sampled tokens at a context of 16,384 cells) with the three decode-side poison switches against the same run without them:
   # the fnv1a must be equal, and the poisoned run must prove that every switch reached the memory it poisons (a count of words that still hold the pattern, above zero; cmake/RuePoisonCompare.cmake).

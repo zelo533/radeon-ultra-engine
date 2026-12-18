@@ -6,6 +6,7 @@
 
 #include "common/common.hpp"
 #include "engine/poison_env.hpp"
+#include "vk/cache_policy.hpp"
 #include "kernels/kernel.hpp"
 
 namespace rue::engine {
@@ -85,13 +86,13 @@ GpuCore::GpuCore(const GpuCoreOptions& opts) : opts_(opts) {
     params_ = std::make_unique<vk::HostBuffer>(*ctx_, 4096, vk::HostBuffer::Use::ToDevice, "params");
     {
       vk::Arena::Options co;
-      co.bytes = 4096;
+      co.bytes = 8192;
       co.kind = vk::Arena::Kind::Device;
       co.prefer_mapped = false;
       co.name = "head-ctrl";
       ctrl_ = std::make_unique<vk::Arena>(*ctx_, co);
-      ctrl_->alloc(4096);
-      ctrl_->fill_zero(0, 4096);
+      ctrl_->alloc(8192);
+      ctrl_->fill_zero(0, 8192);
     }
     std::memset(result_->data(), 0, 4096);
     std::memset(params_->data(), 0, 4096);
@@ -102,6 +103,7 @@ GpuCore::GpuCore(const GpuCoreOptions& opts) : opts_(opts) {
     report_.state_s = now_s() - t;
     say("gpu: sequence state %.1f MiB (%u cells)\n", report_.state_bytes / 1048576.0, opts_.kv_cells);
   }
+  if (const std::string ic = vk::icache::summary(); !ic.empty()) say("gpu: %s\n", ic.c_str());
   if (opts_.prefault_ngram) {
     ResidencyReport rr = host_->prefault_ngram(true, opts_.threads);
     report_.prefault_s = rr.check_s + rr.populate_s;

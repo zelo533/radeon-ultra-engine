@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// moe_plan: the routing of a verification window, computed ONCE per layer by one workgroup in a stage of its own (include/moe_plan.glsl has the format and the algorithm).
+//
+// moe_gu of a window used to repeat this in every one of its 16 * 8 * COLS workgroups: the top-8 of all COLS columns (one wave per column) and the search for the first
+// occurrence of the workgroup's expert, i.e. O(COLS^2) wave-tasks per layer (stand-alone 2.3 us at 2 columns, 5.0 at 4, 17.3 at 8). With the plan (moe_gu spec PLAN = 1) a workgroup
+// reads the entry of its rank. mv_f.comp (spec PLAN) computes the same plan inside the router stage.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 2;
+#include "rue_bda.glsl"
+#define MP_COLS COLS
+#define MP_ON true
+#include "moe_plan.glsl"
+
+layout(push_constant, std430) uniform PC {
+    uint64_t logits;     // f32 [COLS][256] at a column stride of 1,024 bytes
+    uint64_t ids;        // out: u32 [COLS][8]
+    uint64_t wts;        // out: f32 [COLS][8]
+    uint64_t plan;       // out: u32 [8 * COLS][4]
+} pc;
+
+void main() { moe_plan_make(pc.logits, pc.ids, pc.wts, pc.plan); }

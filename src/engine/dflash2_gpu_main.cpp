@@ -6,7 +6,7 @@
 //   rue-dflash2-gpu accept  [--text code,think,edit,...]    acceptance replay on the recorded captures (taps A and greedy tokens): inject + forecast on the card for every anchor,
 //                                                           tokens per round exactly as rue-dflash2-accept counts them, and the share of proposals that differ from the reference
 //   rue-dflash2-gpu cost    [--pos N]                       microseconds per round (GPU window, wall clock, by stage group), stages, bytes
-//   common: --shortlist N (head rows, 0 = every row; default 32768)  --recent N (recent-token ring rows)  --sel-host (selector tables in host memory)  --nsub N  --tol X  --drafter F  --captures DIR  --reps N
+//   common: --shortlist N (head rows, 0 = every row; default 32768)  --recent N (recent-token ring rows)  --sel-host (selector tables in host memory)  --nsub N  --tol X  --drafter F  --drafter-name NAME (a file of RUE_DRAFTER_DIR; 77 = skipped when it is not there)  --captures DIR  --reps N
 //
 // Needs RUE_MODEL (the target's token_embd and output.weight), RUE_DRAFTER_DIR, and the captures / traces of rue-dflash2-capture / -accept (RUE_D2CAP_DIR).
 #include <algorithm>
@@ -34,7 +34,7 @@ using namespace rue::engine;
 namespace {
 
 struct Args {
-  std::string mode = "parity", texts, drafter, captures;
+  std::string mode = "parity", texts, drafter, drafter_name, captures;
   uint32_t shortlist = 32768;
   bool sel_vram = true;
   double tol = 0.08;
@@ -46,6 +46,7 @@ struct Args {
   bool loo = false;
   std::string poss, nsubs;
   uint32_t recent = 4096;
+  std::string dump;   // accept: PREFIX of the anchors tables to write (the format of RUE_ANATOMY_SHADOW, read by rue-anatomy-sim)
 };
 
 std::vector<std::string> split(const std::string& s, char c) {
@@ -76,6 +77,8 @@ struct TraceRow {
   int prop[8] = {}, truth[8] = {}, match = 0;
   float conf[8] = {};
   int cand[8][16] = {};
+  float margin[8] = {};   // measuring (--dump): top-1 minus top-2 head logit; choice = rank of the chosen candidate
+  int choice[8] = {};
 };
 std::vector<double> numbers_in(const std::string& s, size_t from, size_t to) {
   std::vector<double> v;
@@ -481,6 +484,8 @@ AcceptResult accept_one(World& W, const std::string& text) {
       r.prop[j] = g.token[j];
       r.truth[j] = cap.tokens[P + j];
       r.conf[j] = g.conf[j];
+      r.margin[j] = g.logit[j][0] - g.logit[j][1];
+      r.choice[j] = g.choice[j];
       for (int b = 0; b < 16; ++b) r.cand[j][b] = g.cand[j][b];
       if (prefix && r.prop[j] == r.truth[j]) ++r.match; else prefix = false;
     }
@@ -503,6 +508,23 @@ AcceptResult accept_one(World& W, const std::string& text) {
     rounds = n;
   };
   walk(mine, R.tpr, R.se, R.rounds);
+  if (!A.dump.empty()) {   // the proposals at every anchor with the capture's own text (measuring: rue-anatomy-sim)
+    const std::string fn = A.dump + "." + text + ".anchors.tsv";
+    if (FILE* f = std::fopen(fn.c_str(), "w")) {
+      std::fprintf(f, "# prompt_len %u content_len %zu think_open -1 think_close -1 regime0 %d\n# text", cap.n_prompt, cap.tokens.size(), text == "think" ? 0 : 1);
+      for (int64_t i = p0; i < n_tok; ++i) std::fprintf(f, " %d", cap.tokens[static_cast<size_t>(i)]);
+      std::fprintf(f, "\npos\tn\tt1\tt2\tt3\tt4\tt5\tt6\tt7\tc1\tc2\tc3\tc4\tc5\tc6\tc7\tm1\tm2\tm3\tm4\tm5\tm6\tm7\tr1\tr2\tr3\tr4\tr5\tr6\tr7\n");
+      for (const auto& kv : mine) {
+        std::fprintf(f, "%lld\t7", static_cast<long long>(kv.first));
+        for (int j = 1; j <= 7; ++j) std::fprintf(f, "\t%d", kv.second.prop[j]);
+        for (int j = 1; j <= 7; ++j) std::fprintf(f, "\t%.6f", kv.second.conf[j]);
+        for (int j = 1; j <= 7; ++j) std::fprintf(f, "\t%.4f", kv.second.margin[j]);
+        for (int j = 1; j <= 7; ++j) std::fprintf(f, "\t%d", kv.second.choice[j]);
+        std::fprintf(f, "\n");
+      }
+      std::fclose(f);
+    }
+  }
   size_t rr;
   if (!trace.empty()) walk(trace, R.ref_tpr, R.ref_se, rr);
   for (const auto& kv : mine) {
@@ -676,6 +698,7 @@ int main(int argc, char** argv) {
       else if (a == "--recent") A.recent = static_cast<uint32_t>(std::atoi(need().c_str()));
       else if (a == "--nsub") A.nsub = static_cast<uint32_t>(std::atoi(need().c_str()));
       else if (a == "--loo") A.loo = true;
+      else if (a == "--dump") A.dump = need();
       else if (a == "--poss") A.poss = need();
       else if (a == "--nsubs") A.nsubs = need();
       else if (a == "--tol") A.tol = std::atof(need().c_str());
@@ -684,6 +707,7 @@ int main(int argc, char** argv) {
       else if (a == "--reps") A.reps = std::atoi(need().c_str());
       else if (a == "--pos") A.pos = std::atoll(need().c_str());
       else if (a == "--drafter") A.drafter = need();
+      else if (a == "--drafter-name") A.drafter_name = need();
       else if (a == "--captures") A.captures = need();
       else fail("unknown option %s", a.c_str());
     }
@@ -691,6 +715,12 @@ int main(int argc, char** argv) {
     if (env_str("RUE_MODEL").empty() || env_str("RUE_DRAFTER_DIR").empty()) {
       std::fprintf(stderr, "rue-dflash2-gpu: RUE_MODEL / RUE_DRAFTER_DIR not set: skipped\n");
       return 77;
+    }
+    if (!A.drafter_name.empty()) {   // a drafter file of the drafter directory by name; the test is skipped when the directory does not have it
+      A.drafter = env_str("RUE_DRAFTER_DIR") + "/" + A.drafter_name;
+      FILE* df = std::fopen(A.drafter.c_str(), "rb");
+      if (!df) { std::fprintf(stderr, "rue-dflash2-gpu: no %s: skipped\n", A.drafter.c_str()); return 77; }
+      std::fclose(df);
     }
     if (A.mode != "cost") {
       FILE* f = std::fopen((A.captures + "/code.d2cap").c_str(), "rb");

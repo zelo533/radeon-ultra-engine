@@ -223,6 +223,59 @@ int main() {
     }
     CHECK(pol.next_drafter(kCode, 100) == -1, "after two fully accepted copy windows the model drafter is skipped");
   }
+  // ---- the decision's tokens are the offer's proposals (a copy offer is cut to copy_max inside decide(); the chosen tokens must be copied from it, not point at the cut copy)
+  {
+    PolicyConfig c5;
+    c5.enabled[kMtp] = false;
+    c5.enabled[kDflash2] = true;
+    c5.enabled[kCopy] = true;
+    c5.copy_max = 20;
+    Policy pol(c5, ct);
+    Proposals c;
+    c.drafter = kCopy;
+    c.copy_len = 100;
+    for (int i = 0; i < 40; ++i) c.tok.push_back(100 + i);
+    Proposals m = model_offer(kDflash2, {100, 101, 102, 103}, 0.95f);
+    for (int round = 0; round < 3; ++round) {
+      Decision d = pol.decide({m, c}, 100, kCode);
+      CHECK(d.k >= 1 && static_cast<int>(d.tokens.size()) == d.k, "copy and model offers: k %d tokens %zu", d.k, d.tokens.size());
+      for (int j = 0; j < d.k && j < static_cast<int>(d.tokens.size()); ++j) CHECK(d.tokens[static_cast<size_t>(j)] == 100 + j, "token %d is %d", j, d.tokens[static_cast<size_t>(j)]);
+      std::vector<int32_t> em(d.tokens.begin(), d.tokens.end());
+      em.push_back(1);
+      pol.observe({m, c}, d, d.k, em, 100, kCode);
+    }
+  }
+  // ---- the cut rule: E - lambda ms with lambda 0 verifies every proposal; the ratio E / ms of a round stops before proposals that cost more than they bring
+  {
+    Proposals o = model_offer(kDflash2, {1, 2, 3, 4, 5, 6, 7}, 0.5f);
+    PolicyConfig rc;
+    rc.enabled[kMtp] = false;
+    rc.enabled[kDflash2] = true;
+    rc.enabled[kCopy] = false;
+    rc.lambda_rule_dflash2 = true;
+    rc.lambda_scale = 0.0;
+    Policy all(rc, ct);
+    CHECK(all.decide({o}, 100, kCode).k == 7, "lambda 0: every proposal is verified");
+    rc.lambda_rule_dflash2 = false;
+    Policy ratio(rc, ct);
+    const int kr = ratio.decide({o}, 100, kCode).k;
+    CHECK(kr >= 0 && kr < 7, "the ratio rule cuts the doubtful tail (k = %d)", kr);
+    PolicyConfig def;
+    CHECK(!def.lambda_rule_dflash2 && def.lambda_rule, "default: the ratio rule for DFlash2 offers, E - lambda ms for MTP offers");
+  }
+  // ---- a calibrated prior table is the prior of its cell; the live statistics move away from it
+  {
+    AcceptStats st;
+    PriorTable t;
+    t.set[kCode] = true;
+    for (int b = 0; b < kConfBins; ++b)
+      for (int j = 0; j < kPriorPos; ++j) t.p[kCode][b][j] = 0.2f + 0.05f * static_cast<float>(j);
+    st.set_prior_table(kDflash2, t, 10.0);
+    CHECK(near(st.p(kDflash2, kCode, 5, 3), 0.3, 1e-6), "table value %.3f", st.p(kDflash2, kCode, 5, 3));
+    CHECK(near(st.p(kDflash2, kThink, 5, 3), PolicyConfig().prior_c[kDflash2][kThink], 1e-9), "a regime without a table keeps the constant prior");
+    for (int i = 0; i < 10; ++i) st.add(kDflash2, kCode, 5, 3, true);
+    CHECK(near(st.p(kDflash2, kCode, 5, 3), (10.0 + 10.0 * 0.3) / 20.0, 1e-6), "10 hits against weight 10: %.3f", st.p(kDflash2, kCode, 5, 3));
+  }
   // json parser
   {
     JV j = parse_json("{\"a\":1,\"F\":{\"t\":[1,2,3],\"m\":[0.5,1e-2]},\"s\":\"x\",\"b\":true,\"n\":null}");

@@ -1,0 +1,258 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+#include "dfl_common.glsl"
+// dfl_attn_mm: block attention partials of the DFlash2 drafter on the matrix cores (WMMA, wave32). Same contract, push block, grid and partial layout as dfl_attn (read its
+// header: 64 queries = 8 block rows x 8 heads per kv head, ring chunks of 32 * NSUB slots + the block's own causal keys, partials [g][chunk][qi][132] = o[128], m, l); the
+// difference is the arithmetic: queries are rounded to f16 after the rms norm, q_norm and RoPE (the K / V cells are f16 already), the scores are Q K^T on 16 x 16 x 16
+// f16 tiles with f32 accumulation, and the softmax weights are rounded to f16 for the P V product (f32 accumulation; the row sum l is of the f32 weights).
+// One workgroup = 4 waves, wave w owns the queries 16 w .. 16 w + 15 (= the rows 2 w and 2 w + 1 of the block, 8 heads each). Per sub-chunk of 32 keys and wave: 16 WMMA for S
+// (two key tiles x 8 dim steps), the online softmax on the accumulator elements (accumulator element e of a lane: query row 2 e + (lane >> 4), key column lane & 15), the
+// weights P into the wave's LDS tile, 16 WMMA for O += P V. LDS: Q (f16, 64 x 136), K and V tiles (32 keys x 17 uvec4), P, and in the block workgroup the f32 rows of the block's K.
+layout(local_size_x = 128) in;
+layout(constant_id = 1) const uint NSUB = 2;
+layout(push_constant, std430) uniform PC {
+    RoF32 qraw;      // [8 rows][qstride] (16 heads x 128)
+    RoF32 kraw;      // [8 rows][kvstride] (2 heads x 128)
+    RoF32 vraw;
+    RoF32 qnw;       // [128]
+    RoF32 knw;       // [128]
+    RoU16 kring;     // this layer's ring [2048][2][128] f16
+    RoU16 vring;
+    RwF32 part;
+    RoU32 ctl;
+    uint qstride;
+    uint kvstride;
+    uint pad0, pad1;
+} pc;
+const uint CH = 32u;
+const uint RING = 2048u;
+const float KQS = 0.08838834764831845;
+const float NEG_INF = uintBitsToFloat(0xFF800000u);
+const uint NRC = RING / (CH * NSUB);
+const uint QS = 136u;     // halves per query row in LDS
+const uint KS = 17u;      // uvec4 per key / value row in LDS (16 + 1 pad: a 16-dim fragment column is 2 uvec4)
+const uint PS = 40u;      // halves per P row
+
+shared float16_t shQ[64u * QS];
+shared uvec4 shK[CH * KS];
+shared uvec4 shV[CH * KS];
+shared float16_t shP[4u * 16u * PS];
+shared float shKf[8u * 128u];          // the block's K rows (f32, after norm and RoPE) before they are packed into shK
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+float f16r(float x) { return float(float16_t(x)); }
+float rowmax16(float x) {
+    x = max(x, subgroupShuffleXor(x, 1u));
+    x = max(x, subgroupShuffleXor(x, 2u));
+    x = max(x, subgroupShuffleXor(x, 4u));
+    x = max(x, subgroupShuffleXor(x, 8u));
+    return x;
+}
+float rowsum16(float x) {
+    x += subgroupShuffleXor(x, 1u);
+    x += subgroupShuffleXor(x, 2u);
+    x += subgroupShuffleXor(x, 4u);
+    x += subgroupShuffleXor(x, 8u);
+    return x;
+}
+uint pack2(float a, float b) { return packHalf2x16(vec2(a, b)); }
+
+void main() {
+    const uint g = gl_WorkGroupID.y, c = gl_WorkGroupID.x;
+    const bool blockwg = (c == NRC);
+    const uint pos = pc.ctl.v[9];
+    const uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
+    const uint hl = lane >> 4, kc = lane & 15u;
+    const uint pb0 = ((g * (NRC + 1u) + c) * 64u) * 132u;   // float index of the partial row of query 0
+    if (!blockwg && (pos == 0u || (pos < RING && c * CH * NSUB >= pos))) {
+        if (tid < 64u) {
+            pc.part.v[pb0 + tid * 132u + 128u] = NEG_INF;
+            pc.part.v[pb0 + tid * 132u + 129u] = 0.0;
+        }
+        return;
+    }
+    // ---- the first K / V tile of the chunk is requested before anything else ----
+    uvec4 kreg[4], vreg[4];
+    if (!blockwg) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            const uint it = tid + 128u * j, key = it >> 4, part = it & 15u;
+            const uint slot = c * CH * NSUB + key;
+            kreg[j] = RUE_PTR(RoV4, pc.kring, (slot * 2u + g) * 256u + part * 16u).v[0];
+            vreg[j] = RUE_PTR(RoV4, pc.vring, (slot * 2u + g) * 256u + part * 16u).v[0];
+        }
+    } else {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) { kreg[j] = uvec4(0u); vreg[j] = uvec4(0u); }
+    }
+    // ---- prologue: queries (rms norm * q_norm, RoPE at pos + row) of the rows wave and wave + 4 -> f16 in LDS; the block workgroup also K of the block rows ----
+    {
+        float qx[2][8][4], gq[4], kx[2][4], gk[4];
+        [[unroll]] for (uint m = 0u; m < 4u; m++) { gq[m] = pc.qnw.v[lane + 32u * m]; gk[m] = blockwg ? pc.knw.v[lane + 32u * m] : 0.0; }
+        [[unroll]] for (uint rr = 0u; rr < 2u; rr++) {
+            const uint row = wave + 4u * rr;
+            [[unroll]] for (uint hq = 0u; hq < 8u; hq++)
+                [[unroll]] for (uint m = 0u; m < 4u; m++) qx[rr][hq][m] = pc.qraw.v[row * pc.qstride + (g * 8u + hq) * 128u + lane + 32u * m];
+            [[unroll]] for (uint m = 0u; m < 4u; m++) kx[rr][m] = blockwg ? pc.kraw.v[row * pc.kvstride + g * 128u + lane + 32u * m] : 0.0;
+        }
+        [[unroll]] for (uint rr = 0u; rr < 2u; rr++) {
+            const uint row = wave + 4u * rr;
+            float c0, s0, c1, s1;
+            dfl_rope_cs(pos + row, lane, c0, s0);
+            dfl_rope_cs(pos + row, lane + 32u, c1, s1);
+            [[unroll]] for (uint hq = 0u; hq < 8u; hq++) {
+                float ss = 0.0;
+                [[unroll]] for (uint m = 0u; m < 4u; m++) ss = fma(qx[rr][hq][m], qx[rr][hq][m], ss);
+                ss = subgroupAdd(ss);
+                const float scale = 1.0 / sqrt(ss * (1.0 / 128.0) + 1e-6);
+                float e[4];
+                [[unroll]] for (uint m = 0u; m < 4u; m++) e[m] = (qx[rr][hq][m] * scale) * gq[m];
+                const uint q0 = (row * 8u + hq) * QS;
+                shQ[q0 + lane] = float16_t(e[0] * c0 - e[2] * s0);
+                shQ[q0 + 32u + lane] = float16_t(e[1] * c1 - e[3] * s1);
+                shQ[q0 + 64u + lane] = float16_t(e[0] * s0 + e[2] * c0);
+                shQ[q0 + 96u + lane] = float16_t(e[1] * s1 + e[3] * c1);
+            }
+            if (blockwg) {
+                float ss = 0.0;
+                [[unroll]] for (uint m = 0u; m < 4u; m++) ss = fma(kx[rr][m], kx[rr][m], ss);
+                ss = subgroupAdd(ss);
+                const float scale = 1.0 / sqrt(ss * (1.0 / 128.0) + 1e-6);
+                float e[4];
+                [[unroll]] for (uint m = 0u; m < 4u; m++) e[m] = (kx[rr][m] * scale) * gk[m];
+                shKf[row * 128u + lane] = f16r(e[0] * c0 - e[2] * s0);
+                shKf[row * 128u + 32u + lane] = f16r(e[1] * c1 - e[3] * s1);
+                shKf[row * 128u + 64u + lane] = f16r(e[0] * s0 + e[2] * c0);
+                shKf[row * 128u + 96u + lane] = f16r(e[1] * s1 + e[3] * c1);
+            }
+        }
+    }
+    if (blockwg) {
+        // the block's V rows (f32 -> f16) straight into the V tile; rows 8..31 of both tiles are zero
+        const uint key = tid >> 4, part = tid & 15u;
+        if (key < 8u) {
+            RoV4 vp = RUE_PTR(RoV4, pc.vraw, (key * pc.kvstride + g * 128u + part * 8u) * 4u);
+            const uvec4 a = vp.v[0], b = vp.v[1];
+            shV[key * KS + part] = uvec4(pack2(uintBitsToFloat(a.x), uintBitsToFloat(a.y)), pack2(uintBitsToFloat(a.z), uintBitsToFloat(a.w)),
+                                         pack2(uintBitsToFloat(b.x), uintBitsToFloat(b.y)), pack2(uintBitsToFloat(b.z), uintBitsToFloat(b.w)));
+        }
+        [[unroll]] for (uint j = 1u; j < 4u; j++) {
+            const uint it = tid + 128u * j, k2 = it >> 4;
+            if (k2 >= 8u) { shV[k2 * KS + (it & 15u)] = uvec4(0u); shK[k2 * KS + (it & 15u)] = uvec4(0u); }
+        }
+    } else {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            const uint it = tid + 128u * j, key = it >> 4, part = it & 15u;
+            shK[key * KS + part] = kreg[j];
+            shV[key * KS + part] = vreg[j];
+        }
+    }
+    barrier();
+    if (blockwg) {   // pack the block's K rows (rows 0..7: 8 rows x 16 uvec4 = one per thread)
+        const uint key = tid >> 4, part = tid & 15u;
+        const uint b = key * 128u + part * 8u;
+        shK[key * KS + part] = uvec4(pack2(shKf[b], shKf[b + 1u]), pack2(shKf[b + 2u], shKf[b + 3u]), pack2(shKf[b + 4u], shKf[b + 5u]), pack2(shKf[b + 6u], shKf[b + 7u]));
+        barrier();
+    }
+    // ---- the wave's queries as A fragments ----
+    MATA qf[8];
+    [[unroll]] for (uint ks = 0u; ks < 8u; ks++) coopMatLoad(qf[ks], shQ, wave * 16u * QS + ks * 16u, QS, gl_CooperativeMatrixLayoutRowMajor);
+
+    float mrun[8], lpart[8];
+    ACC o[8];
+    [[unroll]] for (uint e = 0u; e < 8u; e++) { mrun[e] = NEG_INF; lpart[e] = 0.0; }
+    [[unroll]] for (uint dt = 0u; dt < 8u; dt++) o[dt] = ACC(0.0);
+    const uint nsub = blockwg ? 1u : NSUB;
+    for (uint s = 0u; s < nsub; s++) {
+        const uint slot0 = c * (CH * NSUB) + s * CH;
+        if (!blockwg) {
+            if (pos < RING && slot0 >= pos) break;
+            if (s > 0u) {   // the tile of this sub-chunk was requested before the previous one was computed; store it now
+                barrier();
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    const uint it = tid + 128u * j;
+                    shK[(it >> 4) * KS + (it & 15u)] = kreg[j];
+                    shV[(it >> 4) * KS + (it & 15u)] = vreg[j];
+                }
+                barrier();
+            }
+            if (s + 1u < nsub && !(pos < RING && slot0 + CH >= pos)) {   // request the next tile
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    const uint it = tid + 128u * j, key = it >> 4, part = it & 15u;
+                    const uint slot = slot0 + CH + key;
+                    kreg[j] = RUE_PTR(RoV4, pc.kring, (slot * 2u + g) * 256u + part * 16u).v[0];
+                    vreg[j] = RUE_PTR(RoV4, pc.vring, (slot * 2u + g) * 256u + part * 16u).v[0];
+                }
+            }
+        }
+        // ---- S = Q K^T: keys 0..15 and 16..31 ----
+        ACC S0 = ACC(0.0), S1 = ACC(0.0);
+        [[unroll]] for (uint ks = 0u; ks < 8u; ks++) {
+            MATB b0, b1;
+            coopMatLoad(b0, shK, ks * 2u, KS, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, shK, 16u * KS + ks * 2u, KS, gl_CooperativeMatrixLayoutColumnMajor);
+            S0 = coopMatMulAdd(qf[ks], b0, S0);
+            S1 = coopMatMulAdd(qf[ks], b1, S1);
+        }
+        // ---- online softmax of the 8 rows of this lane; P (f16) into the wave's tile ----
+        [[unroll]] for (uint e = 0u; e < 8u; e++) {
+            const uint er = e * 2u + hl;                 // query row inside the wave's 16
+            const uint r = 2u * wave + (e >> 2);         // block row of the query
+            float sv[2];
+            [[unroll]] for (uint t = 0u; t < 2u; t++) {
+                const uint kk = t * 16u + kc;            // key inside the sub-chunk
+                bool valid;
+                if (blockwg) {
+                    valid = kk <= r;
+                } else {
+                    const int last = int(pos) - 1;
+                    const int dlt = (last - int(slot0 + kk) + 2048) & 2047;
+                    const int p = last - dlt;
+                    valid = (p >= 0) && (p >= int(pos) + int(r) - 2047);
+                }
+                sv[t] = valid ? ((t == 0u ? S0[e] : S1[e]) * KQS) : NEG_INF;
+            }
+            const float mnew = max(mrun[e], rowmax16(max(sv[0], sv[1])));
+            const float alpha = (mrun[e] == NEG_INF) ? 0.0 : exp(mrun[e] - mnew);
+            float pv[2];
+            [[unroll]] for (uint t = 0u; t < 2u; t++) pv[t] = (mnew == NEG_INF) ? 0.0 : exp(sv[t] - mnew);
+            lpart[e] = lpart[e] * alpha + pv[0] + pv[1];
+            mrun[e] = mnew;
+            [[unroll]] for (uint dt = 0u; dt < 8u; dt++) o[dt][e] *= alpha;
+            shP[(wave * 16u + er) * PS + kc] = float16_t(pv[0]);
+            shP[(wave * 16u + er) * PS + 16u + kc] = float16_t(pv[1]);
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        // ---- O += P V ----
+        MATA pa0, pa1;
+        coopMatLoad(pa0, shP, wave * 16u * PS, PS, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(pa1, shP, wave * 16u * PS + 16u, PS, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint dt = 0u; dt < 8u; dt++) {
+            MATB v0, v1;
+            coopMatLoad(v0, shV, dt * 2u, KS, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(v1, shV, 16u * KS + dt * 2u, KS, gl_CooperativeMatrixLayoutRowMajor);
+            o[dt] = coopMatMulAdd(pa0, v0, o[dt]);
+            o[dt] = coopMatMulAdd(pa1, v1, o[dt]);
+        }
+    }
+    // ---- partials: o (unnormalised), m, l ----
+    [[unroll]] for (uint dt = 0u; dt < 8u; dt++) coopMatStore(o[dt], pc.part.v, pb0 + wave * 16u * 132u + dt * 16u, 132u, gl_CooperativeMatrixLayoutRowMajor);
+    [[unroll]] for (uint e = 0u; e < 8u; e++) {
+        const float l = rowsum16(lpart[e]);
+        if (kc == 0u) {
+            const uint qi = wave * 16u + e * 2u + hl;
+            pc.part.v[pb0 + qi * 132u + 128u] = mrun[e];
+            pc.part.v[pb0 + qi * 132u + 129u] = l;
+        }
+    }
+}

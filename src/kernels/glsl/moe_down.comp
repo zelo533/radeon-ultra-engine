@@ -3,6 +3,8 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 // moe_down: routed-expert down projection of the 8 selected experts, accumulated in slot order in registers (docs/DESIGN.md 5.5 F5,
 // DESIGN-windows 0.1 item 3).
@@ -34,6 +36,7 @@
 // term, residual write), so a column's result does not depend on the other columns. The union list is the PLAN published by moe_gu (word 0: U distinct experts; then per
 // rank r: expert id, mask of the (c, s) pairs c * 8 + s < 32, mask of the pairs 32..63), passed in `ctr` (SYNC = 0). Waves take the ranks wave, wave + NW, ...
 // (G ranks in flight per wave and group). Integer sums are exact in any order, so decoding once changes no bit.
+// Production windows of 3 and more columns run WIN = 3 (down_stream()), the same idea on the plan of include/moe_plan.glsl; 2 columns run the slot split.
 // SYNC = 1 (experimental, include/moe_sync.glsl): moe_gu and moe_shd run in the SAME stage; the kernel waits for the published ids (counter 0), then loads
 // its weights, then waits for the hidden activations (counter 1) and the shared expert's output (counter 2).
 // Grid: SPS 8: x = 1024 / (WG/32) workgroups of WG/32 waves; SPS < 8: 1024 workgroups of 32 * 8 / SPS threads. DBG = 1 writes every integer sum to dbg_i[c][s][row][kb].
@@ -98,8 +101,12 @@ layout(constant_id = 2) const uint DBG = 0;
 layout(constant_id = 3) const uint SH = 0;
 layout(constant_id = 5) const uint SYNC = 0;    // 1: moe_gu and moe_shd run in the SAME stage: wait for their counters (include/moe_sync.glsl)
 layout(constant_id = 7) const uint SPS = 8;     // slots per wave: 8 = one wave takes all 8 slots of its row pair (a workgroup = WG/32 row pairs); 4 / 2 / 1 = the 8 slots of ONE row pair are split over 8/SPS waves of a workgroup
-layout(constant_id = 8) const uint WIN = 0;     // 1: window form with G ranks in flight per wave and group, 2: streaming form (one rank ahead) (needs COLS > 1, SPS ignored, the plan in `ctr`)
+layout(constant_id = 8) const uint WIN = 0;     // 1: window form with G ranks in flight per wave and group, 2: streaming form (one rank ahead) (needs COLS > 1, SPS ignored, the plan in `ctr`), 3: down_stream(), the plan of include/moe_plan.glsl (one entry per distinct expert)
 layout(constant_id = 9) const uint G = 4;       // WIN: distinct experts in flight per wave and group
+layout(constant_id = 10) const uint PRO = 0;    // SPS < 8, WIN = 0, COLS = 1, 128 threads, shared-memory codebook: the codebook words are requested first (registers) and stored behind the weight loads, so they arrive in the round trip of the expert ids and of the weights instead of one of their own
+layout(constant_id = 15) const uint KO = 0;     // PROFILING ONLY (wrong results; SPS < 8, WIN = 0): knock-outs that show where the per-column time goes. 1: every column reads the act32 block of column 0 (the loads are the same for all columns), 2: no float step (float(isum) only)
+layout(constant_id = 12) const uint CB = 1;     // SPS < 8, SYNC = 0: columns per barrier phase. 1: the old form (barrier and a one-wave epilogue per column); > 1: the terms of CB columns are computed, ONE barrier, then the four waves share the CB epilogues (same per-term and per-column arithmetic)
+layout(constant_id = 13) const uint RPG = 1;    // WIN = 3: row pairs per workgroup, one after the other (the grid is 1,024 / RPG)
 layout(constant_id = 4) const uint WR = 0;      // 1: residual write in the epilogue (needs SH = 1 for the FFN)
 shared float ts[(WIN == 0u && SPS < 8u) ? COLS * 8u * 32u : 1u];
 shared float part[WIN != 0u ? COLS * 8u * 32u : 1u];   // WIN: the terms t of every (column, slot, lane)   // SPS < 8: the terms t of every (column, slot, lane), summed in slot order by wave 0
@@ -119,17 +126,152 @@ layout(push_constant, std430) uniform PC {
     uint gu_n, shd_n;        // SYNC = 1: workgroups of moe_gu (counter 1) and of moe_shd (counter 2) that signal
 } pc;
 
-void main() {
+#ifdef IQ_HAS_DEC
+// WIN = 3, the window form on the plan of include/moe_plan.glsl (`ctr`: 16 bytes per distinct expert, unused entries 0xFFFFFFFF at the end). Every distinct expert's tile is loaded and decoded once
+// per row pair: wave w takes the ranks w, w + NW, ..., the tile of the next rank is in flight while one is computed; the terms t = float(isum) * (dscale * act_d) of every (column, slot) go to
+// shared memory; after one barrier the waves share the columns' epilogues. Per column the operations and their order are those of the forms below: acc = fma(w_s, t_s, acc) over s = 0..7 in slot
+// order, one 16-lane cluster add, the shared-expert term, the residual write. The wave reads its plan entries once, one per lane, and broadcasts them: they are uniform values.
+void down_stream() {
     const uint lane = gl_SubgroupInvocationID;
     const uint wave = gl_LocalInvocationID.x >> 5;
+    const uint kb = lane & 15u;
+    const uint NW = gl_WorkGroupSize.x / 32u;
+    const uint NPAIR = 8u * COLS;
+    const uint CPW = (COLS + NW - 1u) / NW;                  // columns finished by one wave
+    const uint MAXR = (NPAIR + NW - 1u) / NW;                // ranks of one wave (at most 32: one per lane)
+    uvec4 ents = uvec4(0xFFFFFFFFu, 0u, 0u, 0u);
+    {
+        const uint r = wave + lane * NW;
+        RoV4 pe = RUE_PTR(RoV4, pc.ctr, min(r, NPAIR - 1u) * 16u);
+        const uvec4 e = pe.v[0];
+        if (r < NPAIR) ents = e;
+    }
     iq_tbl_init(gl_LocalInvocationID.x, gl_WorkGroupSize.x);
+    // the codebook is published by the barrier below, after the first tile and activation loads are issued
+    for (uint pp = 0u; pp < RPG; pp++) {
+        const uint p = gl_WorkGroupID.x * RPG + pp;          // row pair
+        const uint row = 2u * p + (lane >> 4);
+        uint e = subgroupBroadcast(ents.x, 0u);
+        uvec2 nb = uvec2(subgroupBroadcast(ents.y, 0u), COLS > 8u ? subgroupBroadcast(ents.z, 0u) : 0u);
+        IqRaw cur;
+        uvec4 cq0 = uvec4(0u), cq1 = uvec4(0u);
+        float cdv = 0.0;
+        ivec2 sv;
+        if (e != 0xFFFFFFFFu) {
+            cur = iq_load(pc.down + uint64_t(e) * uint64_t(pc.stride) + uint64_t(p * IQ_TILE_BYTES), lane);
+            uvec2 m = nb;
+            const uint c = m.x != 0u ? uint(findLSB(m.x)) >> 2 : 8u + (uint(findLSB(m.y)) >> 2);
+            const uint s = ((nb[c >> 3] >> (4u * (c & 7u))) & 15u) - 1u;
+            act32_load_block(pc.hq, pc.hd, pc.hs, 512u, c * 8u + s, kb, cq0, cq1, cdv, sv);
+        }
 #ifdef IQ_TBL_LDS
-    barrier();
+        if (pp == 0u) barrier();
 #endif
+        for (uint i = 0u; i < MAXR; i++) {
+            if (e == 0xFFFFFFFFu) break;                     // uniform over the wave
+            // the next rank: its tile and the activations of its first column
+            uint en = 0xFFFFFFFFu;
+            uvec2 nn = uvec2(0u);
+            IqRaw nxt;
+            uvec4 nq0 = uvec4(0u), nq1 = uvec4(0u);
+            float ndv = 0.0;
+            if (i + 1u < MAXR) {
+                en = subgroupBroadcastFirst(subgroupShuffle(ents.x, i + 1u));
+                nn.x = subgroupBroadcastFirst(subgroupShuffle(ents.y, i + 1u));
+                if (COLS > 8u) nn.y = subgroupBroadcastFirst(subgroupShuffle(ents.z, i + 1u));
+                if (en != 0xFFFFFFFFu) {
+                    nxt = iq_load(pc.down + uint64_t(en) * uint64_t(pc.stride) + uint64_t(p * IQ_TILE_BYTES), lane);
+                    const uint c = nn.x != 0u ? uint(findLSB(nn.x)) >> 2 : 8u + (uint(findLSB(nn.y)) >> 2);
+                    const uint s = ((nn[c >> 3] >> (4u * (c & 7u))) & 15u) - 1u;
+                    act32_load_block(pc.hq, pc.hd, pc.hs, 512u, c * 8u + s, kb, nq0, nq1, ndv, sv);
+                }
+            }
+            const IqDec dd = iq_decode(cur, lane);
+            const float dsc = iq_dscale(cur);
+            const vec2 ids = iq_decscale(dd);
+            bool got = true;                                 // the first column's activations are here already
+            [[unroll]] for (uint h = 0u; h < (COLS > 8u ? 2u : 1u); h++) {
+                uint m = nb[h];
+                for (uint g = 0u; g < 8u && m != 0u; g++) {
+                    const uint sh4 = uint(findLSB(m)) & 28u;
+                    const uint idx = (h * 8u + (sh4 >> 2)) * 8u + ((m >> sh4) & 15u) - 1u;   // c * 8 + s
+                    m &= ~(15u << sh4);
+                    uvec4 q0 = cq0, q1 = cq1;
+                    float dv = cdv;
+                    if (!got) act32_load_block(pc.hq, pc.hd, pc.hs, 512u, idx, kb, q0, q1, dv, sv);
+                    got = false;
+                    precise float t = iq_dotdecf(dd, ids, q0, q1) * (dsc * dv);
+                    part[idx * 32u + lane] = t;
+                    if (DBG != 0u) RUE_PTR(RwI32, pc.dbg_i, ((idx * 2048u + row) * 16u + kb) * 4u).v[0] = iq_dotdec(dd, q0, q1);
+                }
+            }
+            cur = nxt; e = en; nb = nn; cq0 = nq0; cq1 = nq1; cdv = ndv;
+        }
+        // the operands of the epilogue: requested while the other waves finish
+        float wv[CPW * 8u], rres[CPW * 4u], wl[CPW * 4u], shv[CPW];
+        [[unroll]] for (uint k = 0u; k < CPW; k++) {
+            const uint c = wave + k * NW;
+            if (c < COLS) {
+                [[unroll]] for (uint s = 0u; s < 8u; s++) wv[k * 8u + s] = RUE_PTR(RoF32, pc.wts, (c * 8u + s) * 4u).v[0];
+                shv[k] = 0.0;
+                if (SH != 0u && kb == 0u) shv[k] = RUE_PTR(RoF32, pc.sh, (c * 2048u + row) * 4u).v[0];
+                if (WR != 0u && kb == 0u) {
+                    [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                        wl[k * 4u + s] = RUE_PTR(RoF32, pc.lo, (c * pc.lo_stride + 256u + s) * 4u).v[0];
+                        rres[k * 4u + s] = RUE_PTR(RoF32, pc.rin, ((c * 4u + s) * 2048u + row) * 4u).v[0];
+                    }
+                }
+            }
+        }
+        barrier();
+        float accs[CPW];
+        [[unroll]] for (uint k = 0u; k < CPW; k++) {
+            const uint c = wave + k * NW;
+            accs[k] = 0.0;
+            if (c < COLS) {
+                precise float acc = 0.0;
+                [[unroll]] for (uint s = 0u; s < 8u; s++) acc = fma(wv[k * 8u + s], part[(c * 8u + s) * 32u + lane], acc);
+                accs[k] = acc;
+            }
+        }
+        if (RPG > 1u && pp + 1u < RPG) barrier();            // the terms are read: the next row pair may overwrite them
+        [[unroll]] for (uint k = 0u; k < CPW; k++) {
+            const uint c = wave + k * NW;
+            if (c < COLS) {
+                float r = subgroupClusteredAdd(accs[k], 16);
+                if (kb == 0u) {
+                    if (SH != 0u) r += shv[k];
+                    if (WR != 0u) {
+                        [[unroll]] for (uint s = 0u; s < 4u; s++)
+                            RUE_PTR(RwF32, pc.rout, ((c * 4u + s) * 2048u + row) * 4u).v[0] = hc_write_elem(rres[k * 4u + s], r, hc_inject_weight(wl[k * 4u + s]));
+                    } else {
+                        RUE_PTR(RwF32, pc.y, (c * 2048u + row) * 4u).v[0] = r;
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+void main() {
+#ifdef IQ_HAS_DEC
+    if (WIN == 3u) { down_stream(); return; }
+#endif
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_LocalInvocationID.x >> 5;
+    const bool pro = PRO != 0u && SPS < 8u && WIN == 0u && COLS == 1u;   // the codebook copy is split around the weight loads (iq_tbl_fetch / iq_tbl_put)
+    if (pro) iq_tbl_fetch(gl_LocalInvocationID.x);
+    else {
+        iq_tbl_init(gl_LocalInvocationID.x, gl_WorkGroupSize.x);
+#ifdef IQ_TBL_LDS
+        barrier();
+#endif
+    }
     const uint kb = lane & 15u;
 
 #ifdef IQ_HAS_DEC
-    if (WIN != 0u) {
+    if (WIN != 0u && WIN != 3u) {
         const uint NW = gl_WorkGroupSize.x / 32u;
         const uint p = gl_WorkGroupID.x;                       // the row pair of this workgroup
         const uint row = 2u * p + (lane >> 4);
@@ -360,6 +502,65 @@ void main() {
                 }
             }
         }
+    } else if (CB > 1u && SYNC == 0u) {
+        // Column batches: the loads and the terms of CB columns first (every wave: its SPS slots of each column, t = float(isum) * (dscale * act_d) into shared memory), one barrier,
+        // then the CB epilogues are shared by the waves of the workgroup (column c0 + cc: wave cc mod NW). Per term and per column the operations and their order are those of the
+        // one-column-at-a-time form below: acc = fma(w_s, t_s, acc) over s = 0..7 in slot order, one 16-lane cluster add, the shared-expert term, the residual write.
+        const uint NWV = gl_WorkGroupSize.x / 32u;
+        const uint p = gl_WorkGroupID.x;
+        const uint row = 2u * p + (lane >> 4);
+        const uint s0w = wave * SPS;
+        [[unroll]] for (uint c0 = 0u; c0 < COLS; c0 += CB) {
+            IqRaw rr[CB * SPS];
+            [[unroll]] for (uint cc = 0u; cc < CB; cc++) {
+                const uint c = c0 + cc;
+                if (c < COLS) {
+                    [[unroll]] for (uint j = 0u; j < SPS; j++) {
+                        const uint e = RUE_PTR(RoU32, pc.ids, (c * 8u + s0w + j) * 4u).v[0];
+                        rr[cc * SPS + j] = iq_load(pc.down + uint64_t(e) * uint64_t(pc.stride) + uint64_t(p * IQ_TILE_BYTES), lane);
+                    }
+                }
+            }
+            [[unroll]] for (uint cc = 0u; cc < CB; cc++) {
+                const uint c = c0 + cc;
+                if (c < COLS) {
+                    [[unroll]] for (uint j = 0u; j < SPS; j++) {
+                        const uint s = s0w + j;
+                        uvec4 q0, q1;
+                        float dv;
+                        ivec2 sv;
+                        act32_load_block(pc.hq, pc.hd, pc.hs, 512u, c * 8u + s, kb, q0, q1, dv, sv);
+                        int isum = iq_isum(rr[cc * SPS + j], lane, q0, q1);
+                        precise float t = float(isum) * (iq_dscale(rr[cc * SPS + j]) * dv);
+                        ts[(c * 8u + s) * 32u + lane] = t;
+                        if (DBG != 0u) RUE_PTR(RwI32, pc.dbg_i, (((c * 8u + s) * 2048u + row) * 16u + kb) * 4u).v[0] = isum;
+                    }
+                }
+            }
+            barrier();
+            [[unroll]] for (uint cc = 0u; cc < CB; cc++) {
+                const uint c = c0 + cc;
+                if (c < COLS && (cc % NWV) == wave) {
+                    float wv[8];
+                    [[unroll]] for (uint s = 0u; s < 8u; s++) wv[s] = RUE_PTR(RoF32, pc.wts, (c * 8u + s) * 4u).v[0];
+                    precise float acc = 0.0;
+                    [[unroll]] for (uint s = 0u; s < 8u; s++) acc = fma(wv[s], ts[(c * 8u + s) * 32u + lane], acc);
+                    float r = subgroupClusteredAdd(acc, 16);
+                    if (kb == 0u) {
+                        if (SH != 0u) r += RUE_PTR(RoF32, pc.sh, (c * 2048u + row) * 4u).v[0];
+                        if (WR != 0u) {
+                            [[unroll]] for (uint s = 0u; s < 4u; s++) {
+                                const float wl = RUE_PTR(RoF32, pc.lo, (c * pc.lo_stride + 256u + s) * 4u).v[0];
+                                const float rres = RUE_PTR(RoF32, pc.rin, ((c * 4u + s) * 2048u + row) * 4u).v[0];
+                                RUE_PTR(RwF32, pc.rout, ((c * 4u + s) * 2048u + row) * 4u).v[0] = hc_write_elem(rres, r, hc_inject_weight(wl));
+                            }
+                        } else {
+                            RUE_PTR(RwF32, pc.y, (c * 2048u + row) * 4u).v[0] = r;
+                        }
+                    }
+                }
+            }
+        }
     } else {
         const uint p = gl_WorkGroupID.x;                       // the row pair of this workgroup
         const uint row = 2u * p + (lane >> 4);
@@ -382,6 +583,12 @@ void main() {
                 else e = RUE_PTR(RoU32, pc.ids, (c * 8u + s) * 4u).v[0];
                 rr[j] = iq_load(pc.down + uint64_t(e) * uint64_t(pc.stride) + uint64_t(p * IQ_TILE_BYTES), lane);
             }
+            if (pro) {   // the weight loads above are in flight: now the codebook copy, published by a barrier
+                iq_tbl_put(gl_LocalInvocationID.x);
+#ifdef IQ_TBL_LDS
+                barrier();
+#endif
+            }
             if (wave == 0u) {
                 [[unroll]] for (uint s = 0u; s < 8u; s++) {
                     if (SYNC != 0u) wv[s] = MwF32(uint64_t(pc.wts) + uint64_t((c * 8u + s) * 4u)).v[0];
@@ -400,9 +607,9 @@ void main() {
                 float dv;
                 ivec2 sv;
                 if (SYNC != 0u) moe_act32_load_block(uint64_t(pc.hq), uint64_t(pc.hd), uint64_t(pc.hs), 512u, c * 8u + s, kb, q0, q1, dv, sv);
-                else act32_load_block(pc.hq, pc.hd, pc.hs, 512u, c * 8u + s, kb, q0, q1, dv, sv);
+                else act32_load_block(pc.hq, pc.hd, pc.hs, 512u, (KO & 1u) != 0u ? s : c * 8u + s, kb, q0, q1, dv, sv);
                 int isum = iq_isum(rr[j], lane, q0, q1);
-                precise float t = float(isum) * (iq_dscale(rr[j]) * dv);
+                precise float t = (KO & 2u) != 0u ? float(isum) : float(isum) * (iq_dscale(rr[j]) * dv);
                 ts[(c * 8u + s) * 32u + lane] = t;
                 if (DBG != 0u) RUE_PTR(RwI32, pc.dbg_i, (((c * 8u + s) * 2048u + row) * 16u + kb) * 4u).v[0] = isum;
             }
