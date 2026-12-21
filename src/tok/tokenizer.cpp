@@ -1,6 +1,7 @@
 // Byte-level BPE tokenizer. The algorithm and its quirks follow llama.cpp (MIT, src/llama-vocab.cpp at b344b48):
 // special-token partition, pre-tokenizer, "ignore_merges", bigram merging by rank, byte fallback for symbols that
 // are not vocabulary entries. The data structures are our own (flat hash tables, no per-word allocations).
+// The tekken pre-tokenizer is in pretok_tekken.cpp (llama.cpp 77ea610b2, same tokenizer code as b344b48 otherwise).
 #include "tok/tokenizer.hpp"
 
 #include <algorithm>
@@ -95,6 +96,7 @@ struct Tokenizer::Impl {
   std::string piece_pool;
   std::vector<uint32_t> piece_off;
   // settings
+  enum class Pre { Qwen35, Tekken, TekkenNum3 } pre = Pre::Qwen35;
   bool ignore_merges = true;
   Id eos = kNoToken, pad = kNoToken, bos = kNoToken;
   bool add_bos = false, add_eos = false;
@@ -135,7 +137,10 @@ void Tokenizer::Impl::build(const Spec& spec) {
   const size_t nt = spec.tokens.size();
   if (nt == 0) fail("tokenizer: empty vocabulary");
   if (!spec.types.empty() && spec.types.size() < nt) fail("tokenizer: token_type has %zu entries for %zu tokens", spec.types.size(), nt);
-  if (spec.pre != "qwen4" && spec.pre != "qwen35") fail("tokenizer: unsupported pre-tokenizer '%s' (supported: qwen4, qwen35)", spec.pre.c_str());
+  if (spec.pre == "qwen4" || spec.pre == "qwen35") pre = Pre::Qwen35;
+  else if (spec.pre == "tekken" || spec.pre == "pixtral") pre = Pre::Tekken;
+  else if (spec.pre == "tekken-num3") pre = Pre::TekkenNum3;
+  else fail("tokenizer: unsupported pre-tokenizer '%s' (supported: qwen4, qwen35, tekken, pixtral, tekken-num3)", spec.pre.c_str());
   ignore_merges = spec.ignore_merges;
   eos = spec.eos;
   pad = spec.pad;
@@ -196,9 +201,23 @@ void Tokenizer::Impl::build(const Spec& spec) {
     Id id = lookup(s, std::strlen(s));
     if (id != kNoToken) attr[id] |= kAttrControl;
   }
-  for (const char* s : {"<|im_end|>", "<|endoftext|>"}) {   // docs/MODEL.md section 10
-    Id id = lookup(s, std::strlen(s));
-    if (id != kNoToken) eog[id] = 1;
+  // end-of-generation texts that exist in the vocabulary (llama.cpp's list, llama-vocab.cpp:3315-3345; Qwen4: docs/MODEL.md
+  // section 10; tekken: "</s>", which is also the EOS)
+  static const char* const kEogQwen[] = {"<|im_end|>", "<|endoftext|>"};
+  static const char* const kEogTekken[] = {"</s>"};
+  if (pre == Pre::Qwen35) {
+    for (const char* s : kEogQwen) {
+      Id id = lookup(s, std::strlen(s));
+      if (id != kNoToken) eog[id] = 1;
+    }
+  } else {
+    for (const char* s : kEogTekken) {
+      Id id = lookup(s, std::strlen(s));
+      if (id != kNoToken) {
+        eog[id] = 1;
+        attr[id] |= kAttrControl;
+      }
+    }
   }
   if (eos != kNoToken && static_cast<size_t>(eos) < nt) eog[eos] = 1;
   for (size_t i = 0; i < nt; i++) {   // control tokens that say "unused" are marked unused (they stay control)
@@ -365,7 +384,8 @@ void Tokenizer::Impl::encode_raw(const char* text, size_t len, std::vector<Id>& 
   thread_local std::vector<uint32_t> cpts, lengths, ends;
   thread_local std::string enc;
   uni::decode_utf8(std::string_view(text, len), cpts);
-  uni::pretokenize_qwen35(cpts.data(), cpts.size(), lengths);
+  if (pre == Pre::Qwen35) uni::pretokenize_qwen35(cpts.data(), cpts.size(), lengths);
+  else uni::pretokenize_tekken(cpts.data(), cpts.size(), pre == Pre::TekkenNum3, lengths);
   const EncByte* et = enc_table();
   size_t pos = 0;
   char u8[4];
@@ -468,7 +488,9 @@ Tokenizer Tokenizer::load(const gguf::File& f) {
   if (model != "gpt2") fail("tokenizer: tokenizer.ggml.model is '%s', only 'gpt2' (byte-level BPE) is supported", model.c_str());
   Spec s;
   s.pre = f.has("tokenizer.ggml.pre") ? std::string(f.get_string("tokenizer.ggml.pre")) : "default";
-  s.ignore_merges = s.pre == "qwen4";
+  const bool tekken = s.pre == "tekken" || s.pre == "pixtral" || s.pre == "tekken-num3";
+  s.ignore_merges = s.pre == "qwen4" || tekken;
+  s.add_bos = tekken;   // llama.cpp sets add_bos for these pre-tokenizers; the file's add_bos_token key overrides it below
   auto toks = f.array_strings("tokenizer.ggml.tokens");
   s.tokens.reserve(toks.size());
   for (auto v : toks) s.tokens.emplace_back(v);

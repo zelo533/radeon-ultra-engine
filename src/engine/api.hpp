@@ -25,6 +25,7 @@ struct SamplingParams {
   float presence_penalty = 0.0f;
   float frequency_penalty = 0.0f;
   float repetition_penalty = 1.0f;
+  float min_p = 0.0f;              // > 0: drop tokens below min_p x the top probability (after top_p); 0 = off
   uint64_t seed = 0;               // same seed + same prompt + same engine build = same tokens
 };
 
@@ -87,7 +88,9 @@ class Engine {
 struct EngineOptions {
   std::string model;               // weights GGUF (RUE_MODEL when empty)
   std::string ngram;               // n-gram table GGUF (RUE_NGRAM when empty)
-  int context = 65536;             // tokens
+  int context = 65536;             // tokens (GPU engine: at most 131,072)
+  std::string offload = "auto";    // GPU engine, qwen4: weights that do not fit the card: "auto" (the routed experts of the last layers stay in system memory, as many as are missing), "off" (refuse) or N = MiB of experts to keep there (RUE_OFFLOAD)
+  std::string kv = "auto";         // GPU engine: attention cache "f16", "q8" or "auto" (= f16; RUE_KV when "auto")
   int threads = 0;                 // host threads, 0 = automatic
   std::string ref_mode = "ggml";   // CPU reference only: "ggml" (llama.cpp's arithmetic) or "float"
   // Drafting, GPU engine only. "none" = plain decode. "mtp", "dflash2", "copy", "auto" (MTP in thinking text, DFlash2 in the answer, copy on long matches).

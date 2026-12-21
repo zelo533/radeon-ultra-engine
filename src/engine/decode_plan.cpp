@@ -10,6 +10,7 @@
 #include "common/common.hpp"
 #include "engine/head_fingerprint.hpp"
 #include "engine/head_kappa.hpp"
+#include "engine/kv_cache.hpp"
 #include "quant/ltl.hpp"
 
 namespace rue::engine {
@@ -612,6 +613,8 @@ class Builder {
     // of the projection stage (same products, same order: bit-identical). x.a lives for the whole plan, and qraw is written by the part stage and read by the merge stage after its barrier. 1 is the default, 0 = one projection.
     static const int gate_move = envi("RUE_R3_GATE", 1);
     const uint32_t nblocks = cfg_.kv_cells / dims::block_tokens;
+    const KvFmt kv_fmt = seq_.config().kv;   // the attention cache format (kv_cache.hpp): attn_prep / attn_part / attn_merge specialisation 16, 17, 18
+    const uint32_t ept = idx_select_ept(nblocks);           // idx_select: scores per thread (16 up to 16,384 blocks, as always; 32 above)
     ws("qraw", 8192 * 4 * W);
     ws("kraw", 512 * 4 * W);
     ws("vraw", 512 * 4 * W);
@@ -647,13 +650,11 @@ class Builder {
       }
       flush_tap(st, h);
     }
-    const uint64_t kvbytes = uint64_t(nblocks) * dims::block_tokens * dims::kv_heads * dims::head_dim * 2;
-    (void)kvbytes;
     const std::string kc = strf("st.kv_k.%d", attn_index), vc = strf("st.kv_v.%d", attn_index);
     const uint64_t ik_off = uint64_t(attn_index) * dims::idx_ring * dims::idx_dim * 2, pool_off = uint64_t(attn_index) * nblocks * dims::idx_dim * 2;
     {
       St st = stage(L + ".attn.prep", "attn_prep", unit);
-      PlanDispatch& d = add(st, "attn_prep", pd("attn_prep", {{1, W}}), 19, W, sizeof(PcAttnPrep));
+      PlanDispatch& d = add(st, "attn_prep", kv_spec(pd("attn_prep", {{1, W}}), kv_fmt), 19, W, sizeof(PcAttnPrep));
       d.addr(offsetof(PcAttnPrep, qraw), "qraw").addr(offsetof(PcAttnPrep, kraw), "kraw").addr(offsetof(PcAttnPrep, vraw), "vraw").addr(offsetof(PcAttnPrep, ikraw), "ikraw")
           .addr(offsetof(PcAttnPrep, qnw), wqn).addr(offsetof(PcAttnPrep, knw), wkn).addr(offsetof(PcAttnPrep, iknw), wikn).addr(offsetof(PcAttnPrep, qn), "qn")
           .addr(offsetof(PcAttnPrep, kc), kc).addr(offsetof(PcAttnPrep, vc), vc).addr(offsetof(PcAttnPrep, ikring), "st.idx_raw", ik_off)
@@ -664,8 +665,8 @@ class Builder {
     if (sparse) {
       // idx_select (EPT 16) runs 1,024 threads x 16 entries over the score row whatever the context is: the row must hold 16,384 entries even when the cache has fewer blocks
       // (a context below 65,536 cells declared nblocks * 4 bytes here and the kernel read past the buffer: a GPU page fault when the buffer sat at the end of its arena);
-      // column c's row starts at c * nblocks, so the last column's row ends at (W - 1) * nblocks + 16,384 entries
-      ws("idx.score", uint64_t(std::max<uint64_t>(uint64_t(nblocks) * W, uint64_t(nblocks) * (W - 1) + 1024u * 16u)) * 4);
+      // column c's row starts at c * nblocks, so the last column's row ends at (W - 1) * nblocks + 1,024 * EPT entries (EPT 32 above 16,384 blocks: contexts above 65,536 cells)
+      ws("idx.score", uint64_t(std::max<uint64_t>(uint64_t(nblocks) * W, uint64_t(nblocks) * (W - 1) + 1024u * ept)) * 4);
       ws("idx.q", 4 * 128 * 4 * W);
       ws("idx.sel", 512 * 4 * W);
       {
@@ -683,7 +684,7 @@ class Builder {
       }
       {
         St st = stage(L + ".attn.idx_select", "idx_select", unit);
-        PlanDispatch& d = add(st, "idx_select", pd("idx_select", {{1, 16}}), W, 1, sizeof(PcIdxSelect));
+        PlanDispatch& d = add(st, "idx_select", pd("idx_select", {{1, ept}}), W, 1, sizeof(PcIdxSelect));
         PcIdxSelect pc{};
         pc.score_stride = nblocks;
         std::memcpy(d.push.data(), &pc, sizeof pc);
@@ -704,7 +705,7 @@ class Builder {
       if (const char* e = std::getenv("RUE_ATTN_CG")) acg = static_cast<uint32_t>(std::atoi(e));
       if (const char* e = std::getenv("RUE_ATTN_RSC")) arsc = static_cast<uint32_t>(std::atoi(e));
       const uint32_t cey = sparse ? W : ((acg == 0 || acg >= W) ? 1u : (W + acg - 1) / acg);
-      PlanDispatch& d = add(st, "attn_part", pd("attn_part", {{1, W}, {2, hpw}, {3, sparse ? 1u : 0u}, {4, acg}, {5, arsc}}), (16 / hpw) * 33, cey, sizeof(PcAttnPart));
+      PlanDispatch& d = add(st, "attn_part", kv_spec(pd("attn_part", {{1, W}, {2, hpw}, {3, sparse ? 1u : 0u}, {4, acg}, {5, arsc}}), kv_fmt), (16 / hpw) * 33, cey, sizeof(PcAttnPart));
       d.addr(offsetof(PcAttnPart, qn), "qn").addr(offsetof(PcAttnPart, kc), kc).addr(offsetof(PcAttnPart, vc), vc).addr(offsetof(PcAttnPart, part), "attn.part")
           .addr(offsetof(PcAttnPart, sel), sparse ? "idx.sel" : "attn.part");   // dense mode never reads sel
       d.rd("qn").wr("attn.part");
@@ -723,7 +724,7 @@ class Builder {
     }
     {
       St st = stage(L + ".attn.merge", "attn_merge", unit);
-      PlanDispatch& d = add(st, "attn_merge", pd("attn_merge", {{1, W}, {2, sparse ? 1u : 0u}}), 16, W, sizeof(PcAttnMerge));
+      PlanDispatch& d = add(st, "attn_merge", kv_spec_merge(pd("attn_merge", {{1, W}, {2, sparse ? 1u : 0u}}), kv_fmt), 16, W, sizeof(PcAttnMerge));
       d.addr(offsetof(PcAttnMerge, part), "attn.part").addr(offsetof(PcAttnMerge, qraw), "qraw").addr(offsetof(PcAttnMerge, oq), o.q).addr(offsetof(PcAttnMerge, od), o.d)
           .addr(offsetof(PcAttnMerge, os_), o.s);
       d.rd("attn.part").rd("qraw").wr(o.q).wr(o.d).wr(o.s);

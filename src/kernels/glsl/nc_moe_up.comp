@@ -1,0 +1,155 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// nc_moe_up: Mistral 5 Nano routed-expert up projection of the 10 selected experts of one layer (research/m5n/DESIGN.md
+// 2.4, 3.2), with the relu^2 soft clamp, packed as act32 for nc_moe_down.
+//
+//   hid[j][r] = act32( relu(16 tanh((U_e . lat) / 16))^2 ),  e = ids[j], j = slot 0..9, r < 4096, U_e = [4096][768]
+//
+// Inputs: the router MAIL (nc_router.comp: ids 0..9, slots 20..29), the latent as act32 (q [768], d [24]), the SLOT POOL
+// (expert in slot s at pool + s * slot_bytes; up tensor at offset 0, down tensor at down_off) and the HOST COPY (expert e
+// at host + e * host_stride, same layout; read over PCIe only for missed experts that the host did not answer).
+// DIRECTORIES (pc.pdir / pc.hdir != 0, the engine's form): the pool and the host copy are not one strided array each but any number
+// of allocations: hit -> pool + pdir[slot], miss -> host + hdir[id] (u64 byte offsets; the engine passes pool = host = 0 and absolute
+// addresses). slot_bytes / host_stride are then unused. 0 = the strided form above.
+// MODE: 0 every slot (hit: pool, miss: host copy); 1 hits only; 2 misses whose host partial is absent (bit j of the host
+// status word pc.hstat clear; run after the wait for the host), the others exit at once.
+// GROUP = 1 (pc.group, prefill over a batch of tokens; directory form only): pc.mail is an array of GROUPED mails (256 bytes each,
+// written by the host: picks of the batch sorted by expert, ten per mail) with word 33 + j = the token of pick j (0xFFFFFFFF: empty,
+// the workgroup exits) and the latent of token t at aq / ad + t * pc.host_stride; grid y = 10 * mails, pick j = y % 10 of mail y / 10,
+// output block (mail * 10 + j) * 128 + x. Each pick's arithmetic is the one of GROUP 0 (only addresses differ).
+// Geometry: grid (4096 / (32 * NWV), 10): workgroup y = slot j, wave w owns the 32 rows of output act32 block
+// xb = x * NWV + w = 24 tiles (K = 768 = 24 blocks per row, so a tile of 32 blocks spans rows); lane l of tile t holds block
+// 32 t + l = row (32 t + l) / 24, block (32 t + l) % 24 of the 32 rows.
+// Float arithmetic (mirrored by nc::up_rows_card): per block isum (exact) and f = block scale * act_d (MXFP4:
+// ldexp(act_d, e - 128); IQ: iq_dscale * act_d, one multiply), staged in shared memory; then lane r sums its row
+// acc = fma(float(isum_b), f_b, acc) for b = 0..23 in order (acc starts at 0); h = nc_relu2(acc); act32_block(h).
+// Variants: nc_moe_up_t<0..3>: 0 MXFP4 (MX tiles, include/nc_mxfp4.glsl), 1 IQ3_S, 2 IQ2_S, 3 IQ2_XXS (LTL tiles, dec_iq.glsl,
+// shared-memory codebook). spec 0 WG (32 * NWV, NWV <= 4).
+// rue:variant nc_moe_up_t0 NC_T=0
+// rue:variant nc_moe_up_t1 NC_T=1 IQ_T=0 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant nc_moe_up_t2 NC_T=2 IQ_T=3 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant nc_moe_up_t3 NC_T=3 IQ_T=5 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+layout(local_size_x_id = 0) in;
+#include "rue_bda.glsl"
+#if NC_T == 0
+#include "nc_mxfp4.glsl"
+const uint TILE_BYTES = NC_MX_TILE_BYTES;
+#else
+#include "dec_iq.glsl"
+const uint TILE_BYTES = IQ_TILE_BYTES;
+#endif
+#include "act32.glsl"
+#include "nc_math.glsl"
+
+layout(push_constant, std430) uniform PC {
+    uint64_t pool;
+    uint64_t host;
+    uint64_t mail;    // u32 [64] (nc_router)
+    uint64_t aq;      // latent act32 q [768]
+    uint64_t ad;      // latent act32 d [24]
+    uint64_t oq;      // hidden act32 q [10][4096]
+    uint64_t od;      // d [10][128]
+    uint64_t os;      // s [10][256]
+    uint64_t hstat;   // u32 host status (bit j: partial of slot j present); 0 = no host answer
+    uint slot_bytes;
+    uint host_stride;
+    uint mode;
+    uint group;       // 0: the router's mail of one token; 1: grouped prefill mails (see above)
+    uint64_t hdir;    // u64 [512] byte offset of expert id in the host copy (0 = host + id * host_stride)
+    uint64_t pdir;    // u64 [slots] byte offset of slot s in the pool (0 = pool + slot * slot_bytes)
+} pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer RoU64d { uint64_t v[]; };
+
+const uint K = 768u;
+const uint NB = K / 32u;        // 24 blocks per row
+const uint TPW = NB;            // 24 tiles per wave (32 rows)
+const uint MAXW = 4u;           // waves per workgroup (WG <= 128)
+const uint RS = NB + 1u;        // shared-memory row stride (25: no bank conflicts in the row sums)
+shared uvec4 sh_aq[NB * 2u];
+shared float sh_ad[NB];
+shared int sh_is[MAXW * 32u * RS];
+shared float sh_f[MAXW * 32u * RS];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = lid >> 5;
+    const uint NWV = gl_WorkGroupSize.x / 32u;
+    const bool grouped = pc.group == 1u;
+    const uint j = grouped ? gl_WorkGroupID.y % 10u : gl_WorkGroupID.y;
+    const uint gm = grouped ? gl_WorkGroupID.y / 10u : 0u;
+    const uint xb = gl_WorkGroupID.x * NWV + wave;
+
+    RoU32 mail = RoU32(pc.mail + uint64_t(gm) * 256u);
+    uint64_t aq = pc.aq, ad = pc.ad;
+    if (grouped) {
+        const uint tok = mail.v[33u + j];
+        if (tok == 0xFFFFFFFFu) return;
+        aq += uint64_t(tok) * uint64_t(pc.host_stride);
+        ad += uint64_t(tok) * uint64_t(pc.host_stride);
+    }
+    const uint id = mail.v[j];
+    const uint slot = mail.v[20u + j];
+    const bool miss = slot == 0xFFFFFFFFu;
+    const uint hs = (pc.hstat != uint64_t(0)) ? RoU32(pc.hstat).v[0] : 0u;
+    if (pc.mode == 1u && miss) return;
+    if (pc.mode == 2u && (!miss || ((hs >> j) & 1u) != 0u)) return;
+    const uint64_t ebase = miss ? uint64_t(pc.host) + (pc.hdir != uint64_t(0) ? RoU64d(pc.hdir).v[id] : uint64_t(id) * uint64_t(pc.host_stride))
+                                : uint64_t(pc.pool) + (pc.pdir != uint64_t(0) ? RoU64d(pc.pdir).v[slot] : uint64_t(slot) * uint64_t(pc.slot_bytes));
+
+#if NC_T != 0
+    iq_tbl_init(lid, gl_WorkGroupSize.x);
+#endif
+    for (uint i = lid; i < NB * 2u; i += gl_WorkGroupSize.x) sh_aq[i] = RUE_PTR(RoV4, aq, i * 16u).v[0];
+    for (uint i = lid; i < NB; i += gl_WorkGroupSize.x) sh_ad[i] = RUE_PTR(RoF32, ad, i * 4u).v[0];
+    barrier();
+
+    const uint64_t tb = ebase + uint64_t(xb) * uint64_t(TPW * TILE_BYTES);
+    const uint sb = wave * 32u * RS;
+    [[unroll]] for (uint c = 0u; c < TPW; c += 8u) {
+#if NC_T == 0
+        uvec4 qs[8];
+        uint sc[8];
+        [[unroll]] for (uint t = 0u; t < 8u; t++) {
+            const uint64_t ta = tb + uint64_t((c + t) * TILE_BYTES);
+            qs[t] = RUE_PTR(RoV4, ta, lane * 16u).v[0];
+            sc[t] = uint(RUE_PTR(RoU8, ta, 512u + lane).v[0]);
+        }
+#else
+        IqRaw rr[8];
+        [[unroll]] for (uint t = 0u; t < 8u; t++) rr[t] = iq_load(tb + uint64_t((c + t) * TILE_BYTES), lane);
+#endif
+        [[unroll]] for (uint t = 0u; t < 8u; t++) {
+            const uint b = (c + t) * 32u + lane;   // block of the wave's 32 rows: row b / 24, column block b % 24
+            const uint kb = b % NB;
+            const uint si = sb + (b / NB) * RS + kb;
+            const uvec4 q0 = sh_aq[2u * kb], q1 = sh_aq[2u * kb + 1u];
+            const float dv = sh_ad[kb];
+#if NC_T == 0
+            sh_is[si] = mx_isum(qs[t], q0, q1);
+            sh_f[si] = ldexp(dv, int(sc[t]) - 128);
+#else
+            sh_is[si] = iq_isum(rr[t], lane, q0, q1);
+            sh_f[si] = iq_dscale(rr[t]) * dv;
+#endif
+        }
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    float acc = 0.0;
+    [[unroll]] for (uint kb = 0u; kb < NB; kb++) {
+        const uint b = sb + lane * RS + kb;
+        acc = fma(float(sh_is[b]), sh_f[b], acc);
+    }
+    const float h = nc_relu2(acc);
+    Act32Out o = act32_block(h);
+    act32_store(o, pc.oq, pc.od, pc.os, (gm * 10u + j) * (4096u / 32u) + xb);
+}

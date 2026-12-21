@@ -37,7 +37,7 @@ int main() {
     Context ctx;
     const bool no_map_env = rue::env_flag("RUE_NO_DIRECT_MAP");
     std::printf("device: %s\n", ctx.info().name.c_str());
-    check(ctx.info().device_id == 0x744c || !rue::env_str("RUE_DEVICE").empty(), "default device is PCI id 0x744c");
+    check(ctx.info().family != rue::vk::GpuFamily::Unknown || !rue::env_str("RUE_DEVICE").empty(), "default device is an RDNA3 desktop card (Navi 31 / 32 / 33)");
     check(ctx.info().subgroup_min <= 32 && ctx.info().subgroup_max >= 64, "subgroup sizes 32 and 64 selectable");
     check(ctx.info().max_push_constants >= 256, "256 byte push constants");
     check(ctx.info().timestamp_valid_bits > 0, "timestamps");

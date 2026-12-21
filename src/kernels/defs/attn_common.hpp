@@ -11,6 +11,7 @@
 
 #include "kernels/kernel.hpp"
 #include "kernels/support/fixtures.hpp"
+#include "kernels/support/kv_q8.hpp"
 
 namespace rue::kernels::seq {
 
@@ -125,8 +126,13 @@ struct Partial {
   double sabs = 0;            // max over cells of sum |q k| / 16 (scale of the score rounding error)
 };
 
-// partial of one row (q: 256 floats, rounded to f16 here) and one chunk. kc, vc: f16 bits [cell][2][256].
-inline Partial partial_ref(const float* q, const uint16_t* kc, const uint16_t* vc, uint32_t g, bool sparse, uint32_t p, uint32_t ch, const uint32_t* sel) {
+// value of one cache element: f16 bits or an exact float (the 8-bit cache read by the decode kernel)
+inline double cache_val(uint16_t h) { return static_cast<double>(f16_to_f32(h)); }
+inline double cache_val(float f) { return static_cast<double>(f); }
+
+// partial of one row (q: 256 floats, rounded to f16 here) and one chunk. kc, vc: the cache [cell][2][256] as f16 bits or as floats.
+template <class T>
+inline Partial partial_ref(const float* q, const T* kc, const T* vc, uint32_t g, bool sparse, uint32_t p, uint32_t ch, const uint32_t* sel) {
   Partial r;
   const std::vector<uint32_t> cells = chunk_cells(sparse, p, ch, sel);
   if (cells.empty()) return r;
@@ -136,7 +142,7 @@ inline Partial partial_ref(const float* q, const uint16_t* kc, const uint16_t* v
     double a = 0;
     double aa = 0;
     for (uint32_t d = 0; d < kHeadDim; ++d) {
-      const double t = static_cast<double>(f16r(q[d])) * static_cast<double>(f16_to_f32(kc[(static_cast<size_t>(cells[i]) * 2 + g) * 256 + d]));
+      const double t = static_cast<double>(f16r(q[d])) * cache_val(kc[(static_cast<size_t>(cells[i]) * 2 + g) * 256 + d]);
       a += t;
       aa += std::fabs(t);
     }
@@ -150,7 +156,7 @@ inline Partial partial_ref(const float* q, const uint16_t* kc, const uint16_t* v
     const double pe = std::exp(s[i] - r.m);
     r.l += pe;
     for (uint32_t d = 0; d < kHeadDim; ++d) {
-      const double v = pe * static_cast<double>(f16_to_f32(vc[(static_cast<size_t>(cells[i]) * 2 + g) * 256 + d]));
+      const double v = pe * cache_val(vc[(static_cast<size_t>(cells[i]) * 2 + g) * 256 + d]);
       r.o[d] += v;
       r.oabs[d] += std::fabs(v);
     }
@@ -172,6 +178,68 @@ inline std::vector<double> merge_ref(const std::vector<Partial>& parts) {
   }
   for (auto& x : o) x /= L;
   return o;
+}
+
+// ---- the 8-bit attention cache (kernels/support/kv_q8.hpp): checks shared by the kernel definitions ----------------------------------------------------------
+// A (cell, head) of an 8-bit layer array against exact values `want[256]` (double) with a per-value tolerance `tol[256]` (the error of the kernel's f32 chain; may be null): each group's scale
+// within an f16 ulp (plus the chain's error) of amax / 127, each value within half a quantisation step of the exact one (plus the chain's error and the f16 rounding of the dequantised value).
+inline std::string kv8_check_head(const uint8_t* layer, uint64_t cell, uint32_t head, const double* want, const double* tol, const std::string& what) {
+  const int8_t* q = reinterpret_cast<const int8_t*>(layer + kv8::value_offset(cell, head));
+  uint16_t s[kv8::kGroups];
+  std::memcpy(s, layer + kv8::scale_offset(cell, head), sizeof s);
+  for (uint32_t g = 0; g < kv8::kGroups; ++g) {
+    double amax = 0, tmax = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+      amax = std::max(amax, std::fabs(want[g * 32 + i]));
+      tmax = std::max(tmax, tol ? tol[g * 32 + i] : 0.0);
+    }
+    const double d = f16_to_f32(s[g]);
+    if (std::fabs(d - amax / 127.0) > amax / 127.0 * 1.0e-3 + tmax / 127.0 + 4e-8)
+      return strf("%s: cell %llu head %u group %u: scale %.9g, expected about %.9g (amax %.9g)", what.c_str(), static_cast<unsigned long long>(cell), head, g, d, amax / 127.0, amax);
+    for (uint32_t i = 0; i < 32; ++i) {
+      const double deq = static_cast<double>(kv8::dequant_f32(q[g * 32 + i], s[g]));
+      const double bound = 0.5 * d * 1.001 + (tol ? tol[g * 32 + i] : 0.0) + std::fabs(deq) * 1.0e-3 + 1e-9;
+      if (std::fabs(deq - want[g * 32 + i]) > bound)
+        return strf("%s: cell %llu head %u dim %u: stored %d x %.9g = %.9g, exact %.9g (step %.3g, allowed %.3g)", what.c_str(), static_cast<unsigned long long>(cell), head, g * 32 + i, static_cast<int>(q[g * 32 + i]), d,
+                    deq, want[g * 32 + i], d, bound);
+    }
+  }
+  return {};
+}
+// Are the value bytes and the scale bytes of (cell, head) still the poison of the harness (0xCD)? (a cell the dispatch does not own)
+inline bool kv8_head_is_poison(const uint8_t* layer, uint64_t cell, uint32_t head) {
+  const uint8_t* v = layer + kv8::value_offset(cell, head);
+  const uint8_t* sc = layer + kv8::scale_offset(cell, head);
+  for (uint32_t i = 0; i < 256; ++i) if (v[i] != 0xCD) return false;
+  for (uint32_t i = 0; i < 16; ++i) if (sc[i] != 0xCD) return false;
+  return true;
+}
+// FNV of the raw record of one cell (both heads: values then scales), for the row-exactness hashes
+inline uint64_t kv8_cell_hash(const uint8_t* layer, uint64_t cell, uint64_t h = 1469598103934665603ull) {
+  for (uint32_t g = 0; g < 2; ++g) h = fnv(layer + kv8::value_offset(cell, g), 256, h);
+  for (uint32_t g = 0; g < 2; ++g) h = fnv(layer + kv8::scale_offset(cell, g), 16, h);
+  return h;
+}
+
+// Compares one stored (cell, head) of an 8-bit layer array with the CPU twin of the quantiser applied to the f32 values `x256`. Returns "" when the stored int8 values and the 8 scales are equal.
+inline std::string kv8_check_twin(const uint8_t* layer, uint64_t cell, uint32_t head, const float* x256, const char* what) {
+  std::vector<uint8_t> twin(kv8::kBlockBytes, 0);
+  kv8::store_cell_head(twin.data(), cell % 4, head, x256);
+  const uint8_t* qv = twin.data() + kv8::value_offset(cell % 4, head);
+  const uint8_t* qs = twin.data() + kv8::scale_offset(cell % 4, head);
+  const uint8_t* gv = layer + kv8::value_offset(cell, head);
+  const uint8_t* gs = layer + kv8::scale_offset(cell, head);
+  for (uint32_t g = 0; g < kv8::kGroups; ++g) {
+    uint16_t a, b;
+    std::memcpy(&a, gs + g * 2, 2);
+    std::memcpy(&b, qs + g * 2, 2);
+    if (a != b) return strf("%s cell %llu head %u group %u: stored scale %04x (%.9g), the CPU twin makes %04x (%.9g)", what, static_cast<unsigned long long>(cell), head, g, a, f16_to_f32(a), b, f16_to_f32(b));
+  }
+  for (uint32_t i = 0; i < 256; ++i)
+    if (gv[i] != qv[i])
+      return strf("%s cell %llu head %u dim %u: stored %d, the CPU twin makes %d (input %.9g, scale %.9g)", what, static_cast<unsigned long long>(cell), head, i, static_cast<int>(static_cast<int8_t>(gv[i])), static_cast<int>(static_cast<int8_t>(qv[i])),
+                  static_cast<double>(x256[i]), f16_to_f32(*reinterpret_cast<const uint16_t*>(gs + (i / 32) * 2)));
+  return {};
 }
 
 }  // namespace rue::kernels::seq

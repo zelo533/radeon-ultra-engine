@@ -3,7 +3,7 @@
 # arithmetic is part of the contract: no fused multiply-add except where the code writes fmaf (ggml's vector code does).
 find_package(Threads REQUIRED)
 
-add_library(rue_ref STATIC ggml_math.cpp ops.cpp a32.cpp state_io.cpp ref.cpp dump.cpp)
+add_library(rue_ref STATIC ggml_math.cpp ops.cpp a32.cpp state_io.cpp ref.cpp dump.cpp nc_ops.cpp nc_ref.cpp nc_dump.cpp)
 target_include_directories(rue_ref PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(rue_ref PUBLIC rue_common rue_gguf rue_quant Threads::Threads)
 # -march=native: the integer dot products vectorise (and fmaf is an instruction); the results do not depend on it
@@ -23,6 +23,14 @@ target_link_libraries(rue_ref_unit_test PRIVATE rue_ref)
 target_compile_options(rue_ref_unit_test PRIVATE -ffp-contract=off)
 add_test(NAME ref_unit COMMAND rue_ref_unit_test)
 set_tests_properties(ref_unit PROPERTIES LABELS unit)
+
+# Mistral 5 Nano (nemochonk) reference math against fixtures from ggml's own CPU ops (tools/oracle/oracle_ncops.cpp)
+add_executable(rue_ref_nc_ops_test nc_ops_test.cpp)
+target_link_libraries(rue_ref_nc_ops_test PRIVATE rue_ref)
+target_compile_options(rue_ref_nc_ops_test PRIVATE -ffp-contract=off)
+target_compile_definitions(rue_ref_nc_ops_test PRIVATE RUE_NCOPS_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata/ncops")
+add_test(NAME ref_nc_ops COMMAND rue_ref_nc_ops_test)
+set_tests_properties(ref_nc_ops PROPERTIES LABELS unit)
 
 # on the real files (CPU only): determinism, mode agreement, state handling. Exit 77 = skipped (no RUE_MODEL).
 add_executable(rue_ref_model_test ref_model_test.cpp)

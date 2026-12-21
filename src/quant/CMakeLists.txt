@@ -1,14 +1,20 @@
-add_library(rue_quant STATIC quant.cpp tables.cpp ltl.cpp ltl_k.cpp ltl_iq.cpp)
+add_library(rue_quant STATIC quant.cpp mxfp4.cpp tables.cpp ltl.cpp ltl_k.cpp ltl_iq.cpp)
 target_include_directories(rue_quant PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(rue_quant PUBLIC rue_gguf)
 # ggml's float arithmetic is part of the contract: never let the compiler fuse a multiply and an add
-set_source_files_properties(quant.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+set_source_files_properties(quant.cpp mxfp4.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
 add_executable(rue_quant_test quant_test.cpp)
 target_link_libraries(rue_quant_test PRIVATE rue_quant)
 target_compile_definitions(rue_quant_test PRIVATE RUE_QUANT_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
 add_test(NAME quant COMMAND rue_quant_test)
 set_tests_properties(quant PROPERTIES LABELS unit)
+
+add_executable(rue_mxfp4_test mxfp4_test.cpp)
+target_link_libraries(rue_mxfp4_test PRIVATE rue_quant)
+target_compile_definitions(rue_mxfp4_test PRIVATE RUE_QUANT_TESTDATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
+add_test(NAME mxfp4 COMMAND rue_mxfp4_test)
+set_tests_properties(mxfp4 PROPERTIES LABELS unit)
 
 # Oracle tests: compare against ggml itself. Only when cmake is given -DRUE_ORACLE_LLAMACPP=<built llama.cpp tree>.
 if(RUE_ORACLE_LLAMACPP)

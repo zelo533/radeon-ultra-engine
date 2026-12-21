@@ -78,6 +78,10 @@ class Recorder {
   void copy(const Arena& src, size_t src_off, const Arena& dst, size_t dst_off, size_t bytes);
   void fill_zero(const Arena& dst, size_t off, size_t bytes);
   void fill_u32(const Arena& dst, size_t off, size_t bytes, uint32_t pattern);   // the same with a 32-bit pattern (poison tests)
+  // The card waits here until the host sets `ev` (vkSetEvent); host writes made before vkSetEvent are visible to the shaders
+  // after it. Do not put a barrier directly before this (RADV emits its cache flush after the wait: spike/hetero/README.md),
+  // and keep at most 40 such waits in one command buffer.
+  void wait_host_event(VkEvent ev);
   // Profile marker for ProfileMode::Stages (a no-op in other modes): time from here to the next marker or end().
   void stage(const char* name);
   void end();
@@ -128,6 +132,9 @@ class Submitter {
   void submit(std::span<const Recorder* const> recorders);
   void submit(std::initializer_list<const Recorder*> recorders);
   void submit(const Recorder& r) { submit({&r}); }
+  // The same, but the buffers start only when the timeline semaphore `wait` reaches `value` (work of another queue, e.g. the
+  // expert fills on Context::copy_queue). wait == VK_NULL_HANDLE or value == 0: a plain submit.
+  void submit_after(const Recorder& r, VkSemaphore wait, uint64_t value);
   // Waits until the last submission finished; returns the seconds spent waiting. Throws on timeout or device loss.
   double wait(Wait mode = Wait::Poll, double timeout_s = 60.0);
   bool done() const;   // non-blocking

@@ -2,7 +2,7 @@
 find_package(Vulkan REQUIRED)
 include(RueShaders)
 
-add_library(rue_vk STATIC context.cpp memory.cpp cache_policy.cpp pipeline.cpp recorder.cpp probe.cpp)
+add_library(rue_vk STATIC gpu_family.cpp context.cpp memory.cpp cache_policy.cpp pipeline.cpp recorder.cpp probe.cpp)
 target_include_directories(rue_vk PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(rue_vk PUBLIC rue_common Vulkan::Vulkan ${CMAKE_DL_LIBS})
 # cache_policy.cpp defines ioctl() so that the driver's map calls pass through it: the executable must export that symbol
@@ -33,3 +33,13 @@ add_executable(rue_cache_policy_test cache_policy_test.cpp)
 target_link_libraries(rue_cache_policy_test PRIVATE rue_vk)
 add_test(NAME cache_policy_unit COMMAND rue_cache_policy_test)
 set_tests_properties(cache_policy_unit PROPERTIES LABELS unit)
+
+add_executable(rue_gpu_family_test gpu_family_test.cpp)
+target_link_libraries(rue_gpu_family_test PRIVATE rue_vk)
+add_test(NAME gpu_family_unit COMMAND rue_gpu_family_test)
+set_tests_properties(gpu_family_unit PROPERTIES LABELS unit)
+
+add_executable(rue_vram_limit_gpu_test vram_limit_gpu_test.cpp)
+target_link_libraries(rue_vram_limit_gpu_test PRIVATE rue_vk)
+add_test(NAME vram_limit_gpu COMMAND rue_vram_limit_gpu_test)
+set_tests_properties(vram_limit_gpu PROPERTIES LABELS gpu)

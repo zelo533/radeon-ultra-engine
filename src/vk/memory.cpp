@@ -31,6 +31,12 @@ Arena::Arena(Context& ctx, const Options& opts) : ctx_(ctx), name_(opts.name) {
   bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
              VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  const uint32_t fams[2] = {ctx.queue_family(), ctx.copy_queue_family()};
+  if (opts.concurrent && fams[1] != UINT32_MAX && fams[1] != fams[0]) {
+    bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+    bi.queueFamilyIndexCount = 2;
+    bi.pQueueFamilyIndices = fams;
+  }
   RUE_VK(vkCreateBuffer(dev, &bi, nullptr, &buffer_));
   VkMemoryRequirements mr;
   vkGetBufferMemoryRequirements(dev, buffer_, &mr);
@@ -48,6 +54,9 @@ Arena::Arena(Context& ctx, const Options& opts) : ctx_(ctx), name_(opts.name) {
     case Kind::DeviceToHost:
       order = {Context::MemClass::HostCached, Context::MemClass::HostCoherent};
       break;
+    case Kind::Mail:
+      order = {Context::MemClass::HostMail, Context::MemClass::HostCached, Context::MemClass::HostCoherent};
+      break;
   }
   VkMemoryAllocateFlagsInfo fi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
   fi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
@@ -61,6 +70,13 @@ Arena::Arena(Context& ctx, const Options& opts) : ctx_(ctx), name_(opts.name) {
     ai.pNext = &fi;
     ai.allocationSize = mr.size;
     ai.memoryTypeIndex = t;
+    // RUE_VRAM_LIMIT_MIB: a card of that size has no room for this device-local allocation
+    if (const uint64_t lim = ctx.info().vram_limit; lim && (ctx.info().types[t].flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                                                   ctx.info().heaps[ctx.info().types[t].heap].size >= lim &&
+                                                   ctx.allocated_bytes(ctx.info().types[t].heap) + mr.size > lim) {
+      last = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      continue;
+    }
     // streaming memory: the map call made inside vkAllocateMemory carries the no-allocate flag (device-local AMD memory only)
     const bool ask = wants_stream && (ctx.info().types[t].flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && ctx.info().vendor_id == 0x1002;
     {
@@ -214,7 +230,12 @@ Allocation ArenaSet::alloc(size_t bytes, size_t align) {
     size_t start = align_up(a.used(), align);
     if (start + std::max<size_t>(bytes, 1) <= a.capacity()) return a.alloc(bytes, align);
   }
-  size_t want = std::min<size_t>(std::max<size_t>(opts_.chunk, bytes + align), kMaxArenaBytes);
+  size_t chunk = opts_.chunk;
+  if (opts_.expect > 0) {   // the last arena of a set whose total is known: only what is still to come (never less than this request)
+    const size_t have = capacity();
+    chunk = std::min<size_t>(chunk, align_up(opts_.expect > have ? opts_.expect - have : 0, kAllocAlign));
+  }
+  size_t want = std::min<size_t>(std::max<size_t>(chunk, bytes + align), kMaxArenaBytes);
   want = std::max(want, align_up(bytes + align, kAllocAlign));
   uint64_t avail = ctx_.device_memory_available(opts_.reserve);
   if (want > avail) {

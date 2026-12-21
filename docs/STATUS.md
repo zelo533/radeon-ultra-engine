@@ -63,11 +63,13 @@ wide cap is an accepted setting whose cost per kernel is not yet known. Wider wi
 plan to the indexer plan (the sparse plan leaves unused selection entries unset, so it cannot serve earlier positions); the windows that start at positions 2,044 to 2,050 are narrower.
 The copy drafter uses wide windows behind matches of 24 tokens or more (`copy_wide_min_len`; a CPU replay gave 12 to 19 tokens per round at widths 16 to 32, and 17 % on whole-file rewrites; replay only, not measured on the card).
 
-### 4. Context limit 65,536
+### 4. Context limit 131,072
 
-The indexer plan runs `idx_select` with 16 candidates per thread (16,384 blocks of 4 cells); a larger context is refused at load. The DFlash2 drafter is switched off at positions of 131,056
-and above (a limit that the 65,536 context never reaches). Sparse attention was tested through 37,999 cells in the kernel tests and 37,224-token prompts end to end; **a prompt close to 65,536
-tokens was never read.**
+The indexer plan runs `idx_select` with 16 candidates per thread (16,384 blocks of 4 cells) up to a context of 65,536 cells and with 32 above (up to 32,768 blocks = 131,072 cells); a larger context is
+refused at load. The DFlash2 drafter is switched off at positions of 131,056 and above. **The card is full at 131,072 with the f16 cache**: with `--draft none` it holds the whole context (19,256 MiB used of
+20,464, 1,090 MiB free after the read) and with `--draft mtp` / `auto` it reads in chunks of 2,048 tokens and drafts with MTP and the copy drafter; the DFlash2 drafter does not fit beside them (`docs/USAGE.md`, `--ctx`;
+`research/q4ctx/RESULT.md` has the table). The lossy `--kv q8` / `q8q4` / `nvfp4` formats leave room for both drafters. The indexer was checked against its CPU reference on real text up to position 131,000 (last attention layer only;
+`rue-prefillparity --mode idxcheck`); sparse attention at long positions was read end to end with planted facts at 2, 25, 50 and 90 % of 118,000 tokens.
 
 ### 5. One live sequence on the card
 
@@ -105,10 +107,18 @@ left them; another prompt's leftovers in `gpu_pfpoison_right`), and the sequence
 
 ### 9. Tested on one card, one driver
 
-RX 7900 XT (Navi 31), Mesa RADV 26.3.1, Linux, one host. The default device choice is the PCI id of that card; other RDNA3 cards might work through `RUE_DEVICE` and were not tried, and nothing is claimed for them. The
-kernel parameters (workgroup sizes, tiles, lanes) were tuned on this card. The look-ahead loop relies on the driver executing a host-set event wait in a command buffer, which the Vulkan validation layer does
+RX 7900 XT 20 GB (Navi 31, PCI id `0x744c`), Mesa RADV 26.3.1, Linux, one host. The default device choice is the first RDNA3 desktop card (Navi 31 / 32 / 33, by PCI id or by the RADV name; `src/vk/gpu_family.cpp`); any other device needs `RUE_DEVICE` and gets a warning. Nothing that depends on the number of compute units or on the memory size was found in the sources (the memory plan follows the driver's budget; the only compute-unit figure is printed by `rue-vkinfo`); the kernel parameters (workgroup sizes, tiles, lanes) and the drafting policy's cost table were tuned and measured on the 7900 XT, so another card may run slower than it could.
+Cards with less memory were **emulated** on the 7900 XT (`RUE_VRAM_LIMIT_MIB`, `README.md`): the engine's memory plan, warnings and text are those of a smaller card; its speed is not (memory bandwidth, compute units, Infinity Cache size and the PCIe link differ). The 7900 XTX, 7900 GRE, 7800 XT, 7700 XT, 7600 / 7600 XT were never run. The look-ahead loop relies on the driver executing a host-set event wait in a command buffer, which the Vulkan validation layer does
 not accept (`ARCHITECTURE.md`, 4.2); `RUE_GATE=sem` is the legal fallback, 2 tokens per second slower. A step that is queued when the process is stopped with SIGSTOP or killed with SIGKILL leaves the card waiting until
 the kernel driver's job timeout. A host thread is spun at every token boundary: on a loaded host decode is slower.
+
+### 9a. Qwen4 on a card that is too small
+
+When the weights, the sequence state and the workspaces do not fit the device-memory budget, `--offload auto` keeps the routed experts of the last layers in system memory and the card reads them over PCIe (`docs/USAGE.md`, section 2). The text is bit-identical to the all-VRAM text (4 of 4 benchmark prompts at 16 GB and at 12 GB emulated, `README.md`); decode is slower (the share of experts on the host sets the cost). Drafting helps less there: on the thinking prompt `--draft auto` was slower than `--draft none` at 12 GB and at 16 GB (a verification window reads more distinct experts from the host); on code it was faster. The amount of memory the plan keeps for state and workspaces is an estimate from the measured use of the tested card (1.8 GiB plus 20 KiB per cell of context, 3.1 GiB at 65,536 cells; the drafters asked for, 1.9 GiB, are added when layers move anyway); a real card with other overheads (a desktop on the same card) can run out after the load, in which case the engine stops with the allocation that failed and the numbers. Not run on a real 16 GB, 12 GB or 8 GB card.
+
+### 9b. Ministral 5 Nano
+
+The routed experts (48 GB) live in a VRAM cache and a host tier read by the card, and the rest is computed by CPU kernels (AVX-512 VNNI; a scalar form without it: 14.7 tokens per second against 61.6 on the tested host). The tested host had 60 GB of RAM (30 GB of it pinned for the host tier) and a Zen 5 CPU. About 1 batched prompt read in 150 differs from the others in one attention head (`research/m5n/SPEC.md`, "Identity": a wrong partial result under that load, no software cause found, all runs at the tuned card setting). Mistral's chat template and sampling defaults come from the model card; tools in the prompt format are parsed from the model's output (`src/tok/chat_mistral_parse.cpp`) and were exercised with real Claude Code sessions (`research/m5n/CACHE.md`, section 4), not with a test suite of tool-call formats. `--draft mtp` is refused: it was measured at -3 to +7 % and not built (`research/m5n/SPEC.md`).
 
 ### 10. No Windows build
 

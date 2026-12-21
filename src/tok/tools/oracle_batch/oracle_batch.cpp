@@ -1,9 +1,13 @@
 // oracle_batch: batch versions of tools/oracle/oracle_tok for the tokenizer differential tests.
 // It is built out of tree against the read-only llama.cpp tree (see CMakeLists.txt here) and runs llama.cpp's own code.
 //
-//   oracle_batch lines FILE [--parse-special]
-//       tokenizes every line of FILE (split at '\n', the '\n' not included) with common_tokenize(vocab, line, false,
+//   oracle_batch lines FILE [--parse-special] [--add-special] [--whole]
+//       tokenizes every line of FILE (split at '\n', the '\n' not included) with common_tokenize(vocab, line, add_special,
 //       parse_special) and prints one line per input line: the ids separated by commas (empty line -> empty line).
+//       --whole: the whole file is one text (newlines included), one output line.
+//   oracle_batch detok FILE [--no-special]
+//       every line of FILE is a comma separated id list; prints one line per input line: the hex bytes of the
+//       concatenated common_token_to_piece(vocab, id, special) pieces (special unless --no-special).
 //   oracle_batch parse DIR
 //       for every DIR/NAME.json = {"request": <chat request body>, "output": "<generated text>", "steps": bool}
 //       writes DIR/NAME.oracle.json = {"ids": [...], "final": <message>, "steps": [<message after token i>...]}: what
@@ -24,19 +28,22 @@
 using namespace oracle;
 
 int main(int argc, char ** argv) {
-    if (argc < 3) { fprintf(stderr, "usage: oracle_batch lines FILE [--parse-special] | chat DIR [--no-chat-input-special] [-- flags]\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: oracle_batch lines FILE [--parse-special] [--add-special] [--whole] | detok FILE [--no-special] | chat DIR [--no-chat-input-special] [-- flags]\n"); return 2; }
     const std::string mode = argv[1];
     const std::string arg = argv[2];
     Options o;
     o.vocab_only = true;
     o.verbose_llama = false;
-    bool parse_special = false, chat_input_special = true;
+    bool parse_special = false, add_special = false, chat_input_special = true, detok_special = true, whole = false;
     std::vector<std::string> server_flags;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--") { for (int j = i + 1; j < argc; ++j) server_flags.push_back(argv[j]); break; }
         if (a == "--parse-special") parse_special = true;
+        else if (a == "--add-special") add_special = true;
+        else if (a == "--no-special") detok_special = false;
         else if (a == "--no-chat-input-special") chat_input_special = false;
+        else if (a == "--whole") whole = true;
         else ofatal("unknown option %s", a.c_str());
     }
     Runtime rt;
@@ -47,10 +54,34 @@ int main(int argc, char ** argv) {
         size_t pos = 0;
         std::string out;
         while (pos < text.size()) {
+            size_t e = whole ? std::string::npos : text.find('\n', pos);
+            if (e == std::string::npos) e = text.size();
+            std::vector<llama_token> ids = common_tokenize(rt.vocab, text.substr(pos, e - pos), add_special, parse_special);
+            for (size_t k = 0; k < ids.size(); k++) { if (k) out += ','; out += std::to_string(ids[k]); }
+            out += '\n';
+            if (out.size() > (1 << 20)) { fwrite(out.data(), 1, out.size(), stdout); out.clear(); }
+            pos = e + 1;
+        }
+        fwrite(out.data(), 1, out.size(), stdout);
+        return 0;
+    }
+    if (mode == "detok") {
+        std::string text = read_file(arg);
+        size_t pos = 0;
+        std::string out;
+        static const char * hx = "0123456789abcdef";
+        while (pos < text.size()) {
             size_t e = text.find('\n', pos);
             if (e == std::string::npos) e = text.size();
-            std::vector<llama_token> ids = common_tokenize(rt.vocab, text.substr(pos, e - pos), false, parse_special);
-            for (size_t k = 0; k < ids.size(); k++) { if (k) out += ','; out += std::to_string(ids[k]); }
+            std::string line = text.substr(pos, e - pos), bytes;
+            size_t q = 0;
+            while (q < line.size()) {
+                size_t c = line.find(',', q);
+                if (c == std::string::npos) c = line.size();
+                if (c > q) bytes += common_token_to_piece(rt.vocab, (llama_token) std::stol(line.substr(q, c - q)), detok_special);
+                q = c + 1;
+            }
+            for (unsigned char ch : bytes) { out += hx[ch >> 4]; out += hx[ch & 15]; }
             out += '\n';
             if (out.size() > (1 << 20)) { fwrite(out.data(), 1, out.size(), stdout); out.clear(); }
             pos = e + 1;

@@ -6,8 +6,9 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "rue_bda.glsl"
+#include "kv_fmt.glsl"
 
-// attn_part: attention over one chunk of 64 cells, for the 8-head GQA group's heads (HPW of them) and the COLS columns, f16 K/V cache
+// attn_part: attention over one chunk of 64 cells, for the 8-head GQA group's heads (HPW of them) and the COLS columns, f16 or 8-bit (KVQ8, kv_q8.glsl) K/V cache
 // (docs/MODEL.md 4.7, DESIGN.md 5.3 Q4 / 5.4, DESIGN-windows 3 rule R.4, review F6.4).
 //   scores s = (q . k) / 16 with q rounded to f16 (the reference's flash attention converts q to f16), K f16, f32 accumulation;
 //   per (row, chunk): m = max s, p = exp(s - m), l = sum p, o = sum p v  (unnormalised partial, written to `part`);
@@ -29,6 +30,9 @@ layout(constant_id = 2) const uint HPW = 8;       // q heads per workgroup (1, 2
 layout(constant_id = 3) const uint SPARSE = 0;
 layout(constant_id = 5) const uint RSC = 0;       // scores: 1 = reduce the 8 cell sums of a wave together (reduce-scatter, the same tree as subgroupAdd), 0 = one subgroupAdd per cell
 layout(constant_id = 4) const uint CG = 0;        // dense: columns per workgroup (0 or >= COLS: all of them); the grid's y = ceil(COLS / CG)
+layout(constant_id = 16) const uint KVK = 0;      // format of the K cache: 0 f16, 1 q8, 2 q4, 3 nvfp4 (kv_fmt.glsl): the loads fetch integer codes + scales; a value is code * d in f32 (K: the lane's partial score times the scale)
+layout(constant_id = 17) const uint KVV_ = 0xFFFFFFFFu;   // format of the V cache; the default (unset) is the format of K
+const uint KVV = KVV_ == 0xFFFFFFFFu ? KVK : KVV_;
 layout(constant_id = 15) const uint DBGM = 0;    // PROFILING ONLY (bit 0 skip score reductions, 1 skip softmax, 2 skip weighted values, 3 skip V loads, 4 skip K loads, 5 no selection load)
 
 layout(push_constant, std430) uniform PC {
@@ -70,14 +74,58 @@ void load_kv(uint ch, uint pmax, uint g, uint wave, uint lane, uint half_, uint 
     [[unroll]] for (uint k = 0; k < 8u; k++) {
         const uint cell = cell_at(wave * 8u + k, ch, pmax);
         const bool valid = cell != 0xFFFFFFFFu;
-        const uvec4 w = (DBGM & 16u) != 0u ? uvec4(cell) : RUE_PTR(RoV4, pc.kc, (valid ? cell : 0u) * 1024u + g * 512u + lane * 16u).v[0];
-        kr[k] = valid ? w : uvec4(0u);
+        if (KVK == 1u) {
+            // 8 int8 values (dims 8 lane ..) and the scale of their 32-dim group: kr[k] = (values lo, values hi, scale, 0) until expand_kv
+            const uint c0 = valid ? cell : 0u;
+            const uvec2 w = (DBGM & 16u) != 0u ? uvec2(cell) : RUE_PTR(RoU32x2, pc.kc, kv8_val(c0, g) + lane * 8u).v[0];
+            const uint sc = (DBGM & 16u) != 0u ? 0u : uint(RUE_PTR(RoU16, pc.kc, kv8_scl(c0, g) + (lane >> 2) * 2u).v[0]);
+            kr[k] = valid ? uvec4(w.x, w.y, sc, 0u) : uvec4(0u);
+        } else if (KVK != 0u) {
+            // q4 / nvfp4: 8 nibbles (dims 8 lane ..) = one word, and the scale of their group (q4: f16 of 32 dims, nvfp4: a UE4M3 byte of 16 dims): kr[k] = (nibbles, 0, scale, 0)
+            const uint c0 = valid ? cell : 0u;
+            const uint w = (DBGM & 16u) != 0u ? cell : RUE_PTR(RoU32, pc.kc, kvf_val(KVK, c0, g) + lane * 4u).v[0];
+            const uint sc = (DBGM & 16u) != 0u ? 0u : (KVK == 2u ? uint(RUE_PTR(RoU16, pc.kc, kvf_scl(KVK, c0, g) + (lane >> 2) * 2u).v[0]) : uint(RUE_PTR(RoU8, pc.kc, kvf_scl(KVK, c0, g) + (lane >> 1)).v[0]));
+            kr[k] = valid ? uvec4(w, 0u, sc, 0u) : uvec4(0u);
+        } else {
+            const uvec4 w = (DBGM & 16u) != 0u ? uvec4(cell) : RUE_PTR(RoV4, pc.kc, (valid ? cell : 0u) * 1024u + g * 512u + lane * 16u).v[0];
+            kr[k] = valid ? w : uvec4(0u);
+        }
     }
     [[unroll]] for (uint i = 0; i < 32u; i++) {
         const uint cell = cell_at(half_ * 32u + i, ch, pmax);
         const bool valid = cell != 0xFFFFFFFFu;
-        const uint w = (DBGM & 8u) != 0u ? 0u : RUE_PTR(RoU32, pc.vc, (valid ? cell : 0u) * 1024u + g * 512u + dd * 4u).v[0];
-        vw[i] = valid ? w : 0u;
+        if (KVV == 1u) {
+            // 2 int8 values (dims 2 dd, 2 dd + 1) and their scale: vw[i] = values | scale << 16 until expand_kv
+            const uint c0 = valid ? cell : 0u;
+            const uint w = (DBGM & 8u) != 0u ? 0u : uint(RUE_PTR(RoU16, pc.vc, kv8_val(c0, g) + dd * 2u).v[0]) | (uint(RUE_PTR(RoU16, pc.vc, kv8_scl(c0, g) + (dd >> 4) * 2u).v[0]) << 16);
+            vw[i] = valid ? w : 0u;
+        } else if (KVV != 0u) {
+            // q4 / nvfp4: 2 nibbles (one byte) and their scale: vw[i] = byte | scale << 16
+            const uint c0 = valid ? cell : 0u;
+            const uint sc = KVV == 2u ? uint(RUE_PTR(RoU16, pc.vc, kvf_scl(KVV, c0, g) + (dd >> 4) * 2u).v[0]) : uint(RUE_PTR(RoU8, pc.vc, kvf_scl(KVV, c0, g) + (dd >> 3)).v[0]);
+            const uint w = (DBGM & 8u) != 0u ? 0u : uint(RUE_PTR(RoU8, pc.vc, kvf_val(KVV, c0, g) + dd).v[0]) | (sc << 16);
+            vw[i] = valid ? w : 0u;
+        } else {
+            const uint w = (DBGM & 8u) != 0u ? 0u : RUE_PTR(RoU32, pc.vc, (valid ? cell : 0u) * 1024u + g * 512u + dd * 4u).v[0];
+            vw[i] = valid ? w : 0u;
+        }
+    }
+}
+
+// KVK != 0: kr[k] = (values lo, values hi, scale word, 0) (q4 / nvfp4: (nibbles, 0, scale, 0)) -> the 8 integers of the cell's 8 dims of this lane as f16 pairs (exact) and, apart, the scale as an f32 (kscale[k]); the scale
+// multiplies the lane's partial sum of the score (the 8 dims of a lane are inside one group of 32). V stays as loaded (vw[i] = two int8 values | scale word << 16) and is turned
+// into floats where it is used. Nothing is rounded to f16: a value is q * d in f32, which is exact. A cell outside the chunk is all zero before and after.
+void expand_kv(inout uvec4 kr[8], out float kscale[8]) {
+    [[unroll]] for (uint k = 0; k < 8u; k++) kscale[k] = 0.0;
+    if (KVK == 0u) return;
+    [[unroll]] for (uint k = 0; k < 8u; k++) {
+        if (KVK == 1u) {
+            kscale[k] = kv8_scale(kr[k].z);
+            kr[k] = kv8_q8(kr[k].xy);
+        } else {
+            kscale[k] = kvf_scale(KVK, kr[k].z);
+            kr[k] = kvf_q8x(KVK, kr[k].x);
+        }
     }
 }
 
@@ -126,6 +174,8 @@ void main() {
     barrier();
 
     if (SPARSE != 0u) load_kv(ch, pmax, g, wave, lane, half_, dd, kr, vw);   // sparse: after the selection is in LDS
+    float kscale[8];
+    expand_kv(kr, kscale);
 
     // ---- scores ----
     {
@@ -143,7 +193,7 @@ void main() {
                 x = fma(q1.x, k1.x, x); x = fma(q1.y, k1.y, x);
                 x = fma(q2.x, k2.x, x); x = fma(q2.y, k2.y, x);
                 x = fma(q3.x, k3.x, x); x = fma(q3.y, k3.y, x);
-                a[k] = x;
+                a[k] = KVK != 0u ? x * kscale[k] : x;
             }
             if (RSC != 0u) {
                 // the 8 sums of the wave (8 cells) are reduced together: lane l ends with the total of cell l & 7. Every level pairs the lanes l and l ^ mask
@@ -225,7 +275,16 @@ void main() {
         for (uint r = 0; r < 8u; r++) { ax[r] = 0.0; ay[r] = 0.0; }
         [[unroll]] for (uint ii = 0; ii < 32u; ii++) {
             const uint i = half_ * 32u + ii;
-            const vec2 v = unpackHalf2x16(vw[ii]);    // cells outside the chunk have v = 0 and probability 0
+            vec2 v;
+            if (KVV == 1u) {
+                const float dsc = kv8_scale(vw[ii] >> 16);     // q * d in f32 (exact)
+                v = vec2(kv8_q(vw[ii], 0), kv8_q(vw[ii], 1)) * dsc;
+            } else if (KVV != 0u) {
+                const float dsc = kvf_scale(KVV, vw[ii] >> 16);     // code * d in f32 (exact)
+                v = vec2(kvf_nib(KVV, vw[ii], 0u), kvf_nib(KVV, vw[ii], 1u)) * dsc;
+            } else {
+                v = unpackHalf2x16(vw[ii]);           // cells outside the chunk have v = 0 and probability 0
+            }
             const vec4 pa = shp4[i * NQ + 2u * rg];
             const vec4 pb = (2u * rg + 1u < NQ) ? shp4[i * NQ + 2u * rg + 1u] : vec4(0.0);
             [[unroll]] for (uint r = 0; r < 8u; r++) {

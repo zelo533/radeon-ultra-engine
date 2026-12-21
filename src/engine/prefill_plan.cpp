@@ -6,6 +6,7 @@
 #include <functional>
 
 #include "common/common.hpp"
+#include "engine/kv_cache.hpp"
 
 namespace rue::engine {
 
@@ -45,7 +46,7 @@ static_assert(sizeof(PcInRows) == 88, "mtp_in_rows mirror");
 static_assert(sizeof(PcGu) == 88 && sizeof(PcDown) == 64 && sizeof(PcComb) == 56 && sizeof(PcEmb) == 32, "moe mirrors");
 
 constexpr uint32_t kUcap = 8320;   // pf_idx_union capacity per row tile (16 x 513)
-constexpr uint32_t kScoreSlack = 32768;   // idx_select reads 1024 x EPT floats from the start of any row
+constexpr uint32_t kScoreSlack = 32768;   // idx_select reads 1024 x EPT floats from the start of any row (EPT 16 up to 16,384 blocks, 32 above: 32,768 floats at most, the 131,072-cell cache)
 
 // Tuning knobs: environment RUE_PF_<NAME> overrides the default of the measured configuration; unset = production values.
 uint32_t knob(const char* name, uint32_t def) {
@@ -533,7 +534,7 @@ class Builder {
       pack_out(st, il, "attn_output.weight");
       PcKv pc{};
       pc.pos0 = pos0_; pc.T = T();
-      PlanDispatch& d = add(st, "pf_kv", pd("pf_kv", {}, 32), T(), 1, 1, &pc, sizeof pc);
+      PlanDispatch& d = add(st, "pf_kv", kv_spec(pd("pf_kv", {}, 32), seq_.config().kv), T(), 1, 1, &pc, sizeof pc);
       d.addr(offsetof(PcKv, qraw), "qraw").addr(offsetof(PcKv, kraw), "kraw").addr(offsetof(PcKv, vraw), "vraw").addr(offsetof(PcKv, ikraw), "ikraw").addr(offsetof(PcKv, iqraw), "iqraw")
           .addr(offsetof(PcKv, qnw), wqn).addr(offsetof(PcKv, knw), wkn).addr(offsetof(PcKv, iknw), wikn).addr(offsetof(PcKv, iqnw), wiqn).addr(offsetof(PcKv, qn), "qn")
           .addr(offsetof(PcKv, kc), kc).addr(offsetof(PcKv, vc), vc).addr(offsetof(PcKv, ikring), "st.idx_raw", ik_off).addr(offsetof(PcKv, pooled), "st.pooled", pool_off)
@@ -595,7 +596,8 @@ class Builder {
       PcAttn pc{};
       pc.pos0 = pos0_; pc.T = T(); pc.ucap = kUcap;
       const bool a2 = knob("ATTN2", 1) != 0;   // pf_attn2: wave32, a head = two waves (dims split); RUE_PF_ATTN2=0: the wave64 pf_attn
-      const vk::PipelineDesc pdesc = a2 ? pd("pf_attn2", {{0, 512}, {1, sparse ? 1u : 0u}, {2, 32}, {3, knob("ATTN2_ABL", 0)}, {4, knob("ATTN2_PIPE", 2)}}, 32) : pd("pf_attn", {{0, 512}, {1, sparse ? 1u : 0u}, {2, 64}, {3, 0}}, 64);
+      if (!a2 && (seq_.config().kv.compressed() || seq_.config().kv.rot)) fail("prefill: RUE_PF_ATTN2=0 (the wave64 pf_attn) has no reader of the compressed / rotated attention cache");
+      const vk::PipelineDesc pdesc = a2 ? kv_spec(pd("pf_attn2", {{0, 512}, {1, sparse ? 1u : 0u}, {2, 32}, {3, knob("ATTN2_ABL", 0)}, {4, knob("ATTN2_PIPE", 2)}}, 32), seq_.config().kv) : pd("pf_attn", {{0, 512}, {1, sparse ? 1u : 0u}, {2, 64}, {3, 0}}, 64);
       PlanDispatch& d = add(st, sparse ? "pf_attn_sparse" : "pf_attn_dense", pdesc, cdiv(T(), 16), 2, 1, &pc, sizeof pc);
       d.addr(offsetof(PcAttn, qn), "qn").addr(offsetof(PcAttn, kc), kc).addr(offsetof(PcAttn, vc), vc).addr(offsetof(PcAttn, qraw), "qraw").addr(offsetof(PcAttn, oq), o.q)
           .addr(offsetof(PcAttn, od), o.d).addr(offsetof(PcAttn, os_), o.s);
@@ -818,7 +820,7 @@ class Builder {
       const std::string wqn = W("attn_q_norm.weight"), wkn = W("attn_k_norm.weight"), wikn = W("indexer.k_norm.weight"), wiqn = W("indexer.q_norm.weight");
       PcKv pc{};
       pc.pos0 = pos0_; pc.T = T();
-      PlanDispatch& d = add(st, "pf_kv", pd("pf_kv", {{0, 1}}, 32), T(), 1, 1, &pc, sizeof pc);
+      PlanDispatch& d = add(st, "pf_kv", kv_spec(pd("pf_kv", {{0, 1}}, 32), m ? m->state->kv_format() : KvFmt{}), T(), 1, 1, &pc, sizeof pc);
       // (KVONLY: the q and indexer-query inputs / outputs are never touched; any valid address stands in for them)
       d.addr(offsetof(PcKv, qraw), "kraw").addr(offsetof(PcKv, kraw), "kraw").addr(offsetof(PcKv, vraw), "vraw").addr(offsetof(PcKv, ikraw), "ikraw").addr(offsetof(PcKv, iqraw), "kraw")
           .addr(offsetof(PcKv, qnw), wqn).addr(offsetof(PcKv, knw), wkn).addr(offsetof(PcKv, iknw), wikn).addr(offsetof(PcKv, iqnw), wiqn).addr(offsetof(PcKv, qn), "mtp.kv_k")

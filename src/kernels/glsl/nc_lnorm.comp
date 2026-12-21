@@ -1,0 +1,107 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+#include "nc_hc.glsl"
+
+// nc_lnorm: Mistral 5 Nano lightning indexer, the LayerNorm of the mixer input before the indexer query (nemochonk.cpp build_indexer:
+// layer_norm(x, indexer.q_norm, indexer.q_norm_b), nc_ops layer_norm = ggml norm + mul + add), as float rows and as act32 (the input of
+// indexer.attn_q_b).  y[e] = ((x[e] - mean) * scale) * gamma[e] + beta[e],  mean = sum(x) / n,  scale = 1 / sqrt(sum((x - mean)^2) / n + eps)
+// The two sums are double-float (ggml sums in double), mean and scale with residual corrections as in nc_rms_scale; ggml reduces the
+// squares in 16-lane float groups first, so the scale can still differ in the last bit (nothing downstream needs bit-exactness: the
+// indexer only ranks cells). One workgroup per column; N <= WG * EPT, N a multiple of 32.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint EPT = 3;
+
+layout(push_constant, std430) uniform PC {
+    RoF32 x;        // [col][n] input
+    RoF32 gamma;    // [n]
+    RoF32 beta;     // [n]
+    RwF32 y;        // [col][n] float output (0 = not written)
+    RwU32 xq;       // act32 q bytes [col][n]
+    RwF32 xd;       // act32 scales [col][n/32]
+    RwI32 xs;       // act32 half-block sums [col][n/16]
+    float eps;
+    uint n;
+} pc;
+
+const uint WG = gl_WorkGroupSize.x;
+shared float sh_hi[32];
+shared float sh_lo[32];
+shared float sh_val;
+
+// reduce a double-float pair over the workgroup into every lane of wave 0 (h, l), then wave 0 turns it into one float:
+// what = 0: the mean  float(sum) / n  (ggml: float sum, float division), correctly rounded by one residual step
+// what = 1: the scale 1 / sqrtf(float(sum / n) + eps)  (nc_rms_scale, the same steps as the RMS norm of the streams)
+float wg_reduce(float hi, float lo, uint t, uint what) {
+    [[unroll]] for (uint o = 16u; o > 0u; o >>= 1) {
+        const float h2 = subgroupShuffleXor(hi, o), l2 = subgroupShuffleXor(lo, o);
+        nc_df_merge(hi, lo, h2, l2);
+    }
+    const uint wave = t >> 5;
+    if ((t & 31u) == 0u) { sh_hi[wave] = hi; sh_lo[wave] = lo; }
+    barrier();
+    if (wave == 0u) {
+        const uint nw = WG >> 5;
+        float h = (t < nw) ? sh_hi[t] : 0.0;
+        float l = (t < nw) ? sh_lo[t] : 0.0;
+        [[unroll]] for (uint o = 16u; o > 0u; o >>= 1) {
+            const float h2 = subgroupShuffleXor(h, o), l2 = subgroupShuffleXor(l, o);
+            nc_df_merge(h, l, h2, l2);
+        }
+        const uint z = pc.n >> 31u;   // 0, unknown to the compiler (n < 2^31)
+        const float nf = float(pc.n);
+        float r;
+        if (what == 0u) {
+            precise float sf = h + l;
+            float m0 = nc_hide(sf / nf, z);
+            float res = nc_hide(fma(-m0, nf, sf), z);
+            r = fma(res, nc_hide(1.0 / nf, z), m0);
+        } else {
+            r = nc_rms_scale(h, l, nf, pc.eps, z);
+        }
+        if (t == 0u) sh_val = r;
+    }
+    barrier();
+    const float r = sh_val;
+    barrier();
+    return r;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint wave = t >> 5;
+    const uint col = gl_WorkGroupID.x;
+    const uint N = pc.n;
+    float v[EPT];
+    float hi = 0.0, lo = 0.0;
+    [[unroll]] for (uint j = 0; j < EPT; j++) {
+        const uint e = t + WG * j;
+        v[j] = (e < N) ? pc.x.v[col * N + e] : 0.0;
+        nc_df_add(hi, lo, v[j]);
+    }
+    const float mean = wg_reduce(hi, lo, t, 0u);
+    hi = 0.0; lo = 0.0;
+    [[unroll]] for (uint j = 0; j < EPT; j++) {
+        const uint e = t + WG * j;
+        precise float c = v[j] - mean;
+        v[j] = (e < N) ? c : 0.0;
+        precise float c2 = v[j] * v[j];
+        nc_df_add(hi, lo, c2);
+    }
+    const float scale = wg_reduce(hi, lo, t, 1u);
+    [[unroll]] for (uint j = 0; j < EPT; j++) {
+        const uint e = t + WG * j;
+        precise float a = v[j] * scale;
+        precise float b = (e < N) ? a * pc.gamma.v[e] : 0.0;
+        precise float y = (e < N) ? b + pc.beta.v[e] : 0.0;
+        if (uint64_t(pc.y) != 0ul && e < N) pc.y.v[col * N + e] = y;
+        Act32Out o = act32_block(y);
+        const uint e0 = WG * j + (wave << 5);
+        if (e0 < N) act32_store(o, uint64_t(pc.xq), uint64_t(pc.xd), uint64_t(pc.xs), col * (N >> 5) + (e0 >> 5));
+    }
+}

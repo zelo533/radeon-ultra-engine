@@ -3,9 +3,11 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "rue_bda.glsl"
 #include "attn_rope.glsl"
+#include "kv_fmt_w.glsl"
 
 // pf_kv: the per-token preparation of one attention (QSA) layer for a CHUNK of T tokens (prefill; docs/DESIGN-prefill.md 6.3).
 // The same arithmetic, operation by operation, as the decode kernels attn_prep (q/k norms + RoPE, K/V cells, index-key ring, pooled keys) and the
@@ -24,6 +26,10 @@
 // Needs wave32 (subgroupAdd over 32 lanes is the decode tree).
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint KVONLY = 0;   // 1: the draft block's cache write : the q heads and the indexer query heads are not computed (their inputs need not exist), K / V / index keys as usual
+layout(constant_id = 16) const uint KVK = 0;     // format of the K cells: 0 f16, 1 q8, 2 q4, 3 nvfp4 (kv_fmt.glsl), quantised from the f32 values computed here (decode's attn_prep does the same: bit-identical)
+layout(constant_id = 17) const uint KVV_ = 0xFFFFFFFFu;   // format of the V cells; the default (unset) is the format of K
+const uint KVV = KVV_ == 0xFFFFFFFFu ? KVK : KVV_;
+layout(constant_id = 18) const uint ROT = 0;     // 1: the q heads and K are rotated by the 256-point Walsh-Hadamard transform, V by the 64-point one, after the RoPE (attn_prep.comp fwht: the same butterfly, the same floats)
 const bool PFDBG = false;
 
 layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer CoU16 { uint16_t v[]; };
@@ -93,6 +99,81 @@ void head256(RoF32 src, RoF32 gamma, CoU16 dst, uint p, float c, float s) {
     for (uint j = 2; j < 8u; j++) dst.v[j * 32u + lane] = f16bits(y[j]);
 }
 
+// rms-normalise + RoPE of one head of 256 values like head256, the result in registers: lane l holds the values of dims l + 32 j in o[j]
+void rope_head(RoF32 src, RoF32 gamma, float c, float s, out float o[8]) {
+    const uint lane = gl_SubgroupInvocationID;
+    float x[8];
+    for (uint j = 0; j < 8u; j++) x[j] = src.v[j * 32u + lane];
+    precise float sq[8];
+    for (uint j = 0; j < 8u; j++) sq[j] = subgroupAdd(x[j] * x[j]);
+    const float sc = rms_scale256(sq[0], sq[1], sq[2], sq[3], sq[4], sq[5], sq[6], sq[7]);
+    float y[8];
+    for (uint j = 0; j < 8u; j++) y[j] = x[j] * sc * gamma.v[j * 32u + lane];
+    const uint wv = gl_SubgroupID * 64u;
+    shy[wv + lane] = y[0];
+    shy[wv + 32u + lane] = y[1];
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    const float x0 = shy[wv + lane], x1 = shy[wv + 32u + lane];
+    subgroupBarrier();
+    precise float a = x0 * c;
+    precise float b = x1 * c;
+    o[0] = fma(-x1, s, a);
+    o[1] = fma(x0, s, b);
+    for (uint j = 2; j < 8u; j++) o[j] = y[j];
+}
+// the Walsh-Hadamard butterfly of kv_fmt.hpp wht() on registers: o[j] of lane l is element 32 j + l; stages s = 1 .. 16 across the lanes, 32 .. 128 across the registers; blocks of n = 64 stop before s = 64
+void wht_regs(inout float o[8], uint n) {
+    const uint lane = gl_SubgroupInvocationID;
+    for (uint s = 1u; s < 32u; s <<= 1) {
+        for (uint j = 0; j < 8u; j++) {
+            const float pv = subgroupShuffleXor(o[j], s);
+            o[j] = (lane & s) != 0u ? pv - o[j] : o[j] + pv;
+        }
+    }
+    for (uint s = 32u; s < n; s <<= 1) {
+        const uint sj = s >> 5;
+        for (uint j = 0; j < 8u; j++) {
+            if ((j & sj) == 0u) {
+                const float a = o[j], b = o[j | sj];
+                o[j] = a + b;
+                o[j | sj] = a - b;
+            }
+        }
+    }
+    const float sc = n == 64u ? 0.125 : 0.0625;
+    for (uint j = 0; j < 8u; j++) o[j] = o[j] * sc;
+}
+// the 8 groups of 32 dims (register j = dims 32 j .. 32 j + 31) of a (cell, head) into the K or V array `base` of format F, cell p, head g
+void store_fmt(uint64_t base, uint F, uint p, uint g, float vals[8]) {
+    const uint lane = gl_SubgroupInvocationID;
+    if (F == 0u) {
+        CoU16 dst = RUE_PTR(CoU16, base, (p * 512u + g * 256u) * 2u);
+        for (uint j = 0; j < 8u; j++) dst.v[j * 32u + lane] = f16bits(vals[j]);
+    } else if (F == 1u) {
+        RwU8 vdst = RUE_PTR(RwU8, base, kv8_val(p, g));
+        RwU16 sdst = RUE_PTR(RwU16, base, kv8_scl(p, g));
+        for (uint j = 0; j < 8u; j++) {
+            uint sb;
+            const int q = kv8_quant(vals[j], sb);
+            vdst.v[j * 32u + lane] = uint8_t(q & 255);
+            if (lane == 0u) sdst.v[j] = uint16_t(sb);
+        }
+    } else {
+        RwU8 vdst = RUE_PTR(RwU8, base, kvf_val(F, p, g));
+        RwU16 sdst = RUE_PTR(RwU16, base, kvf_scl(F, p, g));
+        RwU8 bdst = RUE_PTR(RwU8, base, kvf_scl(F, p, g));
+        for (uint j = 0; j < 8u; j++) {
+            uint sb;
+            const int q = F == 2u ? kvf_quant_q4(vals[j], sb) : kvf_quant_fp4(vals[j], sb);
+            const int qn = subgroupShuffleXor(q, 1u);
+            if ((lane & 1u) == 0u) vdst.v[j * 16u + (lane >> 1)] = uint8_t(q | (qn << 4));
+            if (F == 2u) { if (lane == 0u) sdst.v[j] = uint16_t(sb); }
+            else { if ((lane & 15u) == 0u) bdst.v[j * 2u + (lane >> 4)] = uint8_t(sb); }
+        }
+    }
+}
+
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint lane = gl_SubgroupInvocationID;
@@ -106,15 +187,31 @@ void main() {
             if (KVONLY != 0u) continue;
             RoF32 src = RUE_PTR(RoF32, pc.qraw, (t * 16u + task) * 2048u);
             CoU16 dst = RUE_PTR(CoU16, pc.qn, (t * 16u + task) * 512u);
-            head256(src, pc.qnw, dst, p, c, s);
+            if (ROT != 0u) {
+                float o[8];
+                rope_head(src, pc.qnw, c, s, o);
+                wht_regs(o, 256u);
+                for (uint j = 0; j < 8u; j++) dst.v[j * 32u + lane] = f16bits(o[j]);
+            } else {
+                head256(src, pc.qnw, dst, p, c, s);
+            }
         } else if (task < 18u) {
             const uint g = task - 16u;
             RoF32 src = RUE_PTR(RoF32, pc.kraw, (t * 512u + g * 256u) * 4u);
-            CoU16 dst = RUE_PTR(CoU16, pc.kc, (p * 512u + g * 256u) * 2u);
-            head256(src, pc.knw, dst, p, c, s);
-            CoU16 vd = RUE_PTR(CoU16, pc.vc, (p * 512u + g * 256u) * 2u);
             RoF32 vs = RUE_PTR(RoF32, pc.vraw, (t * 512u + g * 256u) * 4u);
-            for (uint j = 0; j < 8u; j++) vd.v[j * 32u + lane] = f16bits(vs.v[j * 32u + lane]);
+            if (KVK == 0u && KVV == 0u && ROT == 0u) {
+                CoU16 dst = RUE_PTR(CoU16, pc.kc, (p * 512u + g * 256u) * 2u);
+                head256(src, pc.knw, dst, p, c, s);
+                CoU16 vd = RUE_PTR(CoU16, pc.vc, (p * 512u + g * 256u) * 2u);
+                for (uint j = 0; j < 8u; j++) vd.v[j * 32u + lane] = f16bits(vs.v[j * 32u + lane]);
+            } else {
+                float ko[8], vv[8];
+                rope_head(src, pc.knw, c, s, ko);
+                for (uint j = 0; j < 8u; j++) vv[j] = vs.v[j * 32u + lane];
+                if (ROT != 0u) { wht_regs(ko, 256u); wht_regs(vv, 64u); }
+                store_fmt(uint64_t(pc.kc), KVK, p, g, ko);
+                store_fmt(uint64_t(pc.vc), KVV, p, g, vv);
+            }
         } else if (task < 22u) {
             if (KVONLY != 0u) continue;
             const uint h = task - 18u;

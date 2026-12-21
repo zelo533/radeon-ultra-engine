@@ -232,6 +232,7 @@ struct Dev {
     model = MtpModel::load(*ctx, *weights, mo);
     MtpStateConfig sc;
     sc.kv_cells = kv_cells;
+    sc.kv = parse_kv_format("auto");   // RUE_KV=q8 runs this tool on the 8-bit cache
     state = std::make_unique<MtpState>(*ctx, sc);
     pipes = std::make_unique<vk::PipelineCache>(*ctx);
     pipes->add_shaders(kernels::kernel_shaders());
@@ -373,8 +374,7 @@ int mode_feed(const std::string& seq_name, int ntok, bool inject_only, double to
       run_to(S("attn.prep"));
       cmp("L40.attn.q", floats_of(ws.read("qn"), 4096), tm.get("L40.attn.q", 4096), 4096);
       {
-        std::vector<uint16_t> kc(512);
-        dev.state->kv_k.download(kc.data(), 1024, size_t(p) * 1024);
+        const std::vector<uint16_t> kc = kv_read_f16(dev.state->kv_k, dev.state->kv_format().k, p, 1);   // the 8-bit cache: the cell as the readers dequantise it
         std::vector<float> kf(512);
         for (int i = 0; i < 512; ++i) kf[i] = kernels::f16_to_f32(kc[i]);
         cmp("L40.attn.k (cache)", kf, tm.get("L40.attn.k", 512), 512);
@@ -498,6 +498,7 @@ int mode_catchup(const std::string& seq_name, int ntok, const std::string& dump_
   dev.init(nullptr, nullptr, 1024);
   MtpStateConfig sc;
   sc.kv_cells = 1024;
+  sc.kv = dev.state->kv_format();
   MtpState state2(*dev.ctx, sc);
   MtpChainConfig cc;
   cc.depth = 1;
@@ -509,9 +510,7 @@ int mode_catchup(const std::string& seq_name, int ntok, const std::string& dump_
     dev.run(chain.recorders());
   }
   const size_t nb = size_t(ntok / 4);
-  std::vector<uint16_t> k0(size_t(ntok) * 512), v0(k0.size()), pl0(nb * 128);
-  dev.state->kv_k.download(k0.data(), k0.size() * 2);
-  dev.state->kv_v.download(v0.data(), v0.size() * 2);
+  std::vector<uint16_t> k0 = kv_read_f16(dev.state->kv_k, dev.state->kv_format().k, 0, ntok), v0 = kv_read_f16(dev.state->kv_v, dev.state->kv_format().v, 0, ntok), pl0(nb * 128);
   dev.state->pooled.download(pl0.data(), pl0.size() * 2);
   bool bad = false;
   std::printf("catch-up pass vs draft chain (depth 1), cache cells of %d positions of '%s' (K, V: %zu f16 words each; pooled keys: %zu words):\n", ntok, seq_name.c_str(), k0.size(), pl0.size());
@@ -525,9 +524,7 @@ int mode_catchup(const std::string& seq_name, int ntok, const std::string& dump_
       c->bind(uint32_t(p0), dev.h_addr(), kHStride, dev.e_addr(), kEStride);
       dev.run(c->recorders());
     }
-    std::vector<uint16_t> k1(k0.size()), v1(k0.size()), pl1(pl0.size());
-    state2.kv_k.download(k1.data(), k1.size() * 2);
-    state2.kv_v.download(v1.data(), v1.size() * 2);
+    std::vector<uint16_t> k1 = kv_read_f16(state2.kv_k, state2.kv_format().k, 0, ntok), v1 = kv_read_f16(state2.kv_v, state2.kv_format().v, 0, ntok), pl1(pl0.size());
     state2.pooled.download(pl1.data(), pl1.size() * 2);
     auto count = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b, double* maxd) {
       size_t n = 0;

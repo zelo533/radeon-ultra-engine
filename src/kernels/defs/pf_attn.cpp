@@ -6,6 +6,8 @@
 // pf_common.hpp) and its tile unions. Output: act32 [T][4096] of u = (o / l) * sigmoid(gate) and u in floats (test tap).
 // Reference: double precision, q / K / V as f16 values. Tolerance per element: (6e-4 + 3 e_s) * sum_c p_c |v_c[d]| / l * sigmoid + 1e-7, e_s = 4e-7 * max_c sum |q k| / 16
 // (P is rounded to f16 before the V product: relative error 2^-12 per weight). The worst measured error is printed.
+// pf_attn2 only: kvq8 = 1 (spec constant 16): K and V are in the 8-bit layout of kernels/support/kv_q8.hpp (the generated f16 cells are quantised on the host; the tile loader dequantises
+// f16(q * d) before the cells go to LDS, so the reference reads the dequantised cells back and every tolerance above applies unchanged).
 // Shape keys: pos (position of row 0), t (rows), chk (rows compared with the reference, spread over the chunk; all when t <= chk), ov (sticky period; sparse).
 #include <cmath>
 #include <cstring>
@@ -33,7 +35,11 @@ void define(KernelDef& k, bool sparse, bool v2 = false) {
     k.spec_axis("wg", 0, {512}, 512);
     k.spec_axis("abl", 3, {0, 1, 2, 3, 4, 8, 15, 16, 32, 64, 128, 192}, 0);
     k.spec_axis("pipe", 4, {1, 2, 4, 8}, 2);
-    k.valid = [](const Params& v, const Params&) { return v.get("wave") == v.get("wave_c") && v.get("wg") == 16 * v.get("wave"); };
+    k.spec_axis("kvq8", 16, {0, 1}, 0);   // 1: K / V cache in the 8-bit layout
+    k.valid = [](const Params& v, const Params&) {
+      if (v.get("kvq8") != 0 && ((v.get("abl") != 0 && v.get("abl") != 64 && v.get("abl") != 128) || (v.get("pipe") != 2 && v.get("pipe") != 4))) return false;   // the 8-bit form: the real kernel and two ablations, the engine's pipe depth and the next
+      return v.get("wave") == v.get("wave_c") && v.get("wg") == 16 * v.get("wave");
+    };
   } else {
     k.spec_axis("wave_c", 2, {32, 64}, 64);
     k.subgroup_axis("wave", {32, 64}, 64);
@@ -54,7 +60,7 @@ void define(KernelDef& k, bool sparse, bool v2 = false) {
 
   k.generate = [sparse](const GenCtx& c) {
     const uint32_t pos0 = c.shape.u32("pos"), T = c.shape.u32("t"), chk = c.shape.u32("chk");
-    const bool adv = c.kind == "adversarial", cold = c.shape.get("cold", 0) != 0;
+    const bool adv = c.kind == "adversarial", cold = c.shape.get("cold", 0) != 0, q8 = c.variant.get("kvq8", 0) != 0;
     const uint64_t seed = hash_str(c.kind) ^ 0xA77A;
     const uint32_t ncell = pos0 + T, Tpad = (T + 15) / 16 * 16, ntile = (T + 15) / 16;
     // ---- data ----
@@ -96,8 +102,24 @@ void define(KernelDef& k, bool sparse, bool v2 = false) {
     auto u16b = [](const std::vector<uint16_t>& v) { std::vector<uint8_t> b(v.size() * 2); std::memcpy(b.data(), v.data(), b.size()); return b; };
     auto u32b = [](const std::vector<uint32_t>& v) { std::vector<uint8_t> b(v.size() * 4); std::memcpy(b.data(), v.data(), b.size()); return b; };
     add("qn", Role::Input, qn.size() * 2, u16b(qn));
-    add("kc", cold ? Role::Weights : Role::Input, kc.size() * 2, u16b(kc));
-    add("vc", cold ? Role::Weights : Role::Input, vc.size() * 2, u16b(vc));
+    if (q8) {   // the cells in the 8-bit layout; the reference then reads back what the kernel dequantises
+      const uint64_t cells4 = (static_cast<uint64_t>(ncell) + 3) / 4 * 4;
+      std::vector<uint16_t> kp(cells4 * 512, 0), vp(cells4 * 512, 0);
+      std::copy(kc.begin(), kc.end(), kp.begin());
+      std::copy(vc.begin(), vc.end(), vp.begin());
+      std::vector<uint8_t> kb(kv8::layer_bytes(cells4), 0), vb(kv8::layer_bytes(cells4), 0);
+      kv8::pack_from_f16(kp.data(), cells4, kb.data());
+      kv8::pack_from_f16(vp.data(), cells4, vb.data());
+      add("kc", cold ? Role::Weights : Role::Input, kb.size(), kb);
+      add("vc", cold ? Role::Weights : Role::Input, vb.size(), vb);
+      kv8::unpack_to_f16(kb.data(), cells4, kp.data());
+      kv8::unpack_to_f16(vb.data(), cells4, vp.data());
+      std::copy(kp.begin(), kp.begin() + static_cast<std::ptrdiff_t>(kc.size()), kc.begin());
+      std::copy(vp.begin(), vp.begin() + static_cast<std::ptrdiff_t>(vc.size()), vc.begin());
+    } else {
+      add("kc", cold ? Role::Weights : Role::Input, kc.size() * 2, u16b(kc));
+      add("vc", cold ? Role::Weights : Role::Input, vc.size() * 2, u16b(vc));
+    }
     add("qraw", Role::Input, qraw.size() * 4, bytes_of(qraw));
     add("ublk", Role::Input, un.blk.size() * 4, u32b(un.blk));
     add("umask", Role::Input, un.mask.size() * 4, u32b(un.mask));
@@ -147,7 +169,7 @@ void define(KernelDef& k, bool sparse, bool v2 = false) {
       for (size_t di = 0; di < nd; di += step) {
         const uint32_t t = dom[di], pp = pos0 + t;
         const std::vector<uint32_t> cells = sparse ? sparse_cells(pp, &(*sel_sh)[static_cast<size_t>(t) * 512]) : dense_cells(pp);
-        const RowRef ref = attn_row_ref(&(*data)[0][static_cast<size_t>(t) * 4096], (*data)[1].data(), (*data)[2].data(), &(*qraw_sh)[static_cast<size_t>(t) * 8192], cells);
+        const RowRef ref = attn_row_ref(&(*data)[0][static_cast<size_t>(t) * 4096], (*data)[1].data(), (*data)[2].data(), &(*qraw_sh)[static_cast<size_t>(t) * 8192], cells, q8);
         const float* row = opre + static_cast<size_t>(t) * 4096;
         double mx = 0;
         for (int i = 0; i < 4096; ++i) mx = std::max(mx, std::fabs(ref.u[i]));
@@ -165,7 +187,7 @@ void define(KernelDef& k, bool sparse, bool v2 = false) {
     // bytes of K/V the kernel streams: dense: the cells every tile reads (up to its last row), sparse: the union of every tile
     uint64_t cells = 0;
     if (sparse) cells = un.total * 4; else for (uint32_t tl = 0; tl < ntile; ++tl) cells += std::min<uint64_t>(pos0 + std::min(tl * 16 + 15, T - 1) + 1, kDenseMaxPos + 1);
-    p.weight_bytes = cells * 2048;   // K and V, both heads (the two heads are separate workgroups; per-head traffic is half)
+    p.weight_bytes = cells * (q8 ? 2ull * kv8::kCellRecordBytes : 2048ull);   // K and V, both heads (the two heads are separate workgroups; per-head traffic is half)
     double flops = 0;
     for (uint32_t t = 0; t < T; ++t) if (in_domain(t)) flops += 16.0 * 4.0 * 256.0 * (sparse ? 2051.0 : static_cast<double>(pos0 + t + 1));
     p.note = strf("%s rows %u..%u (%u in domain), %llu cells read, %.3g GFLOP useful%s", sparse ? "sparse" : "dense", pos0, pos0 + T - 1, nrows_dom, static_cast<unsigned long long>(cells), flops * 1e-9,

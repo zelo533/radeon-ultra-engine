@@ -1,6 +1,7 @@
 #include "engine/plan.hpp"
 
 #include "engine/poison_env.hpp"
+#include "common/common.hpp"
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -183,30 +184,68 @@ WorkspaceLayout layout_workspace(const StepPlan& plan, bool parity) {
       end += it.bytes;
     }
   } else {
-    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.bytes > b.bytes; });
+    // first fit of the buffers in an order; the order of v1.2.0 is by size, largest first. RUE_WS_PACK=1: the best of four orders (never larger than the first); the layout does not change a result
     struct Placed { uint64_t off, bytes; StepPlan::Life life; };
-    std::vector<Placed> placed;
-    for (Item& it : items) {
-      std::vector<std::pair<uint64_t, uint64_t>> busy;   // [begin, end) of buffers alive at the same time
-      for (const Placed& p : placed)
-        if (!(p.life.last < it.life.first || it.life.last < p.life.first)) busy.push_back({p.off, p.off + p.bytes});
-      std::sort(busy.begin(), busy.end());
-      uint64_t off = 0;
-      for (auto& b : busy) {
-        if (off + it.bytes <= b.first) break;
-        off = std::max(off, b.second);
+    auto place = [&](std::vector<Item> order, std::map<std::string, std::pair<uint64_t, uint64_t>>& where) {
+      std::vector<Placed> placed;
+      uint64_t top = 0;
+      for (Item& it : order) {
+        std::vector<std::pair<uint64_t, uint64_t>> busy;   // [begin, end) of buffers alive at the same time
+        for (const Placed& p : placed)
+          if (!(p.life.last < it.life.first || it.life.last < p.life.first)) busy.push_back({p.off, p.off + p.bytes});
+        std::sort(busy.begin(), busy.end());
+        uint64_t off = 0;
+        for (auto& b : busy) {
+          if (off + it.bytes <= b.first) break;
+          off = std::max(off, b.second);
+        }
+        placed.push_back({off, it.bytes, it.life});
+        where[it.name] = {off, it.bytes};
+        top = std::max(top, off + it.bytes);
       }
-      placed.push_back({off, it.bytes, it.life});
-      out.where[it.name] = {off, it.bytes};
-      end = std::max(end, off + it.bytes);
+      return top;
+    };
+    std::vector<Item> o0 = items;
+    std::stable_sort(o0.begin(), o0.end(), [](const Item& a, const Item& b) { return a.bytes > b.bytes; });
+    end = place(o0, out.where);
+    if (env_str("RUE_WS_PACK") == "1") {
+      auto len = [](const Item& a) { return uint64_t(a.life.last) - a.life.first + 1; };
+      std::vector<std::vector<Item>> orders(3, items);
+      std::stable_sort(orders[0].begin(), orders[0].end(), [](const Item& a, const Item& b) { return a.life.first != b.life.first ? a.life.first < b.life.first : a.bytes > b.bytes; });
+      std::stable_sort(orders[1].begin(), orders[1].end(), [&](const Item& a, const Item& b) { return len(a) != len(b) ? len(a) > len(b) : a.bytes > b.bytes; });
+      std::stable_sort(orders[2].begin(), orders[2].end(), [&](const Item& a, const Item& b) { return a.bytes * len(a) > b.bytes * len(b); });
+      for (auto& o : orders) {
+        std::map<std::string, std::pair<uint64_t, uint64_t>> w;
+        const uint64_t t = place(o, w);
+        if (t < end) { end = t; out.where = std::move(w); }
+      }
     }
   }
   out.total = end;
+  {   // the lower bound: the most bytes alive at one stage
+    std::vector<std::pair<uint32_t, int64_t>> ev;
+    for (const Item& it : items) { ev.push_back({it.life.first, int64_t(it.bytes)}); ev.push_back({it.life.last + 1, -int64_t(it.bytes)}); }
+    std::sort(ev.begin(), ev.end());
+    int64_t cur = 0, best = 0;
+    for (const auto& e : ev) { cur += e.second; best = std::max(best, cur); }
+    out.peak = static_cast<uint64_t>(best);
+  }
   return out;
+}
+
+// RUE_WS_DUMP=1: the layout of every workspace that is built (name, bytes, offset), largest first, on stderr (measuring)
+static void dump_workspace(const char* what, const WorkspaceLayout& l) {
+  if (env_str("RUE_WS_DUMP").empty()) return;
+  std::vector<std::pair<uint64_t, std::string>> v;
+  for (const auto& kv : l.where) v.push_back({kv.second.second, kv.first});
+  std::sort(v.rbegin(), v.rend());
+  std::fprintf(stderr, "ws-dump %s: total %.1f MiB, sum of buffers %.1f MiB, peak live %.1f MiB, %zu buffers\n", what, l.total / 1048576.0, l.sum / 1048576.0, l.peak / 1048576.0, v.size());
+  for (size_t i = 0; i < v.size() && i < 40; ++i) std::fprintf(stderr, "ws-dump   %8.2f MiB  off %10.2f MiB  %s\n", v[i].first / 1048576.0, l.where.at(v[i].second).first / 1048576.0, v[i].second.c_str());
 }
 
 Workspace::Workspace(vk::Context& ctx, const StepPlan& plan, bool parity) : parity_(parity) {
   WorkspaceLayout l = layout_workspace(plan, parity);
+  dump_workspace(parity ? "parity" : "ws", l);
   where_ = l.where;
   sum_ = l.sum;
   vk::Arena::Options ao;

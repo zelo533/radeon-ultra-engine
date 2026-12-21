@@ -65,7 +65,10 @@ class StopFilter {
 }  // namespace
 
 SamplingParams resolve_sampling(const server::ChatRequest& req, bool thinking) {
-  const SamplingDefaults& d = thinking ? kThinkingDefaults : kNonThinkingDefaults;
+  return resolve_sampling(req, thinking ? kThinkingDefaults : kNonThinkingDefaults);
+}
+
+SamplingParams resolve_sampling(const server::ChatRequest& req, const SamplingDefaults& d) {
   const server::Sampling& s = req.sampling;
   SamplingParams p;
   p.temperature = s.temperature ? static_cast<float>(*s.temperature) : d.temperature;
@@ -74,6 +77,7 @@ SamplingParams resolve_sampling(const server::ChatRequest& req, bool thinking) {
   p.presence_penalty = s.presence_penalty ? static_cast<float>(*s.presence_penalty) : d.presence_penalty;
   p.frequency_penalty = s.frequency_penalty ? static_cast<float>(*s.frequency_penalty) : d.frequency_penalty;
   p.repetition_penalty = d.repetition_penalty;
+  if (d.min_p > 0.0f) p.min_p = s.min_p ? static_cast<float>(*s.min_p) : d.min_p;
   if (s.seed) {
     p.seed = static_cast<uint64_t>(*s.seed);
   } else {
@@ -84,7 +88,7 @@ SamplingParams resolve_sampling(const server::ChatRequest& req, bool thinking) {
 }
 
 ChatBackend::ChatBackend(Engine& engine, const tok::Tokenizer& tokenizer, ChatBackendOptions options)
-    : engine_(engine), tk_(tokenizer), opt_(std::move(options)) {
+    : engine_(engine), tk_(tokenizer), opt_(std::move(options)), fmt_(tok::make_chat_format(opt_.architecture)) {
   sessions_.resize(std::max(1, opt_.slots));
 }
 
@@ -92,32 +96,8 @@ tok::ChatPrompt ChatBackend::build_prompt(const server::ChatRequest& request) co
   tok::ChatOptions co;
   co.special_in_messages = opt_.special_in_messages;
   co.medium_is = opt_.medium_is;
-  if (opt_.special_in_messages) return tok::build_chat_prompt(tk_, request, co);
-
-  // Plain-text mode (the default): text that came from the request is tokenised without recognising control tokens, template text with.
-  // That is build_chat_prompt(special_in_messages = false) with one difference: the effort word of the first line ("low", "xhigh") comes
-  // from a closed set the client cannot extend, so it is template text here. (Tokenised as request text it would be a separate piece and
-  // "set to low" would cost one token more than it does in llama-server's default mode and in every other engine's count.)
-  tok::ChatPrompt p;
-  std::vector<tok::PromptPart> parts;
-  p.text = tok::render_chat_text(request, co, &parts, &p.in_reasoning, &p.prefill);
-  if (parts.size() > 1 && parts[0].text == "<|im_start|>system\nReasoning effort is set to " && parts[1].from_request &&
-      (parts[1].text == "low" || parts[1].text == "xhigh" || parts[1].text == "high"))
-    parts[1].from_request = false;
-  {
-    server::Effort e = request.effort == server::Effort::Medium ? opt_.medium_is : request.effort;
-    p.effort = e == server::Effort::Off ? "off" : e == server::Effort::Low ? "low" : e == server::Effort::XHigh ? "xhigh" : "high";
-  }
-  p.ids.reserve(p.text.size() / 3 + 16);
-  std::string piece;
-  for (size_t i = 0; i < parts.size(); ++i) {
-    piece += parts[i].text;
-    if (i + 1 == parts.size() || parts[i + 1].from_request != parts[i].from_request) {
-      tk_.encode(piece, /*parse_special=*/!parts[i].from_request, p.ids);
-      piece.clear();
-    }
-  }
-  return p;
+  co.effort_word_as_template = true;   // Qwen4 plain-text mode: the effort word is template text (tok::ChatOptions)
+  return fmt_->build_prompt(tk_, request, co);
 }
 
 int ChatBackend::count_prompt_tokens(const server::ChatRequest& request) { return static_cast<int>(build_prompt(request).ids.size()); }
@@ -155,8 +135,8 @@ void ChatBackend::generate_traced(int slot, const server::ChatRequest& req, Even
       return error(server::ErrorKind::InvalidRequest,
                    strf("the prompt has %d tokens, which does not fit the context of %d tokens", n_prompt, engine_.context_length()));
 
-    const bool thinking = req.effort != server::Effort::Off;
-    SamplingParams sp = resolve_sampling(req, thinking);
+    const bool thinking = fmt_->thinking(req);
+    SamplingParams sp = opt_.architecture == "nemochonk" ? resolve_sampling(req, kMistralDefaults) : resolve_sampling(req, thinking);
     if (trace) {
       trace->prompt_ids = prompt.ids;
       trace->generated_ids.clear();
@@ -180,7 +160,7 @@ void ChatBackend::generate_traced(int slot, const server::ChatRequest& req, Even
       return;
     }
 
-    tok::ChatStreamParser parser(tk_, prompt.in_reasoning, req.tools, req.tool_choice != server::ToolChoiceMode::None);
+    std::unique_ptr<tok::ChatReader> parser = fmt_->make_stream_parser(tk_, prompt, req);
     StopFilter filter(req.stop);
     std::vector<tok::ChatEvent> evs;
     int reasoning_tokens = 0, n_calls = 0;
@@ -219,8 +199,8 @@ void ChatBackend::generate_traced(int slot, const server::ChatRequest& req, Even
     const int max_tokens = req.max_tokens > 0 ? req.max_tokens : INT_MAX;
     GenerateResult g = s.generate(sp, max_tokens, [&](std::span<const int32_t> toks) {
       for (int32_t t : toks) {
-        if (parser.in_reasoning()) ++reasoning_tokens;
-        parser.push(t, evs);
+        if (parser->in_reasoning()) ++reasoning_tokens;
+        parser->push(t, evs);
         if (trace) trace->generated_ids.push_back(t);
       }
       if (!drain()) return false;
@@ -239,7 +219,7 @@ void ChatBackend::generate_traced(int slot, const server::ChatRequest& req, Even
     fin.stats.draft_accepted = gs.draft_accepted;
 
     if (!gone && !stop_hit) {   // the answer ended by itself: release what the parser and the stop filter still hold
-      parser.finish(evs);
+      parser->finish(evs);
       drain();
       if (!gone && !stop_hit) emit_text(filter.flush());
     }

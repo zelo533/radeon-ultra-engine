@@ -21,6 +21,58 @@ int32_t Sampler::sample(float* z, int n) {
       if (z[i] > z[best]) best = i;
     return best;
   }
+  std::vector<Cand> cand;
+  std::vector<double> w;
+  const double sum = dist(z, n, cand, w);
+  // 5. draw
+  const double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0) * sum;
+  double cum = 0.0;
+  for (size_t i = 0; i < cand.size(); ++i) {
+    cum += w[i];
+    if (cum > u) return cand[i].id;
+  }
+  return cand.back().id;
+}
+
+int32_t Sampler::sample_draft(float* z, int n, int32_t draft, bool* accepted) {
+  if (greedy()) {
+    const int32_t g = sample(z, n);
+    if (accepted) *accepted = g == draft;
+    return g;
+  }
+  std::vector<Cand> cand;
+  std::vector<double> w;
+  const double sum = dist(z, n, cand, w);
+  double wd = 0.0;
+  size_t di = cand.size();
+  for (size_t i = 0; i < cand.size(); ++i)
+    if (cand[i].id == draft) {
+      wd = w[i];
+      di = i;
+      break;
+    }
+  // accept the draft with probability p(draft) (a point-mass proposal: min(1, p / q) with q = 1)
+  const double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0) * sum;
+  if (di < cand.size() && u < wd) {
+    if (accepted) *accepted = true;
+    return draft;
+  }
+  if (accepted) *accepted = false;
+  // rejected: draw from p with the draft removed (the residual max(0, p - q) renormalised)
+  const double rest = sum - wd;
+  const double u2 = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0) * rest;
+  double cum = 0.0;
+  size_t last = cand.size();
+  for (size_t i = 0; i < cand.size(); ++i) {
+    if (i == di) continue;
+    last = i;
+    cum += w[i];
+    if (cum > u2) return cand[i].id;
+  }
+  return last < cand.size() ? cand[last].id : draft;   // only the draft survived the cuts: it is the only possible token
+}
+
+double Sampler::dist(float* z, int n, std::vector<Cand>& cand, std::vector<double>& w) {
   // 1. penalties
   const bool pen = p_.repetition_penalty != 1.0f || p_.frequency_penalty != 0.0f || p_.presence_penalty != 0.0f;
   if (pen) {
@@ -32,12 +84,8 @@ int32_t Sampler::sample(float* z, int n) {
       z[t] = v;
     }
   }
-  struct Cand {
-    float logit;
-    int32_t id;
-  };
   auto before = [](const Cand& a, const Cand& b) { return a.logit > b.logit || (a.logit == b.logit && a.id < b.id); };
-  std::vector<Cand> cand;
+  cand.clear();
   bool sorted = false;
   // 2. top-k
   if (p_.top_k > 0 && p_.top_k < n) {
@@ -51,6 +99,12 @@ int32_t Sampler::sample(float* z, int n) {
     for (int i = 0; i < n; ++i) cand[i] = {z[i], i};
     std::sort(cand.begin(), cand.end(), before);
     sorted = true;
+  } else if (p_.min_p > 0.0f) {   // only min_p cuts: keep its survivors straight away (the same set as step 3b, id order)
+    float zmax = z[0];
+    for (int i = 1; i < n; ++i) zmax = std::max(zmax, z[i]);
+    const float thr = zmax + std::log(p_.min_p);
+    for (int i = 0; i < n; ++i)
+      if (z[i] >= thr) cand.push_back({z[i], i});
   } else {
     cand.resize(n);
     for (int i = 0; i < n; ++i) cand[i] = {z[i], i};
@@ -72,21 +126,24 @@ int32_t Sampler::sample(float* z, int n) {
     }
     cand.resize(keep);
   }
+  // 3b. min-p (llama.cpp llama_sampler_min_p_apply on logits)
+  if (p_.min_p > 0.0f) {
+    float zmax = cand[0].logit;
+    for (const Cand& c : cand) zmax = std::max(zmax, c.logit);
+    const float thr = zmax + std::log(p_.min_p);
+    size_t k = 0;
+    for (size_t i = 0; i < cand.size(); ++i)
+      if (cand[i].logit >= thr) cand[k++] = cand[i];
+    cand.resize(k);
+  }
   // 4. temperature softmax over the survivors
   double mx = cand[0].logit;
   if (!sorted)
     for (const Cand& c : cand) mx = std::max<double>(mx, c.logit);
-  std::vector<double> w(cand.size());
+  w.assign(cand.size(), 0.0);
   double sum = 0.0;
   for (size_t i = 0; i < cand.size(); ++i) sum += (w[i] = std::exp((static_cast<double>(cand[i].logit) - mx) / p_.temperature));
-  // 5. draw
-  const double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0) * sum;
-  double cum = 0.0;
-  for (size_t i = 0; i < cand.size(); ++i) {
-    cum += w[i];
-    if (cum > u) return cand[i].id;
-  }
-  return cand.back().id;
+  return sum;
 }
 
 }  // namespace rue::engine

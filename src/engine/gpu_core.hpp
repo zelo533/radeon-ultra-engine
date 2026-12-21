@@ -22,6 +22,7 @@
 
 #include "engine/decode_plan.hpp"
 #include "engine/host_step.hpp"
+#include "engine/kv_cache.hpp"
 #include "engine/loader.hpp"
 #include "engine/plan.hpp"
 #include "engine/state.hpp"
@@ -35,6 +36,10 @@ namespace rue::engine {
 struct GpuCoreOptions {
   std::string model, ngram;
   uint32_t kv_cells = 65536;       // context capacity in tokens (multiple of 4)
+  long host_weights_mib = -1;      // weights that do not fit the card (LoadOptions::host_weights_mib): -1 auto, 0 refuse, N MiB of routed experts in system memory
+  uint64_t rest_bytes = 0;         // what the engine must allocate on the card after the weights (LoadOptions::rest_bytes); 0 = not counted
+  uint64_t optional_bytes = 0;     // what it would also like to allocate (the drafters; LoadOptions::optional_bytes)
+  std::string kv = "auto";         // attention cache format (kv_cache.hpp parse_kv_format): f16, q8, q8q4, nvfp4 (+ -norot / -rot) or auto (env RUE_KV, else f16). kv_format() has the resolved choice
   unsigned threads = 8;            // upload threads
   bool prefault_ngram = true;      // MADV_POPULATE_READ the n-gram table after the load
   bool verbose = true;
@@ -48,6 +53,7 @@ struct GpuCoreOptions {
   bool prefill_taps = false;       // the batched prompt read keeps the DFlash2 tap arrays (GpuPrefill::tap_address; 160 MiB at 4,096-token chunks); env RUE_PREFILL_TAPS=1 also turns it on
   bool prefill_mtp = false;        // the batched prompt read writes the draft block's own cache (stages appended to every chunk); env RUE_PREFILL_MTP=off turns it off
   bool features = false;           // every step also copies its final residual (before the head mixer) into a feature slot (set_feature_slot); +1 stage per step
+  uint64_t prefill_reserve_after = 0, prefill_reserve_dflash2 = 0;   // bytes the engine will allocate after the prompt-read workspace (the drafters, the checkpoint), of them the DFlash2 drafter: the chunk of a context above 65,536 cells follows (PrefillOptions::auto_chunk)
 };
 
 // Greedy: the fused two-stage head, K = 1: the argmax of the exact logits, or of the perturbed logits z / T + g(seed, pos, id) when HeadSampling::noise is set
@@ -100,6 +106,7 @@ struct KStats {
 struct GpuLoadReport {
   double load_s = 0, head_s = 0, state_s = 0, prefault_s = 0, plans_s = 0, calibrate_s = 0, total_s = 0;
   uint64_t weights_bytes = 0, head_bytes = 0, state_bytes = 0, workspace_bytes = 0;
+  uint64_t host_weights_bytes = 0;   // routed experts kept in system memory (LoadOptions::host_weights_mib), 0 = all weights on the card
   bool head_two_stage = false;   // the head's bound table matches this model file (head_fingerprint.hpp); false: the exact full head is used
   std::string device;
 };
@@ -136,6 +143,12 @@ class GpuCore {
   HostStep& host() { return *host_; }
   StepBuffer& step_buffer() { return *sb_; }
   uint32_t capacity() const { return opts_.kv_cells; }
+  // Throws rue::Error when `bytes` more device memory would leave less than the reserve (RUE_VRAM_RESERVE_MIB) free: what the drafters call before they allocate (a card that is full spills into host
+  // memory without a word, and everything slows down). Only for contexts above 65,536 cells (below, nothing is checked, as in v1.2.0).
+  void require_device_memory(uint64_t bytes, const char* what) const;
+  // The reserve of the optional parts (a drafter, a larger prompt-read chunk): at most 256 MiB of the 512 MiB (RUE_VRAM_RESERVE_MIB) that the mandatory buffers (weights, sequence state) leave free
+  static uint64_t optional_reserve();
+  const KvFmt& kv_format() const { return kv_fmt_; }   // the attention cache format (resolved from GpuCoreOptions::kv)
   vk::PipelineCache& pipelines() { return *pipes_; }
   const HeadArrays& head() const { return head_store_.arrays; }
   StepSubmitter& submitter() { return *sub_; }
@@ -263,6 +276,7 @@ class GpuCore {
   void calibrate(DecodeExec& e);
 
   GpuCoreOptions opts_;
+  KvFmt kv_fmt_;
   GpuLoadReport report_;
   std::unique_ptr<vk::Context> ctx_;
   std::unique_ptr<gguf::File> weights_, ngram_;
@@ -291,6 +305,7 @@ class GpuCore {
   std::map<int, std::unique_ptr<DecodeExec>> parity_execs_;
   DecodeExec* last_logits_exec_ = nullptr;
   bool in_ctor_ = false;
+  bool host_weights_ = false;   // some weights live in system memory: the optional parts check the room before they allocate, at every context
   bool force_sparse_ = false;
   bool use_sparse(uint32_t pos) const { return force_sparse_ || pos >= 2051; }   // MODEL.md 4.7: at most 2,051 cells every block is selected, dense attention is identical
   // the step in flight

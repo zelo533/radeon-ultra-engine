@@ -16,6 +16,14 @@
 //                    (the trunk of this reference, or the h rows of an oracle run when --h-file is given)
 //
 // The model files come from --model / --ngram or $RUE_MODEL / $RUE_NGRAM.
+//
+// Mistral 5 Nano (a model file of architecture nemochonk; no n-gram file): run, logits, generate and draft go to the
+// nemochonk reference (nc_ref.hpp) with the same options plus
+//                    [--attn-threads N]   the oracle's thread count (split-KV chunks of the attention, default 16)
+//                    [--n-ctx N]          the oracle's context (default 4096)
+//                    [--feed ORACLE_DIR]  replaces the streams after every block (LN.l_out) by the oracle's
+//   draft (nemochonk) reports how often the MTP head's guess equals the trunk's next argmax.
+//   compare converts an oracle_acts dump of the nemochonk graph to tap names first (nc_dump.hpp; written to OUR_DIR/oracle_taps).
 #include <sys/resource.h>
 
 #include <algorithm>
@@ -31,7 +39,11 @@
 
 #include "common/common.hpp"
 #include "ref/dump.hpp"
+#include "gguf/gguf.hpp"
+#include "gguf/model_kind.hpp"
 #include "ref/ggml_math.hpp"
+#include "ref/nc_dump.hpp"
+#include "ref/nc_ref.hpp"
 #include "ref/ops.hpp"
 #include "ref/ref.hpp"
 #include "ref/state_io.hpp"
@@ -321,7 +333,14 @@ int cmd_compare(const Args& a) {
   o.all = a.has("all");
   o.ple_layer = std::atoi(a.get("ple-layer", "1").c_str());
   if (a.has("positions")) o.positions = parse_list(a.get("positions"), 1 << 30);
-  compare_dirs(a.pos[0], a.pos[1], o);
+  std::string oracle = a.pos[0];
+  if (nc::is_nc_oracle_dump(oracle)) {
+    const std::string conv = a.pos[1] + "/oracle_taps";
+    const int n = nc::oracle_to_taps(oracle, conv, o.positions);
+    std::fprintf(stderr, "rue-ref: nemochonk oracle dump: %d nodes converted to tap names in %s\n", n, conv.c_str());
+    oracle = conv;
+  }
+  compare_dirs(oracle, a.pos[1], o);
   return 0;
 }
 
@@ -472,6 +491,166 @@ int cmd_draft(const Args& a) {
   return 0;
 }
 
+
+// ---- Mistral 5 Nano (nemochonk) -----------------------------------------------------------------------------------------
+std::string model_path(const Args& a) { return a.get("model", env_str("RUE_MODEL")); }
+
+bool is_nc_model(const Args& a) {
+  const std::string m = model_path(a);
+  if (m.empty()) return false;
+  return gguf::detect_model_kind(gguf::File::open(m)) == ModelKind::NemoChonk;
+}
+
+std::unique_ptr<nc::Reference> load_nc(const Args& a) {
+  nc::Options o;
+  o.mode = parse_mode(a.get("mode", "ggml"));
+  o.threads = static_cast<int>(a.has("threads") ? std::atol(a.get("threads").c_str()) : env_long("RUE_REF_THREADS", 16));
+  o.attn_threads = std::atoi(a.get("attn-threads", "16").c_str());
+  o.n_ctx = std::atoi(a.get("n-ctx", "4096").c_str());
+  const double t0 = now_s();
+  auto r = nc::Reference::load(model_path(a), o);
+  std::fprintf(stderr, "rue-ref: nemochonk loaded in %.1f s (mode %s, %d threads, attention split as for %d threads, n_ctx %d)\n%s\n",
+               now_s() - t0, mode_name(o.mode), o.threads, o.attn_threads, o.n_ctx, r->config().describe().c_str());
+  return r;
+}
+
+// the streams after every block from a (converted) oracle dump
+struct NcFeed : Feed {
+  std::map<std::pair<int, std::string>, std::string> files;
+  std::string dir;
+  int pos = 0;
+  explicit NcFeed(const std::string& oracle_dir, const std::string& work) {
+    dir = oracle_dir;
+    if (nc::is_nc_oracle_dump(oracle_dir)) {
+      dir = work;
+      nc::oracle_to_taps(oracle_dir, dir);
+    }
+    for (const auto& r : read_index(dir))
+      if (r.file != "-") files[{r.pos, r.name}] = r.file;
+  }
+  bool fill(const std::string& tap, float* dst, size_t n) override {
+    auto it = files.find({pos, tap});
+    if (it == files.end()) return false;
+    const auto b = read_file_bytes(dir + "/" + it->second);
+    if (b.size() != n * 4) return false;
+    std::memcpy(dst, b.data(), n * 4);
+    return true;
+  }
+};
+
+std::string nc_meta(const char* cmd, const nc::Reference& r, int n_tokens, double secs, const std::string& tokens) {
+  char b[1024];
+  std::snprintf(b, sizeof b,
+                "{\n \"tool\": \"rue-ref %s\",\n \"model\": \"nemochonk\",\n \"mode\": \"%s\",\n \"threads\": %d,\n \"attn_threads\": %d,\n "
+                "\"n_ctx\": %d,\n \"n_tokens\": %d,\n \"seconds\": %.3f,\n \"tokens_per_second\": %.4f,\n \"rss_anon_kb\": %ld,\n "
+                "\"peak_rss_kb\": %ld,\n \"tokens_file\": \"%s\"\n}",
+                cmd, mode_name(r.options().mode), r.options().threads, r.options().attn_threads, r.options().n_ctx, n_tokens, secs,
+                secs > 0 ? n_tokens / secs : 0.0, rss_anon_kb(), peak_rss_kb(), tokens.c_str());
+  return b;
+}
+
+int nc_cmd_run(const Args& a, bool logits_only) {
+  const auto toks = read_token_file(a.get("tokens"));
+  if (toks.empty() || !a.has("out")) fail("usage: rue-ref %s --tokens FILE --out DIR [...]", logits_only ? "logits" : "run");
+  auto ref = load_nc(a);
+  const int N = static_cast<int>(toks.size()), V = ref->config().n_vocab;
+  const auto dump_pos = logits_only ? std::vector<int>{} : parse_list(a.get("positions", "last"), N);
+  const std::set<int> dumpset(dump_pos.begin(), dump_pos.end());
+  DumpWriter w(a.get("out"));
+  nc::State st = ref->new_state();
+  std::vector<float> logits(V);
+  const std::string filter = a.get("taps");
+  std::unique_ptr<NcFeed> feed;
+  if (a.has("feed")) feed = std::make_unique<NcFeed>(a.get("feed"), a.get("out") + "/feed_taps");
+  const double t_all = now_s();
+  for (int i = 0; i < N; ++i) {
+    const bool dump = dumpset.count(i) > 0;
+    Taps taps(filter);
+    const double t0 = now_s();
+    if (feed) feed->pos = i;
+    ref->step(st, toks[i], logits.data(), dump ? &taps : nullptr, nullptr, feed.get());
+    const double dt = now_s() - t0;
+    TopKRow row = top_k_row(logits.data(), V, 64);
+    row.pos = i;
+    row.token = toks[i];
+    w.top64(row);
+    if (dump) w.write_logits(i, logits.data(), V);
+    w.position(i, toks[i], dump ? &taps : nullptr, row.argmax, dt);
+    if (i % 16 == 0 || i == N - 1)
+      std::fprintf(stderr, "rue-ref: pos %d/%d  %.2f s/token  (%.2f tok/s overall)  anon RSS %.2f GB\n", i + 1, N, dt, (i + 1) / (now_s() - t_all),
+                   rss_anon_kb() / 1048576.0);
+  }
+  const double secs = now_s() - t_all;
+  w.write_meta(nc_meta(logits_only ? "logits" : "run", *ref, N, secs, a.get("tokens")));
+  std::fprintf(stderr, "rue-ref: %d tokens in %.1f s = %.3f tok/s, peak RSS %.2f GB (anonymous now %.2f GB)\n", N, secs, N / secs,
+               peak_rss_kb() / 1048576.0, rss_anon_kb() / 1048576.0);
+  return 0;
+}
+
+int nc_cmd_generate(const Args& a) {
+  const auto toks = read_token_file(a.get("tokens"));
+  if (toks.empty()) fail("usage: rue-ref generate --tokens FILE -n N [...]");
+  const int n_gen = std::atoi(a.get("n", "64").c_str());
+  auto ref = load_nc(a);
+  const int V = ref->config().n_vocab;
+  nc::State st = ref->new_state();
+  std::vector<float> logits(V);
+  for (size_t i = 0; i + 1 < toks.size(); ++i) ref->step(st, toks[i], nullptr);
+  int cur = toks.back();
+  std::vector<int32_t> gen;
+  const double t1 = now_s();
+  for (int i = 0; i < n_gen; ++i) {
+    ref->step(st, cur, logits.data());
+    cur = top_k_row(logits.data(), V, 1).argmax;
+    gen.push_back(cur);
+  }
+  std::printf("generated:");
+  for (auto g : gen) std::printf(" %d", g);
+  std::printf("\n");
+  std::fprintf(stderr, "rue-ref: %d generated in %.1f s\n", n_gen, now_s() - t1);
+  if (a.has("ref")) {
+    const auto ref_gen = json_int_array(a.get("ref"), "generated_ids");
+    size_t m = 0;
+    while (m < gen.size() && m < ref_gen.size() && gen[m] == ref_gen[m]) ++m;
+    std::printf("match with %s: %zu of %zu tokens identical\n", a.get("ref").c_str(), m, std::min(gen.size(), ref_gen.size()));
+  }
+  return 0;
+}
+
+// MTP self-check: the draft head at row i reads token i+1 and the trunk's result_norm of position i; its argmax is compared
+// with the trunk's argmax at position i+1 (both predict token i+2).
+int nc_cmd_draft(const Args& a) {
+  const auto toks = read_token_file(a.get("tokens"));
+  if (toks.size() < 3) fail("usage: rue-ref draft --tokens FILE [--out DIR] [...] (at least 3 tokens)");
+  auto ref = load_nc(a);
+  const int V = ref->config().n_vocab, E = ref->config().n_embd, N = static_cast<int>(toks.size());
+  nc::State st = ref->new_state();
+  nc::MtpState mt = ref->new_mtp_state();
+  std::vector<float> logits(V), dl(V), h(E), hd(E);
+  std::vector<int> trunk_arg(N), draft_arg(N, -1);
+  std::unique_ptr<DumpWriter> w;
+  if (a.has("out")) w = std::make_unique<DumpWriter>(a.get("out"));
+  for (int i = 0; i < N; ++i) {
+    ref->step(st, toks[i], logits.data(), nullptr, h.data());
+    trunk_arg[i] = top_k_row(logits.data(), V, 1).argmax;
+    if (i + 1 < N) {
+      ref->draft_step(mt, toks[i + 1], h.data(), dl.data(), hd.data());
+      TopKRow row = top_k_row(dl.data(), V, 64);
+      row.pos = i + 1;
+      row.token = toks[i + 1];
+      draft_arg[i + 1] = row.argmax;
+      if (w) w->top64(row);
+    }
+  }
+  int agree = 0, n = 0;
+  for (int i = 1; i < N; ++i) {
+    ++n;
+    if (draft_arg[i] == trunk_arg[i]) ++agree;
+  }
+  std::printf("MTP draft vs trunk argmax (both predict the token after the next): %d of %d agree (%.1f %%)\n", agree, n, 100.0 * agree / n);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -484,6 +663,13 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     const std::set<std::string> flags = {"all", "help"};
     Args a = parse_args(argc, argv, 2, flags);
+    const bool loads_model = cmd == "run" || cmd == "logits" || cmd == "generate" || cmd == "draft";
+    if (loads_model && is_nc_model(a)) {
+      if (cmd == "run") return nc_cmd_run(a, false);
+      if (cmd == "logits") return nc_cmd_run(a, true);
+      if (cmd == "generate") return nc_cmd_generate(a);
+      return nc_cmd_draft(a);
+    }
     if (cmd == "run") return cmd_run(a, false);
     if (cmd == "logits") return cmd_run(a, true);
     if (cmd == "compare") return cmd_compare(a);

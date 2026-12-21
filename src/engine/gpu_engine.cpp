@@ -31,6 +31,7 @@
 #include "common/common.hpp"
 #include "engine/anatomy.hpp"
 #include "engine/api.hpp"
+#include "engine/api_impl.hpp"
 #include "engine/copy_drafter.hpp"
 #include "engine/dflash2_drafter.hpp"
 #include "engine/gpu_core.hpp"
@@ -179,14 +180,21 @@ class GpuEngine final : public Engine {
       MtpDrafterOptions mo;
       mo.gate = !env_flag("RUE_DRAFT_NO_GATE");
       mo.noise = env_flag("RUE_DRAFT_NOISE", true);   // keyed noise on the MTP candidates: active only with temperature > 0, the proposals follow the target draw (thinking text +7-9 % tokens per round, code +0-4 %); RUE_DRAFT_NOISE=0 turns it off
-      mtp_ = std::make_unique<MtpDrafter>(core_, mo);
-      mtp_->warm();
-      if (core_.prefill_enabled() && core_.prefill().options().mtp) core_.prefill().attach_mtp(&mtp_->model_ref(), &mtp_->state_ref(), mtp_->h_keep_address());   // batched read writes the block's cache
+      try {
+        mtp_ = std::make_unique<MtpDrafter>(core_, mo);
+        mtp_->warm();
+      } catch (const Error& e) {
+        if (mode == "mtp") throw;   // "auto" and "all" go on without the MTP drafter when the card has no room for it
+        mtp_.reset();
+        std::fprintf(stderr, "gpu: --draft %s without the MTP drafter: %s\n", mode.c_str(), e.what());
+      }
+      if (mtp_ && core_.prefill_enabled() && core_.prefill().options().mtp) core_.prefill().attach_mtp(&mtp_->model_ref(), &mtp_->state_ref(), mtp_->h_keep_address());   // batched read writes the block's cache
     }
     if (mode == "dflash2" || mode == "auto" || mode == "all") {   // the DFlash2 block drafter: needed by "dflash2"; "auto" and "all" use it when the drafter file is there and fits the card
       Dflash2DrafterOptions d2o;
       d2o.file = o.drafter;
       try {
+        if (core_.prefill_enabled() && core_.prefill().dflash2_dropped()) throw Error("the prompt-read workspace was laid out without its tap arrays: the context leaves no room for it beside the other buffers");
         if (d2o.file.empty() && dflash2_default_file().empty()) throw Error("no drafter file (--drafter, RUE_DRAFTER, or Qwen4-35B-A3B-DFlash2-Q8_0.gguf in RUE_DRAFTER_DIR)");
         d2_ = std::make_unique<Dflash2Drafter>(core_, d2o);
         d2_->warm();
@@ -219,6 +227,34 @@ class GpuEngine final : public Engine {
     c.model = o.model;
     c.ngram = o.ngram;
     c.kv_cells = static_cast<uint32_t>(std::max(64, o.context));
+    if (c.kv_cells > 65536) {   // what the engine allocates after the prompt-read workspace: the chunk of that workspace follows (PrefillOptions::auto_chunk)
+      const std::string m = draft_mode(o);
+      const KvFmt kf = parse_kv_format(o.kv);
+      const bool mtp = m == "mtp" || m == "auto" || m == "all";
+      const bool d2 = (m == "dflash2" || m == "auto" || m == "all") && (!o.drafter.empty() || !dflash2_default_file().empty());
+      const uint64_t cells = c.kv_cells;
+      uint64_t after = 110ull << 20;   // the checkpoint of the session (a copy of the small state)
+      if (mtp || d2) after += 220ull << 20;   // the window verifier's plans
+      if (mtp) after += (950ull << 20) + kv_layer_bytes(kf.k, cells) + kv_layer_bytes(kf.v, cells) + cells / 4 * 256 + (4ull << 20);   // measured: block, shortlist, plans and state of 131,072 cells 1,200 MiB
+      c.prefill_reserve_dflash2 = d2 ? (650ull << 20) : 0;
+      c.prefill_reserve_after = after + c.prefill_reserve_dflash2;
+    }
+    c.kv = o.kv;
+    // weights that do not fit the card (LoadOptions::host_weights_mib): --offload auto | off | MiB
+    c.host_weights_mib = o.offload == "off" ? 0 : (o.offload.empty() || o.offload == "auto") ? -1 : std::strtol(o.offload.c_str(), nullptr, 10);
+    {   // what the engine allocates on the card beside the weights, from the measured card use of the tested card (a plain server at 65,536 cells: 17.2 GiB with 14.35 GiB of weights, at 131,072
+        // cells 18.5 GiB; research/q4ctx/RESULT.md section 2): the head, the step and prompt-read workspaces (1.7 GiB) and the sequence state of the context (20.2 KiB per cell, f16 upper bound). The
+        // drafters asked for count only when the weights have to move anyway (LoadOptions::optional_bytes).
+      const std::string m = draft_mode(o);
+      const bool mtp = m == "mtp" || m == "auto" || m == "all";
+      const bool d2 = (m == "dflash2" || m == "auto" || m == "all") && (!o.drafter.empty() || !dflash2_default_file().empty());
+      c.rest_bytes = (1700ull << 20) + (103ull << 20) + static_cast<uint64_t>(c.kv_cells) * 20700ull;
+      uint64_t optional = 0;
+      if (mtp || d2) optional += 220ull << 20;
+      if (mtp) optional += 1000ull << 20;
+      if (d2) optional += 650ull << 20;
+      c.optional_bytes = optional;
+    }
     if (o.threads > 0) c.threads = static_cast<unsigned>(o.threads);
     return c;
   }
@@ -569,7 +605,7 @@ GenerateResult GpuSession::generate(const SamplingParams& sampling, int max_toke
 
 }  // namespace
 
-std::unique_ptr<Engine> make_gpu_engine(const EngineOptions& options) { return std::make_unique<GpuEngine>(options); }
+std::unique_ptr<Engine> make_qwen4_gpu_engine(const EngineOptions& options) { return std::make_unique<GpuEngine>(options); }
 
 // Tool access to the round loop of a GPU engine (statistics, test hooks); null / false for an engine that does not draft.
 RoundLoop* gpu_engine_rounds(Engine& e) {

@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "rue_bda.glsl"
+
+// nc_argmax: the greedy token of the Mistral 5 Nano head: the index of the largest of n float logits, the LOWEST index among equal maxima
+// (llama.cpp's greedy sampler keeps the first maximum). NaN logits are never picked (they compare false). One workgroup; every thread
+// scans a strided slice, then a wave and a workgroup reduction on (value, index) pairs. Result: out[0] = index, out[1] = the logit's bits.
+layout(local_size_x = 1024) in;
+
+layout(push_constant, std430) uniform PC {
+    RoF32 logits;
+    RwU32 out_;
+    uint n;
+    uint pad;
+} pc;
+
+shared float sv[32];
+shared uint si[32];
+
+// (v, i) better than (bv, bi): larger value, or the same value and a lower index
+bool better(float v, uint i, float bv, uint bi) { return v > bv || (v == bv && i < bi); }
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    float bv = uintBitsToFloat(0xff800000u);   // -inf
+    uint bi = 0xFFFFFFFFu;
+    for (uint i = t; i < pc.n; i += 1024u) {
+        const float v = pc.logits.v[i];
+        if (better(v, i, bv, bi)) { bv = v; bi = i; }
+    }
+    for (uint o = 16u; o > 0u; o >>= 1) {
+        const float v2 = subgroupShuffleXor(bv, o);
+        const uint i2 = subgroupShuffleXor(bi, o);
+        if (better(v2, i2, bv, bi)) { bv = v2; bi = i2; }
+    }
+    const uint wave = t >> 5;
+    if ((t & 31u) == 0u) { sv[wave] = bv; si[wave] = bi; }
+    barrier();
+    if (wave == 0u) {
+        bv = sv[t];
+        bi = si[t];
+        for (uint o = 16u; o > 0u; o >>= 1) {
+            const float v2 = subgroupShuffleXor(bv, o);
+            const uint i2 = subgroupShuffleXor(bi, o);
+            if (better(v2, i2, bv, bi)) { bv = v2; bi = i2; }
+        }
+        if (t == 0u) {
+            pc.out_.v[0] = bi;
+            pc.out_.v[1] = floatBitsToUint(bv);
+        }
+    }
+}

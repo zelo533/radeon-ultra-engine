@@ -1,0 +1,204 @@
+1
+device 0: AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO) vendor 0x1002 id 0x13c0 type 1 api 1.4.363
+    heap 0: 10.743 GiB
+    heap 1: 21.487 GiB DEVICE_LOCAL
+    type  0 heap 1: DEVICE_LOCAL 
+    type  1 heap 1: DEVICE_LOCAL 
+    type  2 heap 0: HOST_VISIBLE COHERENT 
+    type  3 heap 1: DEVICE_LOCAL HOST_VISIBLE COHERENT 
+    type  4 heap 1: DEVICE_LOCAL HOST_VISIBLE COHERENT 
+    type  5 heap 0: HOST_VISIBLE COHERENT CACHED 
+    type  6 heap 0: HOST_VISIBLE COHERENT CACHED 
+    type  7 heap 1: DEVICE_LOCAL DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD 
+    type  8 heap 0: HOST_VISIBLE COHERENT DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD 
+    type  9 heap 1: DEVICE_LOCAL HOST_VISIBLE COHERENT DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD 
+    type 10 heap 0: HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD 
+device 1: AMD Radeon RX 7900 XT (RADV NAVI31) vendor 0x1002 id 0x744c type 2 api 1.4.363
+    heap 0: 30.230 GiB
+    heap 1: 19.984 GiB DEVICE_LOCAL
+    type  0 heap 1: DEVICE_LOCAL 
+    type  1 heap 1: DEVICE_LOCAL 
+    type  2 heap 0: HOST_VISIBLE COHERENT 
+    type  3 heap 1: DEVICE_LOCAL HOST_VISIBLE COHERENT 
+    type  4 heap 1: DEVICE_LOCAL HOST_VISIBLE COHERENT 
+    type  5 heap 0: HOST_VISIBLE COHERENT CACHED 
+    type  6 heap 0: HOST_VISIBLE COHERENT CACHED 
+    type  7 heap 1: DEVICE_LOCAL DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD 
+    type  8 heap 0: HOST_VISIBLE COHERENT DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD 
+    type  9 heap 1: DEVICE_LOCAL HOST_VISIBLE COHERENT DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD 
+    type 10 heap 0: HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD 
+device 2: llvmpipe (LLVM 23.1.5, 256 bits) vendor 0x10005 id 0x0 type 4 api 1.4.354
+    heap 0: 60.460 GiB DEVICE_LOCAL
+    type  0 heap 0: DEVICE_LOCAL HOST_VISIBLE COHERENT CACHED 
+ 15:15:54 up 3 days,  1:44,  0 users,  load average: 14.63, 6.30, 7.32
+=== 1 bar: --after bar
+# mail: label bar | data sh serial sh after bar | mail type 5 (HOST_VISIBLE COHERENT CACHED ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 1000 (+5 warm)
+mail bar: seen 28000/28000 (100.000 %) | within 20/50/100 us of router end: 100.000 / 100.000 / 100.000 % | latency min 2.64 p50 2.84 p90 7.49 p99 9.97 max 15.39 us (negative 0)
+  data check: invalid at first read 705, still invalid at deadline 0; 4 KB read p50 0.19 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.48 p99 9.72 us | mail seen p50 12.34 p90 16.95 p99 19.46 max 24.79 us, within 50 us 100.000 %
+  card idle per wait: p50 8.68 p90 13.24 p99 14.36 mean 8.95 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 0 waits) p50 0.00 p99 0.00 us
+  per submit (GPU span, median): with waits 3036.2 us, same chain without waits 2846.6 us, cost 189.6 us (6.77 us per layer) | submit->fence (host): 3060.2 / 2866.9 us | calibration deviation p50 2.33 us
+RESULT	bar	sh	sh	bar	cached	gfx	50	0	1.0000	1.0000	2.84	9.97	8.68	14.36	8.95	3036.2	2846.6	3060.2	2866.9	705	0	0
+exit 0
+=== 2 du-bar: --after bar --mt ducached
+# mail: label du-bar | data sh serial sh after bar | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 400 (+5 warm)
+mail du-bar: seen 11200/11200 (100.000 %) | within 20/50/100 us of router end: 99.991 / 99.991 / 100.000 % | latency min 2.75 p50 2.96 p90 7.53 p99 10.00 max 86.57 us (negative 0)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.18 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.52 p99 9.76 us | mail seen p50 12.51 p90 17.04 p99 19.52 max 96.17 us, within 50 us 99.991 %
+  card idle per wait: p50 8.92 p90 13.00 p99 14.36 mean 9.00 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 1 waits) p50 -0.04 p99 -0.04 us
+  per submit (GPU span, median): with waits 3103.7 us, same chain without waits 2915.1 us, cost 188.6 us (6.74 us per layer) | submit->fence (host): 3129.1 / 2933.9 us | calibration deviation p50 2.33 us
+RESULT	du-bar	sh	sh	bar	ducached	gfx	50	0	1.0000	0.9999	2.96	10.00	8.92	14.36	9.00	3103.7	2915.1	3129.1	2933.9	0	0	0
+exit 0
+=== 3 d-du: --data direct --after none --mt ducached
+# mail: label d-du | data direct serial sh after none | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 1000 (+5 warm)
+mail d-du: seen 28000/28000 (100.000 %) | within 20/50/100 us of router end: 99.993 / 100.000 / 100.000 % | latency min -3.62 p50 0.97 p90 1.29 p99 1.58 max 40.45 us (negative 37)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.19 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 32.04 p99 33.24 us | mail seen p50 32.94 p90 33.97 p99 34.40 max 73.05 us, within 50 us 99.993 %
+  card idle per wait: p50 7.36 p90 13.20 p99 14.40 mean 8.55 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 2 waits) p50 0.35 p99 0.35 us
+  per submit (GPU span, median): with waits 3239.9 us, same chain without waits 3066.8 us, cost 173.1 us (6.18 us per layer) | submit->fence (host): 3265.1 / 3087.3 us | calibration deviation p50 2.33 us
+RESULT	d-du	direct	sh	none	ducached	gfx	50	0	1.0000	1.0000	0.97	1.58	7.36	14.40	8.55	3239.9	3066.8	3265.1	3087.3	0	0	37
+exit 0
+=== 4 d-du-r64: --data direct --after none --mt ducached --route-kb 64
+# mail: label d-du-r64 | data direct serial sh after none | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 1 tiles (0.07 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 1000 (+5 warm)
+mail d-du-r64: seen 28000/28000 (100.000 %) | within 20/50/100 us of router end: 99.989 / 99.993 / 99.996 % | latency min 0.14 p50 1.38 p90 1.47 p99 1.79 max 104.11 us (negative 0)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.19 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 26.60 p99 28.76 us | mail seen p50 27.71 p90 29.85 p99 30.23 max 132.63 us, within 50 us 99.989 %
+  card idle per wait: p50 8.28 p90 13.12 p99 14.40 mean 8.78 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 3 waits) p50 0.23 p99 0.43 us
+  per submit (GPU span, median): with waits 3101.3 us, same chain without waits 2921.4 us, cost 179.9 us (6.43 us per layer) | submit->fence (host): 3126.1 / 2939.8 us | calibration deviation p50 2.33 us
+RESULT	d-du-r64	direct	sh	none	ducached	gfx	50	0	1.0000	0.9999	1.38	1.79	8.28	14.40	8.78	3101.3	2921.4	3126.1	2939.8	0	0	0
+exit 0
+=== 5 d-du-bar: --data direct --after bar --mt ducached
+# mail: label d-du-bar | data direct serial sh after bar | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 1000 (+5 warm)
+mail d-du-bar: seen 28000/28000 (100.000 %) | within 20/50/100 us of router end: 99.993 / 99.993 / 100.000 % | latency min 0.05 p50 1.39 p90 6.98 p99 8.77 max 77.67 us (negative 0)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.19 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.76 p99 10.24 us | mail seen p50 11.37 p90 16.70 p99 18.68 max 87.71 us, within 50 us 99.993 %
+  card idle per wait: p50 7.88 p90 13.40 p99 14.40 mean 8.72 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 2 waits) p50 0.69 p99 0.69 us
+  per submit (GPU span, median): with waits 3283.6 us, same chain without waits 3103.3 us, cost 180.3 us (6.44 us per layer) | submit->fence (host): 3309.3 / 3124.8 us | calibration deviation p50 2.33 us
+RESULT	d-du-bar	direct	sh	bar	ducached	gfx	50	0	1.0000	0.9999	1.39	8.77	7.88	14.40	8.72	3283.6	3103.3	3309.3	3124.8	0	0	0
+exit 0
+=== 6 d-du-r64-bar: --data direct --after bar --mt ducached --route-kb 64
+# mail: label d-du-r64-bar | data direct serial sh after bar | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 1 tiles (0.07 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 1000 (+5 warm)
+mail d-du-r64-bar: seen 28000/28000 (100.000 %) | within 20/50/100 us of router end: 99.996 / 99.996 / 100.000 % | latency min 1.31 p50 1.39 p90 8.70 p99 9.18 max 91.64 us (negative 0)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.18 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 5.04 p99 5.24 us | mail seen p50 6.47 p90 13.63 p99 14.13 max 96.56 us, within 50 us 99.996 %
+  card idle per wait: p50 8.36 p90 13.04 p99 14.36 mean 8.74 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 1 waits) p50 0.05 p99 0.05 us
+  per submit (GPU span, median): with waits 3143.6 us, same chain without waits 2961.8 us, cost 181.8 us (6.49 us per layer) | submit->fence (host): 3169.1 / 2980.7 us | calibration deviation p50 2.33 us
+RESULT	d-du-r64-bar	direct	sh	bar	ducached	gfx	50	0	1.0000	1.0000	1.39	9.18	8.36	14.36	8.74	3143.6	2961.8	3169.1	2980.7	0	0	0
+exit 0
+=== 7 d-ca-bar: --data direct --after bar
+# mail: label d-ca-bar | data direct serial sh after bar | mail type 5 (HOST_VISIBLE COHERENT CACHED ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 400 (+5 warm)
+mail d-ca-bar: seen 11200/11200 (100.000 %) | within 20/50/100 us of router end: 100.000 / 100.000 / 100.000 % | latency min 1.72 p50 1.84 p90 7.39 p99 9.95 max 15.30 us (negative 0)
+  data check: invalid at first read 869, still invalid at deadline 0; 4 KB read p50 0.21 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.60 p99 9.84 us | mail seen p50 11.50 p90 16.99 p99 19.53 max 24.94 us, within 50 us 100.000 %
+  card idle per wait: p50 7.96 p90 13.40 p99 14.40 mean 8.73 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 1 waits) p50 0.31 p99 0.31 us
+  per submit (GPU span, median): with waits 3289.4 us, same chain without waits 3108.0 us, cost 181.4 us (6.48 us per layer) | submit->fence (host): 3314.6 / 3128.5 us | calibration deviation p50 2.33 us
+RESULT	d-ca-bar	direct	sh	bar	cached	gfx	50	0	1.0000	1.0000	1.84	9.95	7.96	14.40	8.73	3289.4	3108.0	3314.6	3128.5	869	0	0
+exit 0
+=== 8 patb-du: --data patb --after none --mt ducached
+# mail: label patb-du | data patb serial sh after none | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 400 (+5 warm)
+mail patb-du: seen 11200/11200 (100.000 %) | within 20/50/100 us of router end: 87.786 / 100.000 / 100.000 % | latency min 9.28 p50 17.79 p90 20.95 p99 23.06 max 24.00 us (negative 0)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.19 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.52 p99 9.76 us | mail seen p50 27.16 p90 30.52 p99 32.66 max 33.64 us, within 50 us 100.000 %
+  card idle per wait: p50 8.76 p90 13.08 p99 14.36 mean 8.95 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 2 waits) p50 0.30 p99 0.30 us
+  per submit (GPU span, median): with waits 3094.4 us, same chain without waits 2908.3 us, cost 186.1 us (6.65 us per layer) | submit->fence (host): 3119.6 / 2927.0 us | calibration deviation p50 2.33 us
+RESULT	patb-du	patb	sh	none	ducached	gfx	50	0	1.0000	1.0000	17.79	23.06	8.76	14.36	8.95	3094.4	2908.3	3119.6	2927.0	0	0	0
+exit 0
+=== 9 none: --after none
+# mail: label none | data sh serial sh after none | mail type 5 (HOST_VISIBLE COHERENT CACHED ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 400 (+5 warm)
+mail none: seen 11200/11200 (100.000 %) | within 20/50/100 us of router end: 1.893 / 99.991 / 99.991 % | latency min 17.74 p50 25.28 p90 25.62 p99 25.89 max 170.96 us (negative 0)
+  data check: invalid at first read 2951, still invalid at deadline 0; 4 KB read p50 0.20 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.56 p99 9.76 us | mail seen p50 34.79 p90 35.19 p99 35.42 max 180.40 us, within 50 us 99.991 %
+  card idle per wait: p50 8.28 p90 12.88 p99 14.44 mean 8.71 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 2 waits) p50 0.11 p99 0.11 us
+  per submit (GPU span, median): with waits 3143.0 us, same chain without waits 2966.2 us, cost 176.7 us (6.31 us per layer) | submit->fence (host): 3168.6 / 2987.4 us | calibration deviation p50 2.33 us
+RESULT	none	sh	sh	none	cached	gfx	50	0	1.0000	0.9999	25.28	25.89	8.28	14.44	8.71	3143.0	2966.2	3168.6	2987.4	2951	0	0
+exit 0
+=== 10 bar-h100: --after bar --hold 100
+# mail: label bar-h100 | data sh serial sh after bar | mail type 5 (HOST_VISIBLE COHERENT CACHED ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 100 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 400 (+5 warm)
+mail bar-h100: seen 11200/11200 (100.000 %) | within 20/50/100 us of router end: 100.000 / 100.000 / 100.000 % | latency min 2.65 p50 2.87 p90 7.93 p99 10.18 max 11.21 us (negative 0)
+  data check: invalid at first read 153, still invalid at deadline 0; 4 KB read p50 0.20 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.56 p99 9.76 us | mail seen p50 12.44 p90 17.47 p99 19.72 max 20.77 us, within 50 us 100.000 %
+  card idle per wait: p50 12.76 p90 17.84 p99 20.96 mean 13.82 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 11200 waits) p50 0.19 p99 2.14 us
+  per submit (GPU span, median): with waits 3191.7 us, same chain without waits 2873.0 us, cost 318.7 us (11.38 us per layer) | submit->fence (host): 3216.4 / 2891.6 us | calibration deviation p50 2.33 us
+RESULT	bar-h100	sh	sh	bar	cached	gfx	100	0	1.0000	1.0000	2.87	10.18	12.76	20.96	13.82	3191.7	2873.0	3216.4	2891.6	153	0	0
+exit 0
+=== 11 d-du-bar-h100: --data direct --after bar --mt ducached --hold 100
+# mail: label d-du-bar-h100 | data direct serial sh after bar | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 100 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 400 (+5 warm)
+mail d-du-bar-h100: seen 11200/11200 (100.000 %) | within 20/50/100 us of router end: 100.000 / 100.000 / 100.000 % | latency min 0.08 p50 1.39 p90 7.08 p99 8.78 max 10.04 us (negative 0)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.18 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.80 p99 10.28 us | mail seen p50 11.38 p90 16.90 p99 18.67 max 19.88 us, within 50 us 100.000 %
+  card idle per wait: p50 8.76 p90 13.68 p99 19.48 mean 9.19 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 11196 waits) p50 3.62 p99 11.79 us
+  per submit (GPU span, median): with waits 3290.1 us, same chain without waits 3106.6 us, cost 183.4 us (6.55 us per layer) | submit->fence (host): 3315.5 / 3127.8 us | calibration deviation p50 2.33 us
+RESULT	d-du-bar-h100	direct	sh	bar	ducached	gfx	100	0	1.0000	1.0000	1.39	8.78	8.76	19.48	9.19	3290.1	3106.6	3315.5	3127.8	0	0	0
+exit 0
+=== 12 d-du-h100: --data direct --after none --mt ducached --hold 100
+# mail: label d-du-h100 | data direct serial sh after none | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 100 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 400 (+5 warm)
+mail d-du-h100: seen 11200/11200 (100.000 %) | within 20/50/100 us of router end: 100.000 / 100.000 / 100.000 % | latency min -4.54 p50 0.99 p90 1.31 p99 1.57 max 3.69 us (negative 47)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.19 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 32.08 p99 33.32 us | mail seen p50 33.01 p90 34.08 p99 34.55 max 37.35 us, within 50 us 100.000 %
+  card idle per wait: p50 26.40 p90 27.64 p99 37.92 mean 24.95 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 11200 waits) p50 0.14 p99 0.78 us
+  per submit (GPU span, median): with waits 3687.6 us, same chain without waits 3071.3 us, cost 616.3 us (22.01 us per layer) | submit->fence (host): 3713.5 / 3090.0 us | calibration deviation p50 2.33 us
+RESULT	d-du-h100	direct	sh	none	ducached	gfx	100	0	1.0000	1.0000	0.99	1.57	26.40	37.92	24.95	3687.6	3071.3	3713.5	3090.0	0	0	47
+exit 0
+=== 13 d-du-r64-h100: --data direct --after none --mt ducached --route-kb 64 --hold 100
+# mail: label d-du-r64-h100 | data direct serial sh after none | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 1 tiles (0.07 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 100 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 400 (+5 warm)
+mail d-du-r64-h100: seen 11200/11200 (100.000 %) | within 20/50/100 us of router end: 99.991 / 99.991 / 100.000 % | latency min -0.07 p50 1.38 p90 1.48 p99 1.80 max 88.75 us (negative 1)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.19 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 26.56 p99 29.00 us | mail seen p50 27.79 p90 30.03 p99 30.46 max 116.79 us, within 50 us 99.991 %
+  card idle per wait: p50 26.08 p90 27.80 p99 37.28 mean 25.62 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 11200 waits) p50 0.13 p99 0.76 us
+  per submit (GPU span, median): with waits 3581.4 us, same chain without waits 2943.1 us, cost 638.3 us (22.80 us per layer) | submit->fence (host): 3605.1 / 2964.3 us | calibration deviation p50 2.33 us
+RESULT	d-du-r64-h100	direct	sh	none	ducached	gfx	100	0	1.0000	0.9999	1.38	1.80	26.08	37.28	25.62	3581.4	2943.1	3605.1	2964.3	0	0	1
+exit 0
+=== 14 bar-long: --after bar --mix-mb 200
+# mail: label bar-long | data sh serial sh after bar | mail type 5 (HOST_VISIBLE COHERENT CACHED ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 763 tiles (200.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 400 (+5 warm)
+mail bar-long: seen 11200/11200 (100.000 %) | within 20/50/100 us of router end: 99.991 / 99.991 / 99.991 % | latency min 2.65 p50 2.93 p90 7.48 p99 10.01 max 475.47 us (negative 0)
+  data check: invalid at first read 293, still invalid at deadline 0; 4 KB read p50 0.19 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.48 p99 9.72 us | mail seen p50 12.38 p90 16.96 p99 19.50 max 485.11 us, within 50 us 99.991 %
+  card idle per wait: p50 8.32 p90 13.24 p99 14.36 mean 8.83 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 1 waits) p50 0.31 p99 0.31 us
+  per submit (GPU span, median): with waits 8377.6 us, same chain without waits 8189.6 us, cost 187.9 us (6.71 us per layer) | submit->fence (host): 8402.7 / 8206.5 us | calibration deviation p50 2.33 us
+RESULT	bar-long	sh	sh	bar	cached	gfx	50	0	1.0000	0.9999	2.93	10.01	8.32	14.36	8.83	8377.6	8189.6	8402.7	8206.5	293	0	0
+exit 0
+=== 15 d-du-bar-long: --data direct --after bar --mt ducached --mix-mb 200
+# mail: label d-du-bar-long | data direct serial sh after bar | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 763 tiles (200.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 400 (+5 warm)
+mail d-du-bar-long: seen 11200/11200 (100.000 %) | within 20/50/100 us of router end: 99.973 / 99.991 / 100.000 % | latency min -2.23 p50 1.42 p90 7.05 p99 8.78 max 57.61 us (negative 1)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.17 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.76 p99 10.24 us | mail seen p50 11.38 p90 16.74 p99 18.70 max 67.45 us, within 50 us 99.982 %
+  card idle per wait: p50 8.04 p90 13.12 p99 14.36 mean 8.70 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 0 waits) p50 0.00 p99 0.00 us
+  per submit (GPU span, median): with waits 8817.1 us, same chain without waits 8635.5 us, cost 181.6 us (6.49 us per layer) | submit->fence (host): 8842.7 / 8656.9 us | calibration deviation p50 2.33 us
+RESULT	d-du-bar-long	direct	sh	bar	ducached	gfx	50	0	1.0000	0.9999	1.42	8.78	8.04	14.36	8.70	8817.1	8635.5	8842.7	8656.9	0	0	1
+exit 0
+=== 16 bar-again: --after bar
+# mail: label bar-again | data sh serial sh after bar | mail type 5 (HOST_VISIBLE COHERENT CACHED ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 1000 (+5 warm)
+mail bar-again: seen 28000/28000 (100.000 %) | within 20/50/100 us of router end: 99.993 / 99.996 / 100.000 % | latency min 2.67 p50 2.88 p90 7.28 p99 9.94 max 83.03 us (negative 0)
+  data check: invalid at first read 470, still invalid at deadline 0; 4 KB read p50 0.19 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.52 p99 9.76 us | mail seen p50 12.42 p90 16.79 p99 19.45 max 92.55 us, within 50 us 99.993 %
+  card idle per wait: p50 8.84 p90 13.04 p99 14.40 mean 8.95 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 3 waits) p50 2.90 p99 6.23 us
+  per submit (GPU span, median): with waits 3112.6 us, same chain without waits 2923.8 us, cost 188.8 us (6.74 us per layer) | submit->fence (host): 3139.6 / 2943.7 us | calibration deviation p50 2.33 us
+RESULT	bar-again	sh	sh	bar	cached	gfx	50	0	1.0000	1.0000	2.88	9.94	8.84	14.40	8.95	3112.6	2923.8	3139.6	2943.7	470	0	0
+exit 0
+=== 17 d-du-bar-again: --data direct --after bar --mt ducached
+# mail: label d-du-bar-again | data direct serial sh after bar | mail type 10 (HOST_VISIBLE COHERENT CACHED DEVICE_COHERENT_AMD DEVICE_UNCACHED_AMD ) | answers type 5 (HOST_VISIBLE COHERENT CACHED ) | queue gfx (family 0)
+# layers 28, route 64 tiles (4.19 MB), mixer 4 x 229 tiles (60.0 MB), post 32 tiles, hold 50 us, deadline 2000 us, per-wait timestamps 1, marks every 0 layers, cpu 2, iters 1000 (+5 warm)
+mail d-du-bar-again: seen 28000/28000 (100.000 %) | within 20/50/100 us of router end: 99.989 / 99.989 / 99.993 % | latency min -1.42 p50 1.40 p90 7.00 p99 8.78 max 340.10 us (negative 3)
+  data check: invalid at first read 0, still invalid at deadline 0; 4 KB read p50 0.18 us | card got a wrong answer word 0
+  from the layer's start (card past the previous wait): router end p50 9.88 p99 10.24 us | mail seen p50 11.40 p90 16.74 p99 18.70 max 349.66 us, within 50 us 99.989 %
+  card idle per wait: p50 7.92 p90 13.36 p99 14.36 mean 8.75 us | vkSetEvent -> card past the wait, when the card waited first (calibrated, 4 waits) p50 0.38 p99 0.38 us
+  per submit (GPU span, median): with waits 3294.8 us, same chain without waits 3113.4 us, cost 181.4 us (6.48 us per layer) | submit->fence (host): 3321.0 / 3134.9 us | calibration deviation p50 2.33 us
+RESULT	d-du-bar-again	direct	sh	bar	ducached	gfx	50	0	1.0000	0.9999	1.40	8.78	7.92	14.36	8.75	3294.8	3113.4	3321.0	3134.9	0	0	3
+exit 0
+ 15:17:13 up 3 days,  1:45,  0 users,  load average: 4.58, 5.05, 6.80

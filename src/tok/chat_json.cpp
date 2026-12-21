@@ -11,15 +11,18 @@ using server::ChatRequest;
 ChatRequest chat_request_from_json(const json::Value& body) {
   using server::Role;
   ChatRequest r;
-  auto content_text = [](const json::Value& c) -> std::string {
+  auto content_text = [](const json::Value& c, std::vector<size_t>* breaks) -> std::string {
     if (c.is_null()) return "";
     if (c.is_string()) return c.as_string();
     if (c.is_array()) {
       std::string s;
       for (const json::Value& part : c.as_array()) {
-        if (part.is_string()) s += part.as_string();
-        else if (part.get_string("type") == "text") s += part.get_string("text");
+        std::string t;
+        if (part.is_string()) t = part.as_string();
+        else if (part.get_string("type") == "text") t = part.get_string("text");
         else fail("unsupported content part");
+        if (!s.empty() && !t.empty()) breaks->push_back(s.size());
+        s += t;
       }
       return s;
     }
@@ -33,7 +36,7 @@ ChatRequest chat_request_from_json(const json::Value& body) {
     else if (role == "assistant") msg.role = Role::Assistant;
     else if (role == "tool") msg.role = Role::Tool;
     else fail("unknown role '%s'", role.c_str());
-    if (const json::Value* c = m.find("content")) msg.content = content_text(*c);
+    if (const json::Value* c = m.find("content")) msg.content = content_text(*c, &msg.content_breaks);
     msg.reasoning = m.get_string("reasoning_content");
     msg.tool_call_id = m.get_string("tool_call_id");
     msg.name = m.get_string("name");

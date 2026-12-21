@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "engine/kv_cache.hpp"
 #include "gguf/gguf.hpp"
 #include "vk/memory.hpp"
 
@@ -94,6 +95,7 @@ class MtpModel {
 
 struct MtpStateConfig {
   uint32_t kv_cells = 65536;     // capacity in positions (multiple of 4)
+  KvFmt kv;                      // the draft block's cache format, like the trunk's (kv_cache.hpp)
 };
 
 class MtpState {
@@ -101,11 +103,13 @@ class MtpState {
   MtpState(vk::Context& ctx, const MtpStateConfig& cfg = {});
   ~MtpState();
   uint32_t cells() const { return cells_; }
+  const KvFmt& kv_format() const { return kv_; }
   vk::Allocation kv_k, kv_v, idx_raw, pooled;
   uint64_t device_bytes() const;
   // New sequence: nothing needs clearing (a cell is written before it is read, the ring is indexed by absolute position); the position bookkeeping is the caller's.
  private:
   uint32_t cells_;
+  KvFmt kv_;
   std::unique_ptr<vk::Arena> arena_;
 };
 

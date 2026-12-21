@@ -5,7 +5,8 @@
 //     window of up to 32 rows that is partly rejected never overwrites an entry a later row still needs;
 //   * the small states (GDN matrices, GDN conv ring, n-gram conv ring, raw index-key ring, penalty counts) live in ONE
 //     contiguous device range, so snapshot / restore is a single copy (about 100 MiB);
-//   * the KV cache is f16 for now (K and V per layer, 4-token blocks), `kv_cells` cells (default 65,536).
+//   * the KV cache is f16 (K and V per layer, [cells/4][4][2 heads][256] f16) or, with SeqConfig::kv, a compressed layout of kv_cache.hpp (blocks of 4 cells: int8 values + f16
+//     scales per 32 dims, 2,176 bytes per block); `kv_cells` cells (default 65,536; up to 131,072).
 // Step buffer (host-visible, BAR memory): a ring of slots; a slot holds up to 32 rows (DESIGN-windows 0.1 item 6). Row r
 // of a slot starts at r * kRowStride and has the layout of DESIGN 8.2 (offsets below), so row 0 of slot s is exactly the
 // 8.2 layout at s * slot_bytes. `p[7]` of every kernel points at the slot of the current step.
@@ -17,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/kv_cache.hpp"
 #include "gguf/gguf.hpp"
 #include "vk/memory.hpp"
 
@@ -42,7 +44,7 @@ void verify_dims(const gguf::File& model);
 
 struct SeqConfig {
   uint32_t kv_cells = 65536;     // KV capacity in cells (tokens); multiple of 4
-  bool kv_f16 = true;            // false is reserved for the Q8 layout later
+  KvFmt kv;                      // format of the K and V arrays of the attention cache and whether it is rotated (kv_cache.hpp); the default is f16
   bool taps = true;              // allocate the tap rings (DFlash2 taps, R_final)
   vk::Context::MemClass state_mem = vk::Context::MemClass::DeviceLocal;   // plain VRAM: kernels read and write it
 };
@@ -73,7 +75,7 @@ class SeqState {
   vk::Allocation pooled_keys;                                               // [10][cells/4][128] f16
   vk::Allocation tok_ring;                                                  // u32[64] token history ring (slot = pos mod 64)
   vk::Allocation tap_ring, rfinal_ring;                                     // [33][5][2048] f32, [33][4][2048] f32
-  std::vector<vk::Allocation> kv_k, kv_v;                                   // per attention layer: [cells/4][4][2][256] f16
+  std::vector<vk::Allocation> kv_k, kv_v;                                   // per attention layer: [cells/4][4][2][256] f16, or a compressed layout (cfg.kv; kv_cache.hpp)
   uint64_t device_bytes() const;                                            // everything this sequence holds on the device
 
   // Host-side sequence bookkeeping (what the step needs to derive its control words).

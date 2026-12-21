@@ -2,7 +2,7 @@
 //
 //
 // Decisions (all measured on the RX 7900 XT, see docs/DEV.md and spike/):
-//  * one device, picked by PCI device id 0x744c (RUE_DEVICE overrides: an index, "0x<pci id>", or a name substring);
+//  * one device: the first RDNA3 desktop card (gpu_family.hpp; RUE_DEVICE overrides: an index, "0x<pci id>", or a name substring);
 //  * one graphics+compute queue (the compute-only family is 20 % slower per dependent dispatch);
 //  * no descriptor sets: kernels get 64-bit buffer device addresses in push constants (see vk/pipeline.hpp);
 //  * everything the engine relies on is checked at start-up and a missing item is reported by name.
@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "vk/gpu_family.hpp"
 #include "vk/vk_common.hpp"
 
 namespace rue::vk {
@@ -49,6 +50,9 @@ struct DeviceInfo {
   uint32_t vendor_id = 0, device_id = 0, api_version = 0, driver_version = 0;
   VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
   uint32_t physical_index = 0;            // index in the enumeration order of the instance
+  GpuFamily family = GpuFamily::Unknown;  // RDNA3 chip (gpu_family.hpp); Unknown = not a supported card (the user named it with RUE_DEVICE)
+  uint32_t compute_units = 0;             // VK_AMD_shader_core_properties: engines x arrays x CUs per array (0 = not reported); information only
+  uint64_t vram_limit = 0;                // RUE_VRAM_LIMIT_MIB in bytes (0 = none): emulates a smaller card, see Context::vram_limit_bytes
 
   uint32_t queue_family = 0;
   VkQueueFlags queue_flags = 0;
@@ -75,16 +79,25 @@ struct DeviceInfo {
   uint32_t type_device_mapped = UINT32_MAX;  // DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (BAR memory)
   uint32_t type_host_cached = UINT32_MAX;    // HOST_VISIBLE | HOST_COHERENT | HOST_CACHED, not device local
   uint32_t type_host_coherent = UINT32_MAX;  // HOST_VISIBLE | HOST_COHERENT, not device local
+  uint32_t type_host_mail = UINT32_MAX;      // MemClass::HostMail (only with Options::device_coherent and the extension)
+  bool device_coherent = false;              // VK_AMD_device_coherent_memory enabled
   bool full_bar = false;                     // the mapped type lives in a heap as large as the largest device-local heap
 };
 
 class Context {
  public:
   struct Options {
-    std::string device;          // "" = RUE_DEVICE or the default (PCI device id 0x744c)
+    std::string device;          // "" = RUE_DEVICE or the default (the first RDNA3 desktop card)
     bool validation = false;     // also RUE_VK_VALIDATION=1: VK_LAYER_KHRONOS_validation when installed
     bool cooperative_matrix = true;   // enable VK_KHR_cooperative_matrix when the device has it (optional feature)
     std::string pipeline_cache_file;  // "" = RUE_PIPELINE_CACHE; initial data of the driver pipeline cache (optional)
+    // Optional second queue for copies that run beside the main queue (the Mistral 5 Nano expert fills): a transfer-only family
+    // when the device has one (on RADV: sets radv_enable_transfer_queue=true unless the environment has it, so the SDMA engine is
+    // exposed), else a queue of another compute family. Off by default: the main queue is unchanged either way.
+    bool copy_queue = false;
+    // Optional VK_AMD_device_coherent_memory (when the device has it): enables MemClass::HostMail, host memory the card writes
+    // past its L2 (DEVICE_COHERENT | DEVICE_UNCACHED_AMD | HOST_CACHED), for mails the host polls inside a submit. Off by default.
+    bool device_coherent = false;
   };
 
   // Throws rue::Error when no device matches or when the device lacks something the engine needs; the message lists
@@ -100,6 +113,10 @@ class Context {
   VkDevice device() const { return dev_; }
   VkQueue queue() const { return queue_; }
   uint32_t queue_family() const { return info_.queue_family; }
+  // The second queue of Options::copy_queue (VK_NULL_HANDLE / UINT32_MAX when not asked for or the device has no other family).
+  // Buffers it touches must be created with Arena::Options::concurrent (sharing between the two families).
+  VkQueue copy_queue() const { return copy_queue_; }
+  uint32_t copy_queue_family() const { return copy_family_; }
   const DeviceInfo& info() const { return info_; }
   // Measuring only (env RUE_CALIB_TS=1 and VK_EXT_calibrated_timestamps present): one reading of the card's timestamp clock (microseconds, the unit of
   // StepSubmitter::stamp_us) next to the host's CLOCK_MONOTONIC (seconds, now_s()), taken together; the pair with the smallest deviation of `tries` is returned.
@@ -117,6 +134,7 @@ class Context {
     DeviceMapped,   // DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT: VRAM the CPU can write through the BAR
     HostCached,     // HOST_VISIBLE | HOST_COHERENT | HOST_CACHED in system memory (fast CPU reads)
     HostCoherent,   // HOST_VISIBLE | HOST_COHERENT in system memory
+    HostMail,       // HOST_VISIBLE | HOST_COHERENT | HOST_CACHED | DEVICE_COHERENT_AMD | DEVICE_UNCACHED_AMD (Options::device_coherent only)
   };
   // Memory type index for `cls` among `type_bits` (from VkMemoryRequirements), or UINT32_MAX. With the environment
   // variable RUE_NO_DIRECT_MAP=1, DeviceMapped is never offered (used to test the staging fall-back).
@@ -130,6 +148,11 @@ class Context {
   // minus `reserve`. Never negative. `reserve` default: RUE_VRAM_RESERVE_MIB (env) or 512 MiB.
   uint64_t device_memory_available(uint64_t reserve = default_reserve()) const;
   static uint64_t default_reserve();
+  // RUE_VRAM_LIMIT_MIB (default: no limit, 0): the card pretends to have this much device-local memory. The heap size and budget this class reports
+  // are capped to it and an allocation of the engine that would take the device-local heap past it fails with "out of device memory", as it would
+  // on a smaller card. For measuring what a 16 GB or 12 GB card would do on a larger one (the weights, caches and workspaces are allocated
+  // against the cap; the speed of the smaller card's memory and its CU count are not emulated).
+  static uint64_t vram_limit_bytes();
   // Our own allocation counters (Arena constructors/destructors update them).
   void note_alloc(uint32_t heap, int64_t delta_bytes);
   uint64_t allocated_bytes(uint32_t heap) const;
@@ -158,6 +181,8 @@ class Context {
   VkPhysicalDevice phys_ = VK_NULL_HANDLE;
   VkDevice dev_ = VK_NULL_HANDLE;
   VkQueue queue_ = VK_NULL_HANDLE;
+  VkQueue copy_queue_ = VK_NULL_HANDLE;
+  uint32_t copy_family_ = UINT32_MAX;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
   VkPipelineCache driver_cache_ = VK_NULL_HANDLE;
   VkCommandPool oneshot_pool_ = VK_NULL_HANDLE;

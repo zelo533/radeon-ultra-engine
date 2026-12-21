@@ -1,0 +1,183 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+#include "nc_exact.glsl"
+
+// nc_attn_part: Mistral 5 Nano MQA decode attention, one chunk of cells per workgroup: 16 query heads over the single KV head,
+// head dim 256, no RoPE, no q/k norm, scale pc.scale (1/16). The partial of every head is exactly nc::mqa_chunk
+// (src/ref/nc_ops.cpp = ggml flash_attn_ext_f16_one_chunk): running max M, sum S and the unnormalised VKQ, BIT-EXACT
+// (score = dot_f16_f32's 4 x 16 fma tree, the online softmax in ascending cell order, expf = glibc's, V with fma).
+// nc_attn_merge folds the partials in chunk order (ggml_flash_attn_ext_reduce_partials) into the head outputs.
+//
+// Cells of column c: 0 .. pos0 + c (the cache already holds this token's K/V: nc_idx_score writes them). Which cells chunk ch
+// (grid x) reduces, in ascending order:
+//   mode 0 dense:          cells [ch*L, min((ch+1)*L, n))                       L = chunk_len (ggml: ceil(n_kv / n_chunks), n_kv
+//                                                                               the padded cache size; masked cells are skipped)
+//   mode 1 sparse, ggml:   the selected cells s with ch*L <= s < (ch+1)*L        = mqa_head over the whole cache with the top-k mask
+//   mode 2 sparse, even:   selected cells sel[ch*L .. min((ch+1)*L, nsel))       = mqa_head over the gathered selected rows (balanced)
+//   mode 3 per column:     one dispatch for many columns (grid y): column c is dense (mode 0) while n <= nsel (= idx_top_k)
+//                          and sparse even (mode 2) over nsel cells after that, with the host's chunking: nch = min(grid x,
+//                          ceil(cells / chunk_len)) chunks of ceil(cells / nch) (chunk_len = ATTN_L); workgroups ch >= nch exit.
+// sel[c][0 .. nsel) = the selected cells ASCENDING (nc_idx_select, set mode).
+// Output part[c][ch][h][260]: vkq[256], M at 256, S at 257, zeros at 258, 259. An empty chunk writes M = -inf, S = 0, vkq = 0.
+//
+// Workgroup = 256 threads (8 waves of 32). Blocks of 64 cells: (A) scores: 16 lanes per cell, lane l owns the fma accumulators
+// acc[j][l] (j = 0..3) of all 16 heads, the 16-lane reduction is the xor butterfly 8, 4, 2, 1 = _mm512_reduce_add_ps;
+// (B) per head the running max before every cell (16 lanes), then every (head, cell) pair's exp in parallel; (C) S chain (16
+// lanes); (D) lane d keeps vkq[h][d] of the 16 heads: vkq = fma(v, vs, vkq * ms) (ms = 1 exactly when the max did not move).
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform PC {
+    RoF32 q;          // [COLS][16][256] float queries
+    RoU16 kc;         // K plane: cell i at byte i * row_bytes, 256 f16
+    RoU16 vc;         // V plane: same layout
+    RoU32 sel;        // [COLS][sel_stride] selected cells ascending (modes 1 and 2)
+    RwF32 part;       // [COLS][gridX][16][260]
+    uint pos0;
+    uint row_bytes;
+    uint mode;
+    uint chunk_len;
+    uint nsel;
+    uint sel_stride;
+    float scale;
+    float one;        // 1.0 (run-time: keeps the compiler from contracting, see nc_exact.glsl)
+} pc;
+
+const uint B = 64u;
+shared float qs[16u * 256u];
+shared float sc[16u * B];
+shared float mb[16u * B];
+shared vec2 msvs[16u * B];
+shared uint cells[B];
+
+// fl(a + b) that NIR cannot re-associate: a plain add of two fma chains is rewritten by the inexact rule
+// fadd(ffma(a, b, ffma(c, d, e)), f) -> ffma(a, b, ffma(c, d, e + f)), which moves the add into the chain (measured: 1-ulp
+// differences in the scores). fma(a, one, b) with a run-time one is a single correctly rounded add no rule matches.
+float nc_add(float a, float b) { return fma(a, pc.one, b); }
+
+// count of sel[0 .. m) below v (sel ascending), bounded
+uint lower_bound(RoU32 s, uint m, uint v) {
+    uint lo = 0u, hi = m;
+    for (int it = 0; it < 32 && lo < hi; it++) {
+        uint mid = (lo + hi) >> 1;
+        if (s.v[mid] < v) lo = mid + 1u; else hi = mid;
+    }
+    return lo;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint g = tid >> 4, l = tid & 15u;
+    const uint ch = gl_WorkGroupID.x, col = gl_WorkGroupID.y;
+    const uint n = pc.pos0 + col + 1u;
+    nc_exp_init(tid);
+    uint mode = pc.mode, clen = pc.chunk_len;
+    if (mode == 3u) {
+        const bool sparse = n > pc.nsel;
+        const uint ncells = sparse ? pc.nsel : n;
+        const uint nch = min(gl_NumWorkGroups.x, (ncells + pc.chunk_len - 1u) / pc.chunk_len);
+        if (ch >= nch) return;   // uniform per workgroup, before any barrier
+        mode = sparse ? 2u : 0u;
+        clen = (ncells + nch - 1u) / nch;
+    }
+    RoU32 sl = RUE_PTR(RoU32, pc.sel, col * pc.sel_stride * 4u);
+    uint j0, j1;
+    if (mode == 0u) {
+        j0 = ch * clen;
+        j1 = min(j0 + clen, n);
+    } else if (mode == 2u) {
+        j0 = ch * clen;
+        j1 = min(j0 + clen, pc.nsel);
+    } else {
+        j0 = lower_bound(sl, pc.nsel, ch * clen);
+        j1 = lower_bound(sl, pc.nsel, (ch + 1u) * clen);
+    }
+    if (j1 < j0) j1 = j0;
+    for (uint i = tid; i < 4096u; i += 256u) qs[i] = pc.q.v[col * 4096u + i];
+    float M = uintBitsToFloat(0xff800000u), S = 0.0;    // lanes 0..15: head tid
+    float vkq[16];
+    for (uint h = 0; h < 16u; h++) vkq[h] = 0.0;
+    barrier();
+    const uint nblk = (j1 - j0 + B - 1u) / B;
+    for (uint blk = 0; blk < nblk; blk++) {
+        const uint b0 = j0 + blk * B;
+        const uint cnt = min(B, j1 - b0);
+        if (tid < B) cells[tid] = tid < cnt ? (mode == 0u ? b0 + tid : sl.v[b0 + tid]) : 0u;
+        barrier();
+        // (A) scores: cells g, g+16, g+32, g+48 of the block
+        for (uint r = 0; r < 4u; r++) {
+            const uint i = g + 16u * r;
+            const uint cell = cells[i];
+            RoU16 kp = RUE_PTR(RoU16, pc.kc, cell * pc.row_bytes);
+            float kf[16];
+            for (uint c4 = 0; c4 < 4u; c4++)
+                for (uint j = 0; j < 4u; j++) kf[c4 * 4u + j] = float(uint16BitsToFloat16(kp.v[64u * c4 + 16u * j + l]));
+            for (uint h = 0; h < 16u; h++) {
+                float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+                for (uint c4 = 0; c4 < 4u; c4++) {
+                    const uint e = h * 256u + 64u * c4 + l;
+                    a0 = fma(kf[c4 * 4u + 0u], qs[e], a0);
+                    a1 = fma(kf[c4 * 4u + 1u], qs[e + 16u], a1);
+                    a2 = fma(kf[c4 * 4u + 2u], qs[e + 32u], a2);
+                    a3 = fma(kf[c4 * 4u + 3u], qs[e + 48u], a3);
+                }
+                float t = nc_add(nc_add(a0, a1), nc_add(a2, a3));
+                t = nc_add(t, subgroupShuffleXor(t, 8u));
+                t = nc_add(t, subgroupShuffleXor(t, 4u));
+                t = nc_add(t, subgroupShuffleXor(t, 2u));
+                t = nc_add(t, subgroupShuffleXor(t, 1u));
+                if (l == h && i < cnt) sc[h * B + i] = t * pc.scale;
+            }
+        }
+        barrier();
+        // (B) running max before each cell, per head
+        if (tid < 16u) {
+            for (uint i = 0; i < cnt; i++) {
+                const float s = sc[tid * B + i];
+                mb[tid * B + i] = M;
+                if (s > M) M = s;
+            }
+        }
+        barrier();
+        for (uint r = 0; r < 4u; r++) {
+            const uint x = tid + 256u * r;
+            const uint h = x / B, i = x % B;
+            if (i < cnt) {
+                const float s = sc[h * B + i], m0 = mb[h * B + i];
+                vec2 o;
+                if (s > m0) o = vec2(nc_expf(m0 - s), 1.0);
+                else o = vec2(1.0, nc_expf(s - m0));
+                msvs[h * B + i] = o;
+            }
+        }
+        barrier();
+        // (C) S chain, per head
+        if (tid < 16u) {
+            for (uint i = 0; i < cnt; i++) {
+                const vec2 o = msvs[tid * B + i];
+                S = fma(S, o.x, o.y);
+            }
+        }
+        // (D) VKQ: lane = dim
+        for (uint i = 0; i < cnt; i++) {
+            RoU16 vp = RUE_PTR(RoU16, pc.vc, cells[i] * pc.row_bytes);
+            const float v = float(uint16BitsToFloat16(vp.v[tid]));
+            for (uint h = 0; h < 16u; h++) {
+                const vec2 o = msvs[h * B + i];
+                vkq[h] = fma(v, o.y, vkq[h] * o.x);
+            }
+        }
+        barrier();
+    }
+    RwF32 op = RUE_PTR(RwF32, pc.part, ((col * gl_NumWorkGroups.x + ch) * 16u) * 260u * 4u);
+    for (uint h = 0; h < 16u; h++) op.v[h * 260u + tid] = vkq[h];
+    if (tid < 16u) {
+        op.v[tid * 260u + 256u] = M;
+        op.v[tid * 260u + 257u] = S;
+        op.v[tid * 260u + 258u] = 0.0;
+        op.v[tid * 260u + 259u] = 0.0;
+    }
+}

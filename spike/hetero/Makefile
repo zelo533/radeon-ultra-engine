@@ -5,7 +5,7 @@ MARCH ?= native
 CFLAGS ?= -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE
 GLSLC ?= glslc
 GFLAGS := --target-env=vulkan1.3 -O
-all: build/het build/hostbw build/hostdot build/rd.spv build/mail.spv build/cons.spv
+all: build/het build/hostbw build/hostdot build/rd.spv build/mail.spv build/cons.spv build/m5.spv
 build:
 	mkdir -p build
 build/het: src/het.c | build

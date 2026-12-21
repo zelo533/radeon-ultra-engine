@@ -1,0 +1,162 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "rue_bda.glsl"
+#include "nc_exact.glsl"
+
+// nc_idx_score: Mistral 5 Nano MQA layer, (1) the cache write of this token and (2) the lightning indexer scores.
+// (1) Workgroup x = 0 of column c writes cell p = pos0 + c: K and V (float -> f16, round to nearest even) and the indexer key
+//     f16(LayerNorm(ikraw) * gamma + beta), eps pc.eps, exactly nc::layer_norm (ggml norm_f32: double sum, 16-lane cvar,
+//     1/sqrtf correctly rounded, separate roundings for * gamma and + beta).
+// (2) When pc.do_score != 0: score[c][i] for i = 0 .. p, exactly nc::indexer_scores with no mask (= + 0.0f):
+//     s = sum over heads h ascending of fma(max(dot_f32(q_h, k_i), 0), w_h, s), w_h = iw_h * wscale (ggml_scale), k_i = the f16
+//     cache key as float, dot_f32 = ggml_vec_dot_f32 for n = 128 (4 x 16 fma accumulators over 2 chunks of 64, reduce 0+2,
+//     1+3, then 0+1, then the 16-lane tree). BIT-EXACT.
+//     Cells pos0 .. pos0 + COLS - 1 (this dispatch's own cells) are never read from the cache: every workgroup that needs one
+//     computes its key itself (no ordering between the writing and the reading workgroups is needed).
+// Indexer key cache layout ("lane-interleaved", 128 f16 = 256 bytes per cell): element e = 64*c2 + 16*j + l is stored at
+// half l*8 + c2*4 + j, so lane l of a 16-lane group reads its 8 values (j = 0..3, c2 = 0..1) as one 16-byte load.
+// Grid: x = tiles of cells_per_wg cells (1 tile when do_score = 0), y = column. 256 threads: 16 groups of 16 lanes, one cell each.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform PC {
+    RoF32 iq;         // [COLS][4][128] indexer queries
+    RoF32 iw;         // [COLS][4] indexer_proj x (unscaled)
+    RoF32 ikraw;      // [COLS][128] indexer_attn_k x
+    RoF32 kraw;       // [COLS][256] wk x
+    RoF32 vraw;       // [COLS][256] wv x
+    RoF32 lnw;        // [256]: indexer_k_norm gamma [128] then beta [128]
+    RwU16 ikc;        // indexer key cache: cell i at byte i * ik_row_bytes (lane-interleaved)
+    RwU16 kc;         // K plane: cell i at byte i * kv_row_bytes, 256 f16
+    RwU16 vc;         // V plane
+    RwF32 score;      // [COLS][score_stride]
+    uint pos0;
+    uint score_stride;
+    uint ik_row_bytes;
+    uint kv_row_bytes;
+    uint cols;        // <= 16
+    uint cells_per_wg;   // multiple of 16
+    uint do_score;
+    uint pad0;
+    float wscale;     // 1 / sqrt(128 * 4)
+    float eps;        // 1e-6
+    float one;        // 1.0  (run-time constants: see nc_add)
+    float zero;       // +0.0
+} pc;
+
+const uint MAXCOLS = 16u;
+shared float qsh[512];
+shared float wsh[4];
+shared uint newk[MAXCOLS * 128u];     // own cells' keys, natural element order, f16 bits (kept as bits: a float(float16_t(y))
+                                      // round trip was folded away, measured: unrounded keys in the scores)
+shared float lnx[128];
+shared float ln_mean, ln_scale;
+
+float nc_add(float a, float b) { return fma(a, pc.one, b); }   // fl(a + b), never contracted with a product feeding a
+float nc_mul(float a, float b) { return fma(a, b, pc.zero); }  // fl(a * b) (+0 addend: the sign of an exact zero product is that of +0 + p)
+
+// LayerNorm of column cc's raw key into newk[cc]; all 256 threads call it (uniform)
+void ln_key(uint cc, uint tid) {
+    if (tid < 128u) lnx[tid] = pc.ikraw.v[cc * 128u + tid];
+    barrier();
+    if (tid == 0u) {
+        double acc = 0.0;
+        for (uint i = 0; i < 128u; i++) acc += double(lnx[i]);
+        const float sum = float(acc);
+        const float mean = sum * 0.0078125;        // sum / 128.0f: exact power-of-two division
+        double var = 0.0;
+        for (uint i0 = 0; i0 < 128u; i0 += 16u) {
+            float t[16];
+            for (uint k = 0; k < 16u; k++) {
+                const float c = lnx[i0 + k] - mean;
+                t[k] = nc_mul(c, c);
+            }
+            float r8[8], r4[4];
+            for (uint k = 0; k < 8u; k++) r8[k] = nc_add(t[k], t[k + 8u]);
+            for (uint k = 0; k < 4u; k++) r4[k] = nc_add(r8[k], r8[k + 4u]);
+            const float a = nc_add(r4[0], r4[2]), b = nc_add(r4[1], r4[3]);
+            var += double(nc_add(a, b));
+        }
+        const float variance = float(var * 0.0078125);
+        ln_mean = mean;
+        ln_scale = nc_rcp_rn(nc_sqrt_rn(nc_add(variance, pc.eps)));
+    }
+    barrier();
+    if (tid < 128u) {
+        const float c = lnx[tid] - ln_mean;
+        float y = nc_mul(c, ln_scale);
+        y = nc_mul(y, pc.lnw.v[tid]);
+        y = nc_add(y, pc.lnw.v[128u + tid]);
+        // nc_f16_rne, not float16_t(y): ACO fuses the last add with the conversion into v_fma_mixlo_f16, which rounds the exact
+        // sum to f16 once instead of f32 then f16 (measured: an f32 result that is an exact f16 tie came out 1 f16 ulp off)
+        newk[cc * 128u + tid] = nc_f16_rne(y);
+    }
+    barrier();
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint g = tid >> 4, l = tid & 15u;
+    const uint col = gl_WorkGroupID.y, wx = gl_WorkGroupID.x;
+    const uint p = pc.pos0 + col, n = p + 1u;
+    const uint t0 = wx * pc.cells_per_wg;
+    const uint t1 = min(t0 + pc.cells_per_wg, n);
+    // keys of this dispatch's own cells that this workgroup needs (uniform loop)
+    for (uint cc = 0; cc <= col && cc < MAXCOLS; cc++) {
+        const uint cell = pc.pos0 + cc;
+        const bool in_tile = pc.do_score != 0u && cell >= t0 && cell < t1;
+        const bool writer = wx == 0u && cc == col;
+        if (in_tile || writer) ln_key(cc, tid);
+    }
+    if (wx == 0u) {
+        RwU16 kp = RUE_PTR(RwU16, pc.kc, p * pc.kv_row_bytes);
+        RwU16 vp = RUE_PTR(RwU16, pc.vc, p * pc.kv_row_bytes);
+        kp.v[tid] = uint16_t(nc_f16_rne(pc.kraw.v[col * 256u + tid]));
+        vp.v[tid] = uint16_t(nc_f16_rne(pc.vraw.v[col * 256u + tid]));
+        if (tid < 128u) {
+            const uint e = tid, el = e & 15u, ej = (e >> 4) & 3u, ec = e >> 6;
+            RwU16 ip = RUE_PTR(RwU16, pc.ikc, p * pc.ik_row_bytes);
+            ip.v[el * 8u + ec * 4u + ej] = uint16_t(newk[col * 128u + e]);
+        }
+    }
+    if (pc.do_score == 0u) return;
+    for (uint i = tid; i < 512u; i += 256u) qsh[i] = pc.iq.v[col * 512u + i];
+    if (tid < 4u) wsh[tid] = pc.iw.v[col * 4u + tid] * pc.wscale;
+    barrier();
+    RwF32 so = RUE_PTR(RwF32, pc.score, col * pc.score_stride * 4u);
+    const uint rounds = pc.cells_per_wg >> 4;
+    for (uint r = 0; r < rounds; r++) {
+        const uint i0 = t0 + g + 16u * r;
+        if (t0 + 16u * r >= t1) break;               // uniform: no cell of this round is valid
+        const uint i = min(i0, t1 - 1u);             // invalid lanes recompute the last valid cell (keeps the 16 lanes together)
+        float k8[8];                                 // k8[c2*4 + j] = key element 64*c2 + 16*j + l
+        if (i >= pc.pos0) {
+            for (uint x = 0; x < 8u; x++) k8[x] = float(uint16BitsToFloat16(uint16_t(newk[(i - pc.pos0) * 128u + 64u * (x >> 2) + 16u * (x & 3u) + l])));
+        } else {
+            RoV4 kp = RUE_PTR(RoV4, pc.ikc, i * pc.ik_row_bytes + l * 16u);
+            const uvec4 w = kp.v[0];
+            vec2 a = unpackHalf2x16(w.x), b = unpackHalf2x16(w.y), c = unpackHalf2x16(w.z), d = unpackHalf2x16(w.w);
+            k8[0] = a.x; k8[1] = a.y; k8[2] = b.x; k8[3] = b.y; k8[4] = c.x; k8[5] = c.y; k8[6] = d.x; k8[7] = d.y;
+        }
+        float qk[4];
+        for (uint h = 0; h < 4u; h++) {
+            float acc[4];
+            for (uint j = 0; j < 4u; j++) acc[j] = 0.0;
+            for (uint c2 = 0; c2 < 2u; c2++)
+                for (uint j = 0; j < 4u; j++) acc[j] = fma(qsh[h * 128u + 64u * c2 + 16u * j + l], k8[c2 * 4u + j], acc[j]);
+            float t = nc_add(nc_add(acc[0], acc[2]), nc_add(acc[1], acc[3]));
+            t = nc_add(t, subgroupShuffleXor(t, 8u));
+            t = nc_add(t, subgroupShuffleXor(t, 4u));
+            t = nc_add(t, subgroupShuffleXor(t, 2u));
+            t = nc_add(t, subgroupShuffleXor(t, 1u));
+            qk[h] = t;
+        }
+        if (l == 0u && i0 < t1) {
+            float s = 0.0;
+            for (uint h = 0; h < 4u; h++) s = fma(qk[h] > 0.0 ? qk[h] : 0.0, wsh[h], s);
+            so.v[i0] = nc_add(s, pc.zero);
+        }
+    }
+}

@@ -123,6 +123,31 @@ void test_manifest(const gguf::File& m) {
               std::max_element(plan.arenas.begin(), plan.arenas.end(), [](auto& a, auto& b) { return a.used < b.used; })->used / 1048576.0);
 }
 
+// Weights that do not fit the card: the routed experts of chosen layers go to host arenas (PlanOptions::host), everything else is placed as before.
+void test_host_plan(const gguf::File& m) {
+  ModelPlan base = plan_model(m);
+  PlanOptions po;
+  po.host = [](const ManifestEntry& e) { return e.expert && e.layer >= 30 && e.layer < 40; };
+  ModelPlan hp = plan_model(m, {}, po);
+  CHECK(hp.host_bytes > 0 && hp.total_bytes + hp.host_bytes >= base.total_bytes && hp.total_bytes < base.total_bytes);
+  CHECK(hp.payload_bytes == base.payload_bytes);
+  uint64_t host_payload = 0;
+  size_t host_tensors = 0;
+  for (const ArenaPlan& ap : hp.arenas) {
+    CHECK(ap.used <= kArenaBytes);
+    for (const PlacedTensor& pt : ap.tensors) {
+      const ManifestEntry& e = hp.manifest.entries[pt.entry];
+      const bool want = e.expert && e.layer >= 30 && e.layer < 40;
+      CHECK(ap.host == want);
+      if (ap.host) { host_payload += pt.bytes; ++host_tensors; }
+    }
+  }
+  CHECK(host_tensors == 30);   // gate, up, down of ten layers
+  CHECK(host_payload > 0 && hp.host_bytes >= host_payload);
+  std::printf("host plan: %zu expert tensors (%.2f GiB) in system memory, %.2f GiB left on the card (all on the card: %.2f GiB)\n", host_tensors, hp.host_bytes / 1073741824.0,
+              hp.total_bytes / 1073741824.0, base.total_bytes / 1073741824.0);
+}
+
 // The loader converts in chunks of whole tiles, on several threads: repack of chunks must equal repack of the whole tensor,
 // and unrepack must undo it, for every tensor that has a codec.
 void test_codecs(const gguf::File& m) {

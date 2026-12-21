@@ -43,6 +43,9 @@ struct ToolCall {
 struct ChatMessage {
   Role role = Role::User;
   std::string content;                // text only (array-of-parts and Anthropic blocks are flattened; see README)
+  // Where the 2nd, 3rd, ... text part of an array content starts in `content` (byte offsets, only when the parts are
+  // joined without separator). The Mistral format tokenises each part separately in plain-text mode, as llama.cpp does.
+  std::vector<size_t> content_breaks;
   std::string reasoning;              // assistant: thinking text the client sent back (reasoning_content / thinking)
   std::vector<ToolCall> tool_calls;   // assistant
   std::string tool_call_id;           // tool: the id of the call this answers
@@ -55,6 +58,7 @@ struct Sampling {
   std::optional<double> temperature;        // unset: the engine's default
   std::optional<double> top_p;
   std::optional<int> top_k;
+  std::optional<double> min_p;              // llama.cpp / vLLM extension; used by the Mistral sampling table only
   std::optional<double> presence_penalty;
   std::optional<double> frequency_penalty;
   std::optional<int64_t> seed;

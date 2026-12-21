@@ -1,5 +1,8 @@
 #include "vk/pipeline.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include <algorithm>
 #include <fstream>
 
@@ -107,6 +110,8 @@ const Pipeline& PipelineCache::get(const PipelineDesc& desc) {
   ci.stage.pName = "main";
   ci.stage.pSpecializationInfo = entries.empty() ? nullptr : &si;
   VkPipeline pl;
+  static const bool trace = std::getenv("RUE_PIPE_TRACE") != nullptr;   // diagnostics: name every pipeline before the driver compiles it (a compiler crash then has a culprit)
+  if (trace) std::fprintf(stderr, "pipeline: %s\n", key.c_str());
   VkResult r = vkCreateComputePipelines(dev, ctx_.driver_pipeline_cache(), 1, &ci, nullptr, &pl);
   if (r != VK_SUCCESS) fail("pipeline '%s' creation failed: %s", key.c_str(), result_name(r));
 

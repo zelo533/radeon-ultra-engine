@@ -28,6 +28,7 @@ Dflash2Drafter::Dflash2Drafter(GpuCore& core, const Dflash2DrafterOptions& opts)
   if (!core_.has_features()) fail("Dflash2Drafter: the core was built without row features (GpuCoreOptions::features)");
   const std::string path = opts_.file.empty() ? dflash2_default_file() : opts_.file;
   if (path.empty()) fail("Dflash2Drafter: no drafter file (give --drafter, set RUE_DRAFTER, or put Qwen4-35B-A3B-DFlash2-Q8_0.gguf into RUE_DRAFTER_DIR)");
+  core_.require_device_memory(620ull << 20, "the DFlash2 drafter");   // 584 MiB on the card (weights, selector tables, head list, ring) and its plans
   file_ = std::make_unique<gguf::File>(gguf::File::open(path));
   DrafterOptions o;
   o.shortlist = opts_.shortlist;

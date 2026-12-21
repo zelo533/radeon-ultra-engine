@@ -9,8 +9,9 @@ cli_common.*        argument parser (UsageError -> exit code 2), engine setup fr
 serve_cmd.cpp       rue serve
 generate_cmd.cpp    rue generate
 ../engine/api.hpp            Engine / Session / SamplingParams: the token-level interface (what a new engine implements)
-../engine/ref_engine.cpp     make_ref_engine: Engine on the CPU reference (src/ref)
-../engine/gpu_engine.cpp     make_gpu_engine: Engine / Session on the card (GpuCore, decode plan, prompt reading, drafting)
+../engine/api.cpp            make_ref_engine / make_gpu_engine: choose by the model file's architecture (qwen4exp: the two below; nemochonk: src/nc)
+../engine/ref_engine.cpp     make_qwen4_ref_engine: Engine on the CPU reference (src/ref)
+../engine/gpu_engine.cpp     make_qwen4_gpu_engine: Engine / Session on the card (GpuCore, decode plan, prompt reading, drafting)
 ../engine/serve_sampler.*    the CPU sampler: the exact sampling rule
 ../engine/chat_backend.*     server::Backend on top of any Engine (chat prompt, sessions, parser, stop strings, stats)
 ```
@@ -59,8 +60,10 @@ rue generate --backend ref|gpu (--prompt TEXT | --prompt-file F | --tokens-file 
 |---|---|---|---|---|---|
 | thinking (effort low, medium, high, xhigh) | 1.0 | 0.95 | 20 | 0 | 0 / 1 |
 | not thinking (effort off) | 0.7 | 0.8 | 20 | 1.5 | 0 / 1 |
+| Mistral 5 Nano (nemochonk), every effort | 1.0 | 1.0 | 0 (off) | 0 | 0 / 1, and min_p 0.005 |
 
-Source: the model card, docs/MODEL.md section 10. Each field is resolved on its own: a client that sends only `temperature` keeps the other defaults of
+Source: the model card, docs/MODEL.md section 10; for Mistral 5 Nano its model card ("Recommended sampling"). `min_p` from the client is used with the
+Mistral table only (the Qwen4 rows keep min_p off). Each field is resolved on its own: a client that sends only `temperature` keeps the other defaults of
 its mode. `temperature <= 0` from the client means greedy (argmax), and then nothing else (top_k, penalties, seed) matters. The seed is the client's, else random.
 The `rue serve` effort default is `high` (`--default-effort`).
 
@@ -73,6 +76,7 @@ Input: logits z of the next token, SamplingParams, the tokens generated so far *
 3. top_k > 0 (and < vocabulary): keep the k largest logits, ties to the lower id.
 4. top_p < 1: softmax of the kept logits at temperature 1, probability order (ties: lower id), keep the shortest prefix whose cumulative probability
    reaches top_p (at least one token).
+4b. min_p > 0 (Mistral table): keep the survivors whose logit is at least the largest survivor logit + ln(min_p) (llama.cpp's min_p), order kept.
 5. softmax of `z / temperature` over the survivors (double precision), one uniform draw u in [0, 1) from splitmix64(seed) (`(next >> 11) * 2^-53`), first
    survivor in (logit desc, id asc) order whose cumulative probability exceeds u (id order when neither top_k nor top_p sorted the list).
 Same seed + same logits = same tokens. This is llama.cpp's default chain order (penalties, top_k, top_p, temperature) but llama.cpp's penalties look at the
@@ -127,7 +131,7 @@ decision when it can, the CPU sampler for the rest; no drafting).
    a `false` cancels leaving a valid shorter prefix, throws `rue::Error` when the tokens do not fit), `generate` (sampling per the rule above, stop tokens end it
    without being delivered, `on_tokens` returning false stops after the delivered tokens, `RunStats` filled), `is_stop_token` (`<|im_end|>` 248046 and
    `<|endoftext|>` 248044; the reference asks the tokenizer's `is_eog`).
-2. Define `make_gpu_engine(const EngineOptions&)` (as `src/engine/gpu_engine.cpp` does for the card) and link it into `rue_serve` in src/engine/CMakeLists.txt. Nothing else
+2. Define a factory `std::unique_ptr<Engine> (const EngineOptions&)` (as `make_qwen4_gpu_engine` in `src/engine/gpu_engine.cpp` does for the card), call it from `src/engine/api.cpp` for its model family, and link it into `rue_serve` in src/engine/CMakeLists.txt. Nothing else
    changes: `rue serve --backend gpu` and `rue generate --backend gpu` pick it up.
 3. Check it against the reference: `rue generate --backend ref --chat-json req.json --temp 0 --ids-out ref.json`, the same with `--backend gpu`, compare
    `generated_ids` (the first positions must agree; later ones may differ by the usual rounding), and `rue-ref generate --tokens` on `prompt_ids`.

@@ -30,9 +30,10 @@ GpuCore::GpuCore(const GpuCoreOptions& opts) : opts_(opts) {
   if (!env_str("RUE_SPLIT_US").empty()) opts_.split_us = std::atof(env_str("RUE_SPLIT_US").c_str());   // experiments: the chained-submit limit
   if (opts_.kv_cells < 64) opts_.kv_cells = 64;
   opts_.kv_cells = (opts_.kv_cells + 3) / 4 * 4;
-  // The decode plan runs idx_select with EPT 16 (1,024 threads x 16 candidates = 16,384 cache blocks = 65,536 cells); a larger window would
-  // silently ignore the blocks above the 16,384th (`rue serve --ctx 131072` once loaded without a word). EPT 32 is not wired.
-  if (opts_.kv_cells > 65536) fail("GpuCore: context of %u tokens is not supported: the indexer plan handles at most 65,536 cells (idx_select EPT 16)", opts_.kv_cells);
+  // The attention cache format and the context limit: at most 131,072 cells in every format (idx_select EPT 32 = 32,768 blocks; the plans use EPT 16 up to 16,384 blocks,
+  // exactly as before). Refused before the card is touched.
+  kv_fmt_ = parse_kv_format(opts_.kv);
+  kv_check_cells(opts_.kv_cells);
   force_sparse_ = env_flag("RUE_FORCE_SPARSE");   // test hook: use the indexer plan at every position (equal to the dense plan up to 2,051 cells)
 
   ctx_ = std::make_unique<vk::Context>();
@@ -47,11 +48,17 @@ GpuCore::GpuCore(const GpuCoreOptions& opts) : opts_(opts) {
     lo.threads = opts_.threads;
     lo.verify = Verify::None;
     lo.host_head = true;
+    lo.host_weights_mib = opts_.host_weights_mib;
+    lo.rest_bytes = opts_.rest_bytes;
+    lo.optional_bytes = opts_.optional_bytes;
     LoadReport lr;
     dm_ = DeviceModel::load(*ctx_, *weights_, lo, &lr);
     report_.load_s = lr.total_s;
     report_.weights_bytes = lr.arena_bytes;
-    say("gpu: weights %.2f GiB in %zu arenas, %.2f s (%.1f GB/s upload)\n", lr.arena_bytes / 1073741824.0, lr.arenas, lr.total_s, lr.upload_gbps);
+    report_.host_weights_bytes = lr.host_weight_bytes;
+    host_weights_ = lr.host_weight_bytes != 0;
+    say("gpu: weights %.2f GiB in %zu arenas, %.2f s (%.1f GB/s upload)%s\n", lr.arena_bytes / 1073741824.0, lr.arenas, lr.total_s, lr.upload_gbps,
+        host_weights_ ? strf("; %.2f GiB of routed experts of %d layers stay in system memory (read over PCIe)", lr.host_weight_bytes / 1073741824.0, lr.host_layers).c_str() : "");
   }
   // the split head
   {
@@ -75,6 +82,7 @@ GpuCore::GpuCore(const GpuCoreOptions& opts) : opts_(opts) {
     const double t = now_s();
     SeqConfig sc;
     sc.kv_cells = opts_.kv_cells;
+    sc.kv = kv_fmt_;
     sc.taps = true;    // the row features of verification windows (tap ring, r_final ring): 2.4 MB
     seq_ = std::make_unique<SeqState>(*ctx_, sc);
     sb_ = std::make_unique<StepBuffer>(*ctx_);
@@ -101,7 +109,7 @@ GpuCore::GpuCore(const GpuCoreOptions& opts) : opts_(opts) {
     pf[3] = 1.0f; pf[4] = 1.0f; pf[5] = 1.0f;
     report_.state_bytes = seq_->device_bytes();
     report_.state_s = now_s() - t;
-    say("gpu: sequence state %.1f MiB (%u cells)\n", report_.state_bytes / 1048576.0, opts_.kv_cells);
+    say("gpu: sequence state %.1f MiB (%u cells, %s attention cache)\n", report_.state_bytes / 1048576.0, opts_.kv_cells, kv_format_name(kv_fmt_).c_str());
   }
   if (const std::string ic = vk::icache::summary(); !ic.empty()) say("gpu: %s\n", ic.c_str());
   if (opts_.prefault_ngram) {
@@ -151,6 +159,16 @@ GpuCore::~GpuCore() {
 
 void GpuCore::reset_state() { seq_->reset(); }
 
+uint64_t GpuCore::optional_reserve() { return std::min<uint64_t>(vk::Context::default_reserve(), 256ull << 20); }
+
+void GpuCore::require_device_memory(uint64_t bytes, const char* what) const {
+  if (opts_.kv_cells <= 65536 && !host_weights_ && !ctx_->info().vram_limit) return;   // up to 65,536 cells the engine allocates what v1.2.0 allocated, as it did (605 MiB of the card stay free with both drafters)
+  const uint64_t avail = ctx_->device_memory_available(optional_reserve());
+  if (bytes > avail)
+    fail("%s needs %.0f MiB of device memory, %.0f MiB are available (the card keeps %.0f MiB free for others, set by RUE_VRAM_RESERVE_MIB, at most 256 MiB counted for a drafter; a context of %u cells takes %.0f MiB of the card)", what, bytes / 1048576.0, avail / 1048576.0,
+         optional_reserve() / 1048576.0, opts_.kv_cells, report_.state_bytes / 1048576.0);
+}
+
 bool GpuCore::prefill_enabled() const { return env_str("RUE_PREFILL") != "off"; }
 
 GpuPrefill& GpuCore::prefill() {
@@ -161,6 +179,9 @@ GpuPrefill& GpuCore::prefill() {
     if (!env_str("RUE_PREFILL_MIN").empty()) po.min_tokens = static_cast<uint32_t>(std::stoul(env_str("RUE_PREFILL_MIN")));
     po.taps = opts_.prefill_taps || env_flag("RUE_PREFILL_TAPS");
     po.mtp = opts_.prefill_mtp && env_str("RUE_PREFILL_MTP") != "off";
+    po.auto_chunk = opts_.kv_cells > 65536 && env_str("RUE_PREFILL_CHUNK").empty() && po.chunk > 512;
+    po.reserve_after = opts_.prefill_reserve_after;
+    po.reserve_dflash2 = opts_.prefill_reserve_dflash2;
     po.profile = env_flag("RUE_PREFILL_PROFILE");
     if (const auto pp = env_pattern32("RUE_PREFILL_POISON")) {
       po.poison = true;

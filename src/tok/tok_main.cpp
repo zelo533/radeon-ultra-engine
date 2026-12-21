@@ -4,7 +4,9 @@
 //   rue-tok [--model GGUF] dump-pieces                  every vocabulary entry as bytes, three lines each (test corpus)
 //   rue-tok [--model GGUF] encode [--special] [--pieces] (--file FILE | --text TEXT | TEXT...)   ids as JSON
 //   rue-tok [--model GGUF] decode [--no-special] ID...                                          text on stdout
-//   rue-tok [--model GGUF] lines [--special] FILE       one JSON id array per input line (newline kept out of the line)
+//   rue-tok [--model GGUF] lines [--special] [--add-special] [--whole] FILE   one comma separated id list per input line
+//                                                       (newline kept out; --whole: the whole file is one text)
+//   rue-tok [--model GGUF] detok [--no-special] FILE    every line an id list as `lines` writes it -> the hex bytes of its decode
 //   rue-tok [--model GGUF] bench FILE [--special] [--repeat N]
 //   rue-tok [--model GGUF] chat REQUEST.json [--effort E] [--prompt] [--no-special-in-messages]   ids of a chat request
 //   rue-tok [--model GGUF] parse-dir DIR   every DIR/NAME.json {"request","output"} -> NAME.mine.json (reasoning, content, tool calls)
@@ -22,6 +24,7 @@
 #include "gguf/gguf.hpp"
 #include "json/json.hpp"
 #include "tok/chat.hpp"
+#include "tok/chat_format.hpp"
 #include "tok/chat_json.hpp"
 #include "tok/tokenizer.hpp"
 
@@ -46,7 +49,8 @@ std::string read_file(const std::string& path) {
       "usage: rue-tok [--model GGUF] info\n"
       "       rue-tok [--model GGUF] encode [--special] [--pieces] (--file FILE | --text TEXT | TEXT...)\n"
       "       rue-tok [--model GGUF] decode [--no-special] ID...\n"
-      "       rue-tok [--model GGUF] lines [--special] FILE\n"
+      "       rue-tok [--model GGUF] lines [--special] [--add-special] [--whole] FILE\n"
+      "       rue-tok [--model GGUF] detok [--no-special] FILE\n"
       "       rue-tok [--model GGUF] bench FILE [--special] [--repeat N]\n",
       stderr);
   std::exit(2);
@@ -99,6 +103,7 @@ int main(int argc, char** argv) {
         else file = a;
       }
       if (file.empty()) usage();
+      std::unique_ptr<tok::ChatFormat> fmt = tok::make_chat_format(f.get_string("general.architecture"));
       auto run_one = [&](const std::string& path, bool want_prompt) -> json::Value {
         json::Value body = json::parse(read_file(path));
         opt.high_is_explicit = body.contains("reasoning_effort") && body["reasoning_effort"].is_string() && body["reasoning_effort"].as_string() == "high";
@@ -106,7 +111,7 @@ int main(int argc, char** argv) {
         json::Value res = json::Value::object();
         try {
           server::ChatRequest req = tok::chat_request_from_json(body);
-          tok::ChatPrompt p = tok::build_chat_prompt(tk, req, opt);
+          tok::ChatPrompt p = fmt->build_prompt(tk, req, opt);
           if (want_prompt) res.set("prompt", p.text);
           res.set("n_tokens", p.ids.size());
           json::Value ids = json::Value::array();
@@ -161,20 +166,29 @@ int main(int argc, char** argv) {
         closedir(d);
       }
       std::sort(names.begin(), names.end());
+      std::unique_ptr<tok::ChatFormat> fmt = tok::make_chat_format(f.get_string("general.architecture"));
+      const bool qwen = std::string_view(fmt->name()) == "qwen4";
       for (const std::string& n : names) {
         json::Value c = json::parse(read_file(dir + "/" + n + ".json"));
         const json::Value& request = c["request"];
         json::Value res = json::Value::object();
         try {
           server::ChatRequest req = tok::chat_request_from_json(request);
+          if (!qwen && request.get_string("tool_choice") == "none") req.tool_choice = server::ToolChoiceMode::None;
           tok::ChatOptions opt;
-          bool in_reasoning = tok::build_chat_prompt(tk, req, opt).in_reasoning;
+          tok::ChatPrompt prompt = fmt->build_prompt(tk, req, opt);
           std::vector<Id> ids = tk.encode(c.get_string("output"), true);
-          tok::ChatStreamParser parser(tk, in_reasoning, req.tools);
+          std::unique_ptr<tok::ChatReader> parser = qwen ? std::make_unique<tok::ChatStreamParser>(tk, prompt.in_reasoning, req.tools)
+                                                         : fmt->make_stream_parser(tk, prompt, req);
           std::vector<tok::ChatEvent> ev;
-          for (Id id : ids) parser.push(id, ev);
-          parser.finish(ev);
+          for (Id id : ids) parser->push(id, ev);
+          parser->finish(ev);
           std::string reasoning, content;
+          if (!qwen && prompt.prefill && !req.messages.empty()) {
+            // llama.cpp reports the continued message whole: the prefilled reasoning and content come first
+            reasoning = req.messages.back().reasoning;
+            content = req.messages.back().content;
+          }
           json::Value calls = json::Value::array();
           for (const auto& e : ev) {
             if (e.kind == tok::ChatEventKind::Reasoning) reasoning += e.text;
@@ -258,12 +272,47 @@ int main(int argc, char** argv) {
       std::fwrite(s.data(), 1, s.size(), stdout);
       return 0;
     }
+    if (cmd == "detok") {
+      bool special = true;
+      std::string file;
+      for (; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--no-special") special = false;
+        else file = a;
+      }
+      if (file.empty()) usage();
+      std::string text = read_file(file), out, bytes;
+      static const char* hx = "0123456789abcdef";
+      size_t pos = 0;
+      while (pos < text.size()) {
+        size_t e = text.find('\n', pos);
+        if (e == std::string::npos) e = text.size();
+        bytes.clear();
+        size_t q = pos;
+        while (q < e) {
+          size_t c = text.find(',', q);
+          if (c == std::string::npos || c > e) c = e;
+          if (c > q) tk.decode_to(bytes, static_cast<Id>(std::stol(text.substr(q, c - q))), special);
+          q = c + 1;
+        }
+        for (unsigned char ch : bytes) {
+          out += hx[ch >> 4];
+          out += hx[ch & 15];
+        }
+        out += '\n';
+        pos = e + 1;
+      }
+      std::fwrite(out.data(), 1, out.size(), stdout);
+      return 0;
+    }
     if (cmd == "lines") {
-      bool special = false;
+      bool special = false, add_special = false, whole = false;
       std::string file;
       for (; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--special") special = true;
+        else if (a == "--add-special") add_special = true;
+        else if (a == "--whole") whole = true;
         else file = a;
       }
       if (file.empty()) usage();
@@ -272,10 +321,10 @@ int main(int argc, char** argv) {
       std::vector<Id> ids;
       std::string line;
       while (pos < text.size()) {
-        size_t e = text.find('\n', pos);
+        size_t e = whole ? std::string::npos : text.find('\n', pos);
         if (e == std::string::npos) e = text.size();
         ids.clear();
-        tk.encode(std::string_view(text).substr(pos, e - pos), special, ids);
+        tk.encode(std::string_view(text).substr(pos, e - pos), special, ids, add_special);
         line.clear();
         for (size_t k = 0; k < ids.size(); k++) {
           if (k) line += ',';

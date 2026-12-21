@@ -61,19 +61,16 @@ struct Dump {
 Dump dump(MtpDrafter& d, uint32_t n, GpuCore& core) {
   Dump o;
   const MtpState& st = d.state_ref();
-  o.k.resize(size_t(n) * 512);
-  o.v.resize(size_t(n) * 512);
+  o.k = kv_read_f16(st.kv_k, st.kv_format().k, 0, n);   // the 8-bit cache: the cells as the readers dequantise them
+  o.v = kv_read_f16(st.kv_v, st.kv_format().v, 0, n);
   o.pooled.resize(size_t(n / 4) * 128);
   o.ring.resize(37 * 128);
-  st.kv_k.download(o.k.data(), o.k.size() * 2);
-  st.kv_v.download(o.v.data(), o.v.size() * 2);
   st.pooled.download(o.pooled.data(), o.pooled.size() * 2);
   st.idx_raw.download(o.ring.data(), o.ring.size() * 2);
   o.h.resize(8192);
   d.download_h_keep(o.h.data());
   const vk::Allocation& tkv = core.seq().kv_k.back();
-  o.tk.resize(size_t(n) * 512);
-  tkv.download(o.tk.data(), o.tk.size() * 2);
+  o.tk = kv_read_f16(tkv, core.kv_format().k, 0, n);
   return o;
 }
 

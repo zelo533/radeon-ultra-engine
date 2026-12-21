@@ -11,6 +11,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #include "rue_bda.glsl"
 #include "act32.glsl"
+#include "kv_fmt.glsl"
 
 // pf_attn2: flash attention of a prefill chunk, second form. Same contract, push block and results as pf_attn (read its header: the
 // domains, the unions, the maths, the lazy rescale, P rounded to f16, the act32 output), but built for wave32:
@@ -28,6 +29,10 @@
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint SPARSE = 0;
 layout(constant_id = 2) const uint WAVE = 32;      // must be 32
+layout(constant_id = 16) const uint KVK = 0;       // format of the K cache: 0 f16, 1 q8, 2 q4, 3 nvfp4 (kv_fmt.glsl): the tile loader fetches the codes + scales and expands them to f16(code * d) before they go to LDS
+layout(constant_id = 17) const uint KVV_ = 0xFFFFFFFFu;   // format of the V cache; the default (unset) is the format of K
+const uint KVV = KVV_ == 0xFFFFFFFFu ? KVK : KVV_;
+layout(constant_id = 18) const uint ROT = 0;       // 1: the V cache is rotated by the 64-point Walsh-Hadamard transform (kv_fmt.hpp): the head's output is rotated back before the gate
 layout(constant_id = 3) const uint ABL = 0;        // experiment switches for timing only (0 = the real kernel; 256 = no zeroing of the unwritten V cells behind the chunk, the older form): 1 no K/V fetch and store per tile, 2 reuse one K and one V fragment,
                                                    // 4 no exchange / P barriers (wrong results), 8 no softmax (P = 0.01 S), 16 tiles in ascending order (default: the last tile first)
 
@@ -161,6 +166,15 @@ void main() {
             uint cell_;                                                                                                               \
             if (SPARSE != 0u) { cell_ = (IT) * 4u + (c_ >> 2) < ncnt ? b4[c_ >> 2] * 4u + (c_ & 3u) : 0u; }                          \
             else cell_ = min((IT) * 16u + c_, pc.pos0 + rlast);                                                                      \
+            if (KVK == 1u) {                                                                                                               \
+                const uvec2 kq_ = RUE_PTR(RoU32x2, pc.kc, kv8_val(cell_, g) + (tid & 31u) * 8u).v[0];                                      \
+                const uint ks_ = uint(RUE_PTR(RoU16, pc.kc, kv8_scl(cell_, g) + ((tid & 31u) >> 2) * 2u).v[0]);                            \
+                (KREG) = uvec4(kq_.x, kq_.y, ks_, 0u);                                                                                     \
+            } else if (KVK != 0u) {                                                                                                        \
+                const uint kw_ = RUE_PTR(RoU32, pc.kc, kvf_val(KVK, cell_, g) + (tid & 31u) * 4u).v[0];                                    \
+                const uint ks_ = KVK == 2u ? uint(RUE_PTR(RoU16, pc.kc, kvf_scl(KVK, cell_, g) + ((tid & 31u) >> 2) * 2u).v[0]) : uint(RUE_PTR(RoU8, pc.kc, kvf_scl(KVK, cell_, g) + ((tid & 31u) >> 1)).v[0]);\
+                (KREG) = uvec4(kw_, 0u, ks_, 0u);                                                                                          \
+            } else                                                                                                                         \
             (KREG) = RUE_PTR(RoV4, pc.kc, cell_ * 1024u + g * 512u + (tid & 31u) * 16u).v[0];                                        \
         }                                                                                                                             \
         (V0) = uvec2(0u); (V1) = uvec2(0u);                                                                                          \
@@ -176,18 +190,32 @@ void main() {
                 ca_ = (IT) * 16u + 2u * vm; cb_ = ca_ + 1u;                                                                           \
                 oka_ = ca_ <= pc.pos0 + rlast; okb_ = cb_ <= pc.pos0 + rlast;                                                         \
             }                                                                                                                         \
+            if (KVV == 1u) {                                                                                                               \
+                if (oka_) (V0) = uvec2(RUE_PTR(RoU32, pc.vc, kv8_val(ca_, g) + vp8 * 4u).v[0], uint(RUE_PTR(RoU16, pc.vc, kv8_scl(ca_, g) + (vp8 >> 3) * 2u).v[0]));\
+                if (okb_) (V1) = uvec2(RUE_PTR(RoU32, pc.vc, kv8_val(cb_, g) + vp8 * 4u).v[0], uint(RUE_PTR(RoU16, pc.vc, kv8_scl(cb_, g) + (vp8 >> 3) * 2u).v[0]));\
+            } else if (KVV != 0u) {                                                                                                        \
+                if (oka_) (V0) = uvec2(uint(RUE_PTR(RoU16, pc.vc, kvf_val(KVV, ca_, g) + vp8 * 2u).v[0]), KVV == 2u ? uint(RUE_PTR(RoU16, pc.vc, kvf_scl(KVV, ca_, g) + (vp8 >> 3) * 2u).v[0]) : uint(RUE_PTR(RoU8, pc.vc, kvf_scl(KVV, ca_, g) + (vp8 >> 2)).v[0]));\
+                if (okb_) (V1) = uvec2(uint(RUE_PTR(RoU16, pc.vc, kvf_val(KVV, cb_, g) + vp8 * 2u).v[0]), KVV == 2u ? uint(RUE_PTR(RoU16, pc.vc, kvf_scl(KVV, cb_, g) + (vp8 >> 3) * 2u).v[0]) : uint(RUE_PTR(RoU8, pc.vc, kvf_scl(KVV, cb_, g) + (vp8 >> 2)).v[0]));\
+            } else {                                                                                                                  \
             if (oka_) (V0) = RUE_PTR(RoU32x2, pc.vc, ca_ * 1024u + g * 512u + vp8 * 8u).v[0];                                       \
             if (okb_) (V1) = RUE_PTR(RoU32x2, pc.vc, cb_ * 1024u + g * 512u + vp8 * 8u).v[0];                                       \
+            }                                                                                                                         \
         }                                                                                                                             \
     }
 
 #define STORE_TILE(BUF, KREG, V0, V1)                                                                                                \
     {                                                                                                                                \
-        shK[(BUF) * 16u * KS + (tid >> 5) * KS + (tid & 31u)] = (KREG);                                                              \
+        /* KVK / KVV != 0: the loads (K: 2 words + scale, V: 1 word + scale) are expanded to f16 words only here, after the products of the tile: the loads stay in flight behind them */ \
+        uvec4 kx_ = (KREG);                                                                                                           \
+        uvec2 v0x_ = (V0), v1x_ = (V1);                                                                                               \
+        if (KVK == 1u) kx_ = kv8_k8(kx_.xy, kx_.z); else if (KVK != 0u) kx_ = kvf_k8(KVK, kx_.x, kx_.z);                              \
+        if (KVV == 1u) { v0x_ = kv8_v4(v0x_.x, v0x_.y); v1x_ = kv8_v4(v1x_.x, v1x_.y); }                                             \
+        else if (KVV != 0u) { v0x_ = kvf_v4(KVV, v0x_.x, v0x_.y); v1x_ = kvf_v4(KVV, v1x_.x, v1x_.y); }                              \
+        shK[(BUF) * 16u * KS + (tid >> 5) * KS + (tid & 31u)] = kx_;                                                                 \
         [[unroll]] for (uint j_ = 0; j_ < 2u; j_++) {                                                                                \
             const uint ws_ = (j_ + vq) & 1u;                                                                                          \
-            const uint a_ = (ws_ == 0u) ? (V0).x : (V0).y;                                                                            \
-            const uint b_ = (ws_ == 0u) ? (V1).x : (V1).y;                                                                            \
+            const uint a_ = (ws_ == 0u) ? v0x_.x : v0x_.y;                                                                            \
+            const uint b_ = (ws_ == 0u) ? v1x_.x : v1x_.y;                                                                            \
             const uint rowb_ = (BUF) * 256u * VSW + (vp8 * 4u + 2u * ws_) * VSW + vm;                                                 \
             shV[rowb_] = (a_ & 0xFFFFu) | (b_ << 16);                                                                                 \
             shV[rowb_ + VSW] = (a_ >> 16) | (b_ & 0xFFFF0000u);                                                                       \
@@ -313,6 +341,55 @@ void main() {
     barrier();
     // ---- gate / quantise epilogue: staging of 16 rows x 32 floats per pair inside shK, the two waves of a pair one after the other ----
     const uint sbase = pair * 128u;
+    if (ROT != 0u) {
+        // V is stored rotated by the 64-point Walsh-Hadamard transform (kv_fmt.hpp): a block of 64 dims = two staged blocks of 32 (A: dims 32 (2 m), B: dims 32 (2 m + 1)); the 16 rows of A are kept in
+        // registers while B is staged, then per row the transform (lane stages s = 1 .. 16 on both, then the stage s = 32 across A and B, times 1/8: attn_merge.comp / attn_prep.comp, the same floats) and the gate
+        [[unroll]] for (uint ph = 0; ph < 2u; ph++) {
+            if (half_ == ph) {
+                [[unroll]] for (uint dpp = 0; dpp < 2u; dpp++) {
+                    float ova[16], ovb[16];
+                    [[unroll]] for (uint e = 0; e < 2u; e++) {
+                        const uint dtp = 2u * dpp + e;
+                        coopMatStore(o[2u * dtp], shK, sbase, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                        coopMatStore(o[2u * dtp + 1u], shK, sbase + 4u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                        [[unroll]] for (uint r = 0; r < 16u; r++) {
+                            const uint f = r * 32u + lane;
+                            const float ovv = uintBitsToFloat(shK[sbase + (f >> 2)][f & 3u]) / shL[pair * 16u + r];
+                            if (e == 0u) ova[r] = ovv; else ovb[r] = ovv;
+                        }
+                        subgroupMemoryBarrierShared();
+                        subgroupBarrier();
+                    }
+                    const uint dblk0 = half_ * 4u + 2u * dpp;
+                    [[unroll]] for (uint r = 0; r < 16u; r++) {
+                        float a = ova[r], b = ovb[r];
+                        for (uint st = 1u; st < 32u; st <<= 1) {
+                            const float pa = subgroupShuffleXor(a, st), pb = subgroupShuffleXor(b, st);
+                            a = (lane & st) != 0u ? pa - a : a + pa;
+                            b = (lane & st) != 0u ? pb - b : b + pb;
+                        }
+                        const float na = (a + b) * 0.125, nb = (a - b) * 0.125;
+                        const uint t = t0 + r;
+                        const bool ok = t >= rfirst && t <= rlast;
+                        const uint tc = min(t, pc.T - 1u);
+                        [[unroll]] for (uint e = 0; e < 2u; e++) {
+                            const uint dblk = dblk0 + e;
+                            const float ov = e == 0u ? na : nb;
+                            const float gate = pc.qraw.v[(tc * 16u + head) * 512u + 256u + dblk * 32u + lane];
+                            const float u = ok ? ov * (1.0 / (1.0 + exp(-gate))) : 0.0;
+                            if (ok && uint64_t(pc.opre) != 0ul) pc.opre.v[tc * 4096u + head * 256u + dblk * 32u + lane] = u;
+                            Act32Out ao = act32_block(u);
+                            if (ok) act32_store(ao, pc.oq, pc.od, pc.os_, t * 128u + head * 8u + dblk);
+                        }
+                    }
+                }
+            }
+            barrier();
+        }
+        return;
+    }
     [[unroll]] for (uint ph = 0; ph < 2u; ph++) {
         if (half_ == ph) {
             [[unroll]] for (uint dtp = 0; dtp < 4u; dtp++) {

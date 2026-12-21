@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(rue VERSION 1.2.0 LANGUAGES C CXX)
+project(rue VERSION 1.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,8 +23,13 @@ enable_testing()
 
 # Order = dependency order. A component is src/<name>/ with its own CMakeLists.txt defining target rue_<name>;
 # headers are included as "<name>/<file>.hpp" (include root is src/).
-set(RUE_ALL_COMPONENTS common json gguf quant tok ref draft vk kernels engine server cli)
+set(RUE_ALL_COMPONENTS common json gguf quant tok ref draft vk kernels engine nc server cli)
 string(REPLACE "," ";" _rue_want "${RUE_COMPONENTS}")
+# src/engine/api.cpp dispatches nemochonk files to rue_nc, which is configured after the engine: tell the engine up front whether it will exist.
+set(RUE_HAVE_NC OFF)
+if(EXISTS "${CMAKE_SOURCE_DIR}/src/nc/CMakeLists.txt" AND (NOT _rue_want OR "nc" IN_LIST _rue_want))
+  set(RUE_HAVE_NC ON)
+endif()
 foreach(c IN LISTS RUE_ALL_COMPONENTS)
   if(_rue_want AND NOT c IN_LIST _rue_want)
     continue()

@@ -160,7 +160,10 @@ struct RowRef {
 };
 // qn: f16 bits [16][256] of the row; kc, vc: f16 cache [cell][2][256]; gate: pointer to the row's raw projection [16][512] (gate at +256);
 // cells: the attended cells of the row (all kv heads share them).
-inline RowRef attn_row_ref(const uint16_t* qn, const uint16_t* kc, const uint16_t* vc, const float* gate, const std::vector<uint32_t>& cells) {
+// p_underflow (the 8-bit cache's tests): add the contribution the kernel's f16 probabilities cannot carry to the tolerance: a weight below 2^-25 (relative to the row maximum) rounds to zero in
+// P, so the cells that are not the maximum can lose up to n x 3.1e-8 x max|v| / l of the output. With the f16 cache the dominant cell's V is never zero, so this never matters there; the 8-bit cache
+// turns every value below half a step of its group into exactly 0, and a row whose dominant cell has V = 0 in a dim is then made of exactly these small weights (outputs of 1e-7 in a row of 785).
+inline RowRef attn_row_ref(const uint16_t* qn, const uint16_t* kc, const uint16_t* vc, const float* gate, const std::vector<uint32_t>& cells, bool p_underflow = false) {
   RowRef r;
   r.u.assign(4096, 0.0);
   r.mag.assign(4096, 0.0);
@@ -183,7 +186,7 @@ inline RowRef attn_row_ref(const uint16_t* qn, const uint16_t* kc, const uint16_
     }
     const double m = *std::max_element(s.begin(), s.end());
     double l = 0;
-    std::vector<double> o(256, 0.0), oa(256, 0.0);
+    std::vector<double> o(256, 0.0), oa(256, 0.0), vmax(256, 0.0);
     for (size_t i = 0; i < cells.size(); ++i) {
       const double pe = std::exp(s[i] - m);
       l += pe;
@@ -192,13 +195,14 @@ inline RowRef attn_row_ref(const uint16_t* qn, const uint16_t* kc, const uint16_
         const double x = pe * f16_to_f32(v[d]);
         o[d] += x;
         oa[d] += std::fabs(x);
+        vmax[d] = std::max(vmax[d], static_cast<double>(std::fabs(f16_to_f32(v[d]))));
       }
     }
     const double es = 4e-7 * sabs;
     for (int d = 0; d < 256; ++d) {
       const double sg = sigmoid_d(gate[h * 512 + 256 + d]);
       r.u[h * 256 + d] = o[d] / l * sg;
-      r.mag[h * 256 + d] = (6e-4 + 3.0 * es) * (oa[d] / l) * sg + 1e-7;
+      r.mag[h * 256 + d] = (6e-4 + 3.0 * es) * (oa[d] / l) * sg + 1e-7 + (p_underflow ? static_cast<double>(cells.size()) * 3.1e-8 * vmax[d] / l * sg : 0.0);
     }
   }
   return r;

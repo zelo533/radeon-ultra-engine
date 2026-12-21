@@ -172,9 +172,12 @@ void random_cells(GpuCore& core, uint32_t mask) {
     }
     a.upload(v.data(), a.size);
   };
+  // the 8-bit cache: random words are random int8 values and random finite f16 scales (a block of 4 cells = 2,176 bytes)
+  auto kv_unit = [](Fmt f) -> size_t { return f == kernels::kvf::F16 ? 1024 : kernels::kvf::block_bytes(f); };
+  auto kv_div = [](Fmt f) -> size_t { return f == kernels::kvf::F16 ? 1 : 4; };
   for (size_t l = 0; l < s.kv_k.size(); ++l) {
-    if (mask & 1u) fill(s.kv_k[l], 1024, 1, SIZE_MAX);
-    if (mask & 2u) fill(s.kv_v[l], 1024, 1, SIZE_MAX);
+    if (mask & 1u) fill(s.kv_k[l], kv_unit(s.config().kv.k), kv_div(s.config().kv.k), SIZE_MAX);
+    if (mask & 2u) fill(s.kv_v[l], kv_unit(s.config().kv.v), kv_div(s.config().kv.v), SIZE_MAX);
   }
   if (mask & 4u) fill(s.pooled_keys, 256, 4, core.capacity() / 4);
 }
@@ -228,8 +231,20 @@ Capture capture(GpuCore& core, uint32_t n) {
   const size_t nblocks = core.capacity() / 4;
   const uint32_t f0 = std::min(g_cap_from, n), f4 = f0 / 4;
   for (size_t l = 0; l < s.kv_k.size(); ++l) {
-    add(strf("K.%zu", l), Ty::F16, 1024, n - f0, s.kv_k[l], size_t(f0) * 1024);
-    add(strf("V.%zu", l), Ty::F16, 1024, n - f0, s.kv_v[l], size_t(f0) * 1024);
+    if (s.config().kv.compressed()) {   // the stored words of the cells (values and scales), see kv_read_raw
+      for (int kv = 0; kv < 2; ++kv) {
+        const Fmt f = kv ? s.config().kv.v : s.config().kv.k;
+        Buf b;
+        b.name = strf("%c.%zu", kv ? 'V' : 'K', l);
+        b.ty = Ty::Raw;
+        b.row_bytes = kv_record_bytes(f);
+        b.data = kv_read_raw(kv ? s.kv_v[l] : s.kv_k[l], f, f0, n - f0);
+        c.bufs.push_back(std::move(b));
+      }
+    } else {
+      add(strf("K.%zu", l), Ty::F16, 1024, n - f0, s.kv_k[l], size_t(f0) * 1024);
+      add(strf("V.%zu", l), Ty::F16, 1024, n - f0, s.kv_v[l], size_t(f0) * 1024);
+    }
     c.bufs[c.bufs.size() - 2].row_pos.clear();
     c.bufs.back().row_pos.clear();
     for (uint32_t r = f0; r < n; ++r) { c.bufs[c.bufs.size() - 2].row_pos.push_back(r); c.bufs.back().row_pos.push_back(r); }
@@ -1164,12 +1179,15 @@ int main(int argc, char** argv) {
         c.n = from;
         c.trunk = capture(core, from);
         const MtpState& st = mtp.state_ref();
-        c.k.resize(size_t(from) * 512);
-        c.v.resize(size_t(from) * 512);
+        {   // the draft block's cells as the stored words (f16: 512 words per cell; 8-bit: the 272 words of a cell's values and scales)
+          const std::vector<uint8_t> kr = kv_read_raw(st.kv_k, st.kv_format().k, 0, from), vr = kv_read_raw(st.kv_v, st.kv_format().v, 0, from);
+          c.k.resize(kr.size() / 2);
+          c.v.resize(vr.size() / 2);
+          if (!kr.empty()) std::memcpy(c.k.data(), kr.data(), kr.size());
+          if (!vr.empty()) std::memcpy(c.v.data(), vr.data(), vr.size());
+        }
         c.pooled.resize(size_t(from / 4) * 128);
         c.ring.resize(37 * 128);
-        st.kv_k.download(c.k.data(), c.k.size() * 2);
-        st.kv_v.download(c.v.data(), c.v.size() * 2);
         st.pooled.download(c.pooled.data(), c.pooled.size() * 2);
         st.idx_raw.download(c.ring.data(), c.ring.size() * 2);
         c.h.resize(8192);
@@ -1240,7 +1258,7 @@ int main(int argc, char** argv) {
               for (size_t i = 0; i < x.size(); ++i) if (x[i] != y[i]) { ++nd; if (first == SIZE_MAX) first = i / row; }
               if (nd) std::printf("    %s: %zu of %zu words differ, first row %zu\n", nm, nd, x.size(), first);
             };
-            cmpv("mtp K", a.k, b.k, 512); cmpv("mtp V", a.v, b.v, 512); cmpv("mtp pooled", a.pooled, b.pooled, 128); cmpv("mtp ring", a.ring, b.ring, 128);
+            cmpv("mtp K", a.k, b.k, kv_record_bytes(mtp.state_ref().kv_format().k) / 2); cmpv("mtp V", a.v, b.v, kv_record_bytes(mtp.state_ref().kv_format().v) / 2); cmpv("mtp pooled", a.pooled, b.pooled, 128); cmpv("mtp ring", a.ring, b.ring, 128);
             cmpv("dflash2 K ring", a.d2k, b.d2k, 256); cmpv("dflash2 V ring", a.d2v, b.d2v, 256);
             if (a.h != b.h) std::printf("    mtp h_keep differs\n");
             if (a.prop != b.prop) std::printf("    proposals differ\n");

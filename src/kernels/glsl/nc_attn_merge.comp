@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+#include "nc_exact.glsl"
+
+// nc_attn_merge: Mistral 5 Nano MQA, the chunk partials of nc_attn_part folded IN CHUNK ORDER into the head outputs, exactly as
+// nc::mqa_head's split-KV path (ggml_flash_attn_ext_reduce_partials): chunks with S = 0 are skipped; Mn = max(Mf, Mc);
+// so = expf(Mf - Mn); sn = expf(Mc - Mn); out = fma(out, so, vkq_c * sn); Sf = fma(Sf, so, Sc * sn); finally out *= 1/Sf
+// (correctly rounded). With one chunk this is also mqa_head's n_chunks = 1 result (so = 0, sn = 1). BIT-EXACT.
+// Output: the attention output [COLS][4096] (head h at h*256) as float (optional) and as act32 (the input of wo).
+// Grid: x = head (16), y = column; 256 threads = the head's 256 dims; wave w = act32 block w of the head.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform PC {
+    RoF32 part;       // [COLS][nchunks][16][260]
+    RwF32 out_;       // [COLS][4096] float (0 = skip)
+    uint64_t oq, od, os_;   // act32 of [COLS][4096]
+    uint nchunks;     // <= 1024
+    float one;
+} pc;
+
+const uint MAXC = 1024u;
+shared float sM[MAXC], sS[MAXC], sA[MAXC], sB[MAXC];
+
+void main() {
+    const uint d = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.x, col = gl_WorkGroupID.y;
+    const uint nch = min(pc.nchunks, MAXC);
+    nc_exp_init(d);
+    RoF32 base = RUE_PTR(RoF32, pc.part, (col * pc.nchunks * 16u + h) * 260u * 4u);
+    for (uint c = d; c < nch; c += 256u) {
+        sM[c] = base.v[c * 4160u + 256u];
+        sS[c] = base.v[c * 4160u + 257u];
+    }
+    barrier();
+    if (d == 0u) {   // running max before each chunk (sA) and after it (sB)
+        float Mf = uintBitsToFloat(0xff800000u);
+        for (uint c = 0; c < nch; c++) {
+            if (sS[c] == 0.0) continue;
+            const float Mn = max(Mf, sM[c]);
+            sA[c] = Mf;
+            sB[c] = Mn;
+            Mf = Mn;
+        }
+    }
+    barrier();
+    for (uint c = d; c < nch; c += 256u) {
+        if (sS[c] != 0.0) {
+            const float Mn = sB[c];
+            const float so = nc_expf(sA[c] - Mn);
+            const float sn = nc_expf(sM[c] - Mn);
+            sA[c] = so;
+            sB[c] = sn;
+        }
+    }
+    barrier();
+    float o = 0.0, Sf = 0.0;
+    for (uint c = 0; c < nch; c++) {
+        const float Sc = sS[c];
+        if (Sc == 0.0) continue;
+        const float so = sA[c], sn = sB[c];
+        o = fma(o, so, base.v[c * 4160u + d] * sn);
+        Sf = fma(Sf, so, Sc * sn);
+    }
+    if (Sf != 0.0) o = o * nc_rcp_rn(Sf);
+    if (uint64_t(pc.out_) != 0ul) pc.out_.v[col * 4096u + h * 256u + d] = o;
+    Act32Out ao = act32_block(o);
+    act32_store(ao, pc.oq, pc.od, pc.os_, col * 128u + h * 8u + (d >> 5));
+}

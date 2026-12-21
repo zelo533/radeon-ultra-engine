@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/common.hpp"
+#include "common/model_kind.hpp"
 #include "engine/api.hpp"
 
 namespace rue::cli {
@@ -36,9 +37,10 @@ class Args {
 };
 
 // Common engine options: --backend ref|gpu (required), --model, --ngram (default RUE_MODEL / RUE_NGRAM), --ctx, --threads,
-// --ref-mode ggml|float, --draft MODE. Checks that the files exist.
+// --ref-mode ggml|float, --draft MODE. Checks that the files exist and that the model's architecture is one the engine hosts.
 struct EngineSetup {
   std::string backend;
+  ModelKind kind = ModelKind::Qwen4;   // from the model file's general.architecture; the factories dispatch on it too
   engine::EngineOptions options;
 };
 EngineSetup engine_setup(const Args& a);

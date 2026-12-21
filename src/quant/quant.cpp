@@ -369,6 +369,7 @@ Fn decoder(Type t) {
     case Type::BF16: return dq_bf16;
     case Type::Q4_0: return dq_q4_0;
     case Type::Q8_0: return dq_q8_0;
+    case Type::MXFP4: return dequant_mxfp4;
     case Type::Q4_K: return dq_q4_k;
     case Type::Q5_K: return dq_q5_k;
     case Type::Q6_K: return dq_q6_k;

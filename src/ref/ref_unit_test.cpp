@@ -16,6 +16,8 @@
 #include "ref/a32.hpp"
 #include "ref/dump.hpp"
 #include "ref/ggml_math.hpp"
+#include "ref/nc_dump.hpp"
+#include "ref/nc_ref.hpp"
 #include "ref/ops.hpp"
 #include "ref/ref.hpp"
 #include "ref/state_io.hpp"
@@ -595,6 +597,104 @@ static void test_state_io() {
   if (std::system(cmd.c_str()) != 0) std::fprintf(stderr, "could not remove %s\n", dir);
 }
 
+// Mistral 5 Nano reference pieces that need no model: the padded cache length, the BF16 dot against its emulation (bit for
+// bit when the machine has the instruction), the x86 MXFP4 x Q8_0 order, the oracle-dump-to-tap conversion.
+static void test_nc_ref() {
+  CHECK(nc::padded_n_kv(1, 4096) == 256);
+  CHECK(nc::padded_n_kv(256, 4096) == 256);
+  CHECK(nc::padded_n_kv(257, 4096) == 512);
+  CHECK(nc::padded_n_kv(4000, 4096) == 4096);
+  CHECK(nc::padded_n_kv(100, 200) == 200);
+
+  std::mt19937 rng(7);
+  std::normal_distribution<float> nd(0.0f, 1.0f);
+  for (size_t n : {64u, 768u, 3072u, 4160u}) {
+    std::vector<uint16_t> a(n), b(n);
+    for (size_t i = 0; i < n; ++i) {
+      a[i] = gm::f32_to_bf16(nd(rng) * 0.05f);
+      b[i] = gm::f32_to_bf16(nd(rng) * 3.0f);
+    }
+    double exact = 0;
+    for (size_t i = 0; i < n; ++i) exact += static_cast<double>(gm::bf16_to_f32(a[i])) * gm::bf16_to_f32(b[i]);
+    const float hw = nc::dot_bf16_ggml(a.data(), b.data(), n), em = nc::dot_bf16_emul(a.data(), b.data(), n);
+    CHECK_NEAR(em, exact, 1e-4 * (1.0 + std::fabs(exact)));
+    if (nc::have_bf16_instructions()) CHECK(std::memcmp(&hw, &em, 4) == 0);
+  }
+
+  for (size_t nb : {2u, 24u, 25u, 128u}) {
+    const size_t n = nb * 32;
+    std::vector<uint8_t> w(nb * 17);
+    for (size_t b = 0; b < nb; ++b) {
+      w[b * 17] = static_cast<uint8_t>(118 + rng() % 8);
+      for (int j = 1; j < 17; ++j) w[b * 17 + j] = static_cast<uint8_t>(rng());
+    }
+    std::vector<float> x(n);
+    for (auto& v : x) v = nd(rng);
+    std::vector<gm::BlockQ8_0> q(nb);
+    gm::quantize_q8_0(x.data(), q.data(), n);
+    const uint8_t* qb = reinterpret_cast<const uint8_t*>(q.data());
+    std::vector<float> wf(n), xq(n);
+    quant::dequant_mxfp4(w.data(), wf.data(), nb);
+    gm::dequantize_q8_0(q.data(), xq.data(), n);
+    double exact = 0, mag = 0;
+    for (size_t i = 0; i < n; ++i) {
+      exact += static_cast<double>(wf[i]) * xq[i];
+      mag += std::fabs(static_cast<double>(wf[i]) * xq[i]);
+    }
+    const float x86 = nc::dot_mxfp4_q8_0_x86(w.data(), qb, n), gen = quant::vec_dot_mxfp4_q8_0(w.data(), qb, n);
+    CHECK_NEAR(x86, exact, 1e-6 * mag + 1e-30);
+    CHECK_NEAR(x86, gen, 1e-6 * mag + 1e-30);
+  }
+  {   // a hand-computed pair of blocks (exact in float, so it checks the nibble layout and scales, not the summation order)
+    std::vector<uint8_t> w(2 * 17, 0);
+    w[0] = 127;   // scale 2^-1 (e8m0 half)
+    w[17] = 127;
+    for (int j = 1; j < 17; ++j) w[j] = w[17 + j] = 0x11;   // every element = kvalues[1] = 1
+    std::vector<gm::BlockQ8_0> q(2);
+    for (int b = 0; b < 2; ++b) {
+      q[b].d = gm::f32_to_f16(1.0f);
+      for (int j = 0; j < 32; ++j) q[b].qs[j] = static_cast<int8_t>(j + 1);
+    }
+    // lane l of a block = sum of (4l+1 .. 4l+4) = 16l + 10; scaled by 0.5; two blocks -> 16l + 10 per lane
+    const float got = nc::dot_mxfp4_q8_0_x86(w.data(), reinterpret_cast<const uint8_t*>(q.data()), 64);
+    CHECK(got == 528.0f);   // sum over l of (16l + 10) = 448 + 80
+  }
+
+  // oracle dump -> taps: names "X-N" -> "LN.X", repeats get "#k", F16 data become float32
+  char tmpl[] = "/tmp/rue_nc_dump_XXXXXX";
+  const char* dir = mkdtemp(tmpl);
+  CHECK(dir != nullptr);
+  if (!dir) return;
+  const std::string od = std::string(dir) + "/oracle", ud = std::string(dir) + "/taps";
+  ::mkdir(od.c_str(), 0775);
+  ::mkdir((od + "/data").c_str(), 0775);
+  FILE* f = std::fopen((od + "/index.tsv").c_str(), "w");
+  std::fprintf(f, "pos\tname\top\tshape\tdtype\tfile\tsum\tmin\tmax\tord\tnan\tinf\tsrcs\tnote\n");
+  std::fprintf(f, "0\tl_out-0\tADD\t3x2x1x1\tf32\tdata/a.bin\t0\t0\t0\t0\t0\t0\t-\t-\n");
+  std::fprintf(f, "0\tnorm-1\tMUL\t2x1x1x1\tf16\tdata/b.bin\t0\t0\t0\t1\t0\t0\t-\t-\n");
+  std::fprintf(f, "0\tnorm-1\tMUL\t2x1x1x1\tf32\tdata/c.bin\t0\t0\t0\t2\t0\t0\t-\t-\n");
+  std::fprintf(f, "0\tresult_norm\tMUL\t2x1x1x1\tf32\t-\t0\t0\t0\t3\t0\t0\t-\t-\n");
+  std::fclose(f);
+  const float av[6] = {1, 2, 3, 4, 5, 6}, cv[2] = {7, 8};
+  const uint16_t bv[2] = {gm::f32_to_f16(0.5f), gm::f32_to_f16(-2.0f)};
+  f = std::fopen((od + "/data/a.bin").c_str(), "wb"); std::fwrite(av, 4, 6, f); std::fclose(f);
+  f = std::fopen((od + "/data/b.bin").c_str(), "wb"); std::fwrite(bv, 2, 2, f); std::fclose(f);
+  f = std::fopen((od + "/data/c.bin").c_str(), "wb"); std::fwrite(cv, 4, 2, f); std::fclose(f);
+  CHECK(nc::is_nc_oracle_dump(od));
+  CHECK(nc::oracle_to_taps(od, ud) == 3);
+  auto rows = read_index(ud);
+  CHECK(rows.size() == 3);
+  if (rows.size() == 3) {
+    CHECK(rows[0].name == "L0.l_out" && rows[1].name == "L1.norm" && rows[2].name == "L1.norm#1");
+    auto b1 = read_file_bytes(ud + "/" + rows[1].file);
+    CHECK(b1.size() == 8 && reinterpret_cast<const float*>(b1.data())[1] == -2.0f);
+    auto b0 = read_file_bytes(ud + "/" + rows[0].file);
+    CHECK(b0.size() == 24 && reinterpret_cast<const float*>(b0.data())[5] == 6.0f);
+  }
+  std::string cmd = std::string("rm -rf ") + dir;
+  if (std::system(cmd.c_str()) != 0) std::fprintf(stderr, "could not remove %s\n", dir);
+}
+
 int main() {
   test_ngram();
   test_rope();
@@ -609,6 +709,7 @@ int main() {
   test_dump_compare();
   test_act32();
   test_state_io();
+  test_nc_ref();
   std::printf("ref_unit_test: %d checks, %d failed\n", g_checks, g_bad);
   return g_bad ? 1 : 0;
 }

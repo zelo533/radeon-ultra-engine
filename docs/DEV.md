@@ -34,7 +34,8 @@ src/ref/              CPU reference forward pass (the model spec in code)
 src/draft/            drafters and the drafting policy, CPU side (DFlash2 reference, copy drafter, statistics)
 src/vk/               Vulkan core: device, arenas, pipelines, recording, profiling
 src/kernels/          GLSL compute kernels + their host-side registrations, CPU references, parity and bench tests (rue-kbench)
-src/engine/           model load, decode plan, prompt reading, drafting and verification, the Engine / Session implementation
+src/engine/           model load, decode plan, prompt reading, drafting and verification, the Engine / Session implementation; api.cpp picks the engine by the model file's architecture
+src/nc/               the second model family, Mistral 5 Nano (GGUF architecture `nemochonk`): a stub whose factories throw "not implemented yet"
 src/server/           HTTP API (OpenAI and Anthropic style)
 src/cli/              the `rue` program
 tools/                remote build tool (box), oracle tools, benchmark client and scripts, head study, replay tools

@@ -5,6 +5,9 @@
 // Parity against the double-precision reference (exact RoPE angle; the tolerances of attn_prep: 8e-6 of the rotated pair for floats, f16 cells 1.2e-3 relative).
 // Bit identity: with PF_HASH_OUT=<file> every variant appends "key hash" lines (FNV-1a of the f16 words of qn / K cell / V cell of each position, of each pooled
 // block, and of the final ring); run `parity pf_kv_dec` and `parity pf_kv` with the same file and check that every key has ONE value.
+// kvq8 = 1 (spec constant 16, both kernels): the K / V cells are written in the 8-bit layout of kernels/support/kv_q8.hpp, quantised from the f32 values; the checks are those of attn_prep
+// (the scale within an f16 ulp of amax / 127, the dequantised K within half a step of the double-precision value, V equal to the CPU twin of the quantiser, cells that are not written keep the
+// poison) and, because both kernels get the same data per (kind, position), the raw words of every cell must be equal in pf_kv and in pf_kv_dec (xcheck: bit-identity of prompt reading and decode).
 // Shape keys: pos (position of token 0), t (tokens). Both kernels see the same data per (kind, position).
 #include <cmath>
 #include <cstdio>
@@ -102,8 +105,18 @@ void hash_out(const char* who, const std::string& kind, const Data& d, const uin
   (void)who;
 }
 
+// the K cell of token t, head g, as the double reference computes it (rms * gamma, exact RoPE), and the tolerance of the f32 chain
+void k_exact(const Data& d, uint32_t t, uint32_t g, uint32_t pp, std::vector<double>& yr, std::vector<double>& tol) {
+  std::vector<double> y = rms_gamma(&d.k[static_cast<size_t>(t) * 512 + g * 256], d.knw.data(), 256);
+  yr = y;
+  rope_apply(yr, 0, pp);
+  tol.resize(256);
+  for (int e = 0; e < 256; ++e) tol[e] = (e < 64 ? 8e-6 * (std::fabs(y[e & 31]) + std::fabs(y[(e & 31) + 32])) : 3e-6 * std::fabs(y[e])) + 1e-9;
+}
+
 void define(KernelDef& k, bool dec) {
   if (dec) { k.shader = "attn_prep"; k.spec_axis("cols", 1, {1}, 1); }
+  k.spec_axis("kvq8", 16, {0, 1}, 0);   // 1: the 8-bit attention cache
   k.subgroup_axis("wave", {32}, 32);
   auto shp = [](int64_t pos, int64_t t) { return Params{{"pos", pos}, {"t", t}}; };
   for (auto s : {std::pair{0, 1}, {0, 4}, {0, 16}, {0, 100}, {1, 7}, {2, 6}, {3, 5}, {37, 40}, {35, 37}, {1000, 70}, {2096, 64}, {2099, 75}, {2097, 150}, {34, 80}, {2051, 33}, {100000, 9}, {5, 1}})
@@ -113,6 +126,7 @@ void define(KernelDef& k, bool dec) {
 
   k.generate = [dec](const GenCtx& c) {
     const uint32_t pos0 = c.shape.u32("pos"), T = c.shape.u32("t");
+    const bool q8 = c.variant.get("kvq8") != 0;
     const Data d = make_data(pos0, T, c.kind);
     const uint32_t nrows = pos0 + T, nblk = (nrows + 3) / 4, Tpad = (T + 15) / 16 * 16;
     Problem p;
@@ -128,8 +142,8 @@ void define(KernelDef& k, bool dec) {
     }
     add_buf(p, "ring", Role::Output, kIdxRing * 128 * 2, u16bytes(d.ring));
     add_buf(p, "qn", Role::Output, static_cast<size_t>(dec ? T : Tpad) * 4096 * (dec ? 4 : 2));
-    add_buf(p, "kc", Role::Output, static_cast<size_t>(nrows) * 1024);
-    add_buf(p, "vc", Role::Output, static_cast<size_t>(nrows) * 1024);
+    add_buf(p, "kc", Role::Output, q8 ? static_cast<size_t>(kv8::layer_bytes(static_cast<uint64_t>(nblk) * 4)) : static_cast<size_t>(nrows) * 1024);
+    add_buf(p, "vc", Role::Output, q8 ? static_cast<size_t>(kv8::layer_bytes(static_cast<uint64_t>(nblk) * 4)) : static_cast<size_t>(nrows) * 1024);
     add_buf(p, "pooled", Role::Output, static_cast<size_t>(nblk) * 256);
     add_buf(p, "iqh", Role::Output, static_cast<size_t>(dec ? 16 : Tpad) * 2 * 4 * 128 * 2);
     add_buf(p, "iqdbg", Role::Output, static_cast<size_t>(dec ? 16 : T) * 512 * 4);
@@ -227,8 +241,10 @@ void define(KernelDef& k, bool dec) {
         }
       }
       auto f16_out = [&](size_t buf, const std::vector<uint16_t>& v, const std::vector<double>& tol) { out.expected[buf].resize(v.size() * 2); std::memcpy(out.expected[buf].data(), v.data(), v.size() * 2); out.tol[buf] = tol; };
-      f16_out(B_KC, kc, ktol);
-      f16_out(B_VC, vc, vtol);
+      if (!q8) {
+        f16_out(B_KC, kc, ktol);
+        f16_out(B_VC, vc, vtol);
+      }
       f16_out(B_POOL, pooled, ptol);
       f16_out(B_RING, ring, std::vector<double>(ring.size(), 0.0));
       if (!dec) {
@@ -246,7 +262,8 @@ void define(KernelDef& k, bool dec) {
         out.tol[B_IQH].assign(out.expected[B_IQH].size() / 2, 0.0);
       }
     };
-    p.checks = {Check{B_RING, Elem::U16, 0, 0}, Check{B_KC, Elem::F16, 1e-9, 0.0}, Check{B_VC, Elem::F16, 1e-9, 0.0}, Check{B_POOL, Elem::F16, 1e-9, 0.0}};
+    p.checks = {Check{B_RING, Elem::U16, 0, 0}, Check{B_POOL, Elem::F16, 1e-9, 0.0}};
+    if (!q8) { p.checks.push_back(Check{B_KC, Elem::F16, 1e-9, 0.0}); p.checks.push_back(Check{B_VC, Elem::F16, 1e-9, 0.0}); }
     p.checks.push_back(dec ? Check{B_QN, Elem::F32, 1e-9, 0.0} : Check{B_QN, Elem::F16, 1e-9, 0.0});
     if (!dec) p.checks.push_back(Check{B_IQDBG, Elem::F32, 1e-9, 0.0});
     const std::string kind = c.kind;
@@ -261,8 +278,30 @@ void define(KernelDef& k, bool dec) {
       } else {
         qn16 = reinterpret_cast<const uint16_t*>(got[B_QN].data());
       }
+      if (q8) {
+        const uint8_t* kcb = got[B_KC].data();
+        const uint8_t* vcb = got[B_VC].data();
+        for (uint32_t cell = 0; cell < nblk * 4; ++cell)
+          for (uint32_t g = 0; g < 2; ++g) {
+            if (cell < pos0 || cell >= pos0 + T) {
+              if (!kv8_head_is_poison(kcb, cell, g) || !kv8_head_is_poison(vcb, cell, g)) return strf("8-bit cache: cell %u (head %u) is outside the chunk but was written", cell, g);
+              continue;
+            }
+            const uint32_t t = cell - pos0;
+            std::vector<double> yr, tol;
+            k_exact(*dd, t, g, cell, yr, tol);
+            if (const std::string m = kv8_check_head(kcb, cell, g, yr.data(), tol.data(), "K"); !m.empty()) return m;
+            if (const std::string m = kv8_check_twin(vcb, cell, g, &dd->v[static_cast<size_t>(t) * 512 + g * 256], "V"); !m.empty()) return m;
+          }
+        // bit-identity of prompt reading and decode: the same logical cell has the same raw words whichever kernel wrote it
+        for (uint32_t t = 0; t < T; ++t) {
+          const uint64_t h = kv8_cell_hash(vcb, pos0 + t, kv8_cell_hash(kcb, pos0 + t));
+          if (const std::string m = xcheck(strf("pf_kv / attn_prep 8-bit cell %s position %u", kind.c_str(), pos0 + t), h); !m.empty()) return m;
+        }
+      } else {
       hash_out(dec ? "dec" : "pf", kind, *dd, qn16, reinterpret_cast<const uint16_t*>(got[B_KC].data()), reinterpret_cast<const uint16_t*>(got[B_VC].data()),
                reinterpret_cast<const uint16_t*>(got[B_POOL].data()), reinterpret_cast<const uint16_t*>(got[B_RING].data()));
+      }
       if (dec) return {};
       if (std::getenv("PF_DUMP")) {
         const float* f = reinterpret_cast<const float*>(got[B_IQDBG].data());

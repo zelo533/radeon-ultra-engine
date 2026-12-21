@@ -24,6 +24,7 @@
 
 #include "common/common.hpp"
 #include "engine/api.hpp"
+#include "engine/api_impl.hpp"
 #include "engine/serve_sampler.hpp"
 #include "gguf/gguf.hpp"
 #include "ref/ref.hpp"
@@ -185,6 +186,6 @@ GenerateResult RefSession::generate(const SamplingParams& sampling, int max_toke
 
 }  // namespace
 
-std::unique_ptr<Engine> make_ref_engine(const EngineOptions& options) { return std::make_unique<RefEngine>(options); }
+std::unique_ptr<Engine> make_qwen4_ref_engine(const EngineOptions& options) { return std::make_unique<RefEngine>(options); }
 
 }  // namespace rue::engine

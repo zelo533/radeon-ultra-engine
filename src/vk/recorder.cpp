@@ -112,6 +112,20 @@ void Recorder::barrier_transfer() {
   ++stats_.barriers;
 }
 
+void Recorder::wait_host_event(VkEvent ev) {
+  if (!recording_) fail("recorder '%s': wait_host_event() outside begin()/end()", opts_.name.c_str());
+  VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+  mb.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+  mb.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+  mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+  mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+  VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+  di.memoryBarrierCount = 1;
+  di.pMemoryBarriers = &mb;
+  vkCmdWaitEvents2(cb_, 1, &ev, &di);
+  ++stats_.barriers;
+}
+
 void Recorder::copy(const Arena& src, size_t src_off, const Arena& dst, size_t dst_off, size_t bytes) {
   if (!recording_) fail("recorder '%s': copy() outside begin()/end()", opts_.name.c_str());
   VkBufferCopy c{src_off, dst_off, bytes};
@@ -211,6 +225,26 @@ Submitter::~Submitter() {
 void Submitter::submit(std::initializer_list<const Recorder*> recorders) {
   std::vector<const Recorder*> v(recorders);
   submit(std::span<const Recorder* const>(v.data(), v.size()));
+}
+
+void Submitter::submit_after(const Recorder& r, VkSemaphore wait, uint64_t value) {
+  if (wait == VK_NULL_HANDLE || value == 0) return submit(r);
+  if (pending_) fail("Submitter: submit() while the previous submission was not waited for");
+  if (!r.recorded()) fail("Submitter: recorder was not recorded (begin()/end())");
+  VkCommandBufferSubmitInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+  cb.commandBuffer = r.handle();
+  VkSemaphoreSubmitInfo w{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+  w.semaphore = wait;
+  w.value = value;
+  w.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+  VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+  si.waitSemaphoreInfoCount = 1;
+  si.pWaitSemaphoreInfos = &w;
+  si.commandBufferInfoCount = 1;
+  si.pCommandBufferInfos = &cb;
+  RUE_VK(vkResetFences(ctx_.device(), 1, &fence_));
+  RUE_VK(vkQueueSubmit2(ctx_.queue(), 1, &si, fence_));
+  pending_ = true;
 }
 
 void Submitter::submit(std::span<const Recorder* const> recorders) {

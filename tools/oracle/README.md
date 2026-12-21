@@ -14,6 +14,11 @@ Sources: `oracle_common.h` (shared), `oracle_tok.cpp`, `oracle_acts.cpp`, `oracl
 `pitfalls.sh` (the checks of section 5), `make_campaign_requests.py`, `make_long_request.py`, `node_table.py`,
 `cmp_top64.py`, `fixtures_src/` (torture.txt, mixed512.txt).
 
+Mistral 5 Nano: `oracle_ncops.cpp` (+ `oracle_ncops.cmake`, `oracle_ncops.sh`) links only ggml of the m5n tree
+(llama.cpp 77ea610b2, `$RUE_LAB/llamacpp/src-m5n`, override with `NC_LLAMACPP`), runs the nemochonk graph pieces on seeded
+inputs and writes `src/ref/testdata/ncops/*.bin`, the fixtures of the `ref_nc_ops` unit test. Needs no model, CPU only, ~20 s:
+`tools/box run KEY -- 'nice -n 19 bash $RUE_SRC/tools/oracle/oracle_ncops.sh'`, then fetch `ncops/*.bin` with `tools/box get`.
+
 Installed tools: `$RUE_LAB/oracle/bin/oracle_{tok,acts,logits}`. Fixtures: `$RUE_LAB/oracle/{tok,acts,logits,gen}`
 (1.1 GB in total). They are read-only inputs of the tests; regenerate them with the scripts in this directory.
 
@@ -34,6 +39,25 @@ Common options (all three tools): `--model F` (default `$RUE_MODEL`), `--ngram F
 `--ple`, `--shard`), `--threads N` (16), `--threads-batch N`, `--n-ctx N` (4096, raised automatically to fit the
 tokens), `--batch N` (512), `--load-mtp`, `--no-repack`, `--no-ngram`, `--flash-attn 0|1`, `--cache-type-k/-v`
 (default f16, like llama.cpp), `--quiet-llama`.
+
+### Mistral 5 Nano (nemochonk) build
+
+`ORACLE_TREE=m5n` builds the same three tools against the nemochonk tree (`$RUE_LLAMACPP_M5N`, default
+`$RUE_LAB/llamacpp/src-m5n`, 77ea610b2) with `-DORACLE_M5N=ON` into `$RUE_DEV/oracle-build-m5n` and installs them into
+`$RUE_LAB/oracle/m5n/bin`. In that build `--model` defaults to `$RUE_M5N_MODEL` (then `$RUE_MODEL`) and there is no n-gram
+shard. The default (qwen4) build is unchanged.
+
+```
+tools/box run KEY -- 'ORACLE_TREE=m5n ORACLE_INSTALL=1 bash $RUE_SRC/tools/oracle/build.sh'
+tools/box gpu KEY -n m5n-ref-fix -- 'M5N_MODEL=... bash $RUE_SRC/tools/oracle/make_fixtures_m5n.sh code prose mixed'
+tools/box gpu KEY -n m5n-ref-chk -- 'bash $RUE_SRC/tools/oracle/m5n_ref_check.sh MODEL $RUE_LAB/oracle/m5n OUT ggml code'
+```
+
+The full model is a 60 GB file map: jobs that load it go through the queue (`tools/box gpu`) even though they use only the
+CPU. Always pass `--no-repack` (the scripts do): the CPU repack would copy the MXFP4 experts into private memory and
+change their dot product; `nc_ref`'s Ggml mode follows the unrepacked `ggml_vec_dot_mxfp4_q8_0` (x86 AVX2 order).
+`rue-ref compare` recognises a nemochonk dump (`l_out-0` of shape 3x...) and converts its nodes to tap names
+(`X-N` -> `LN.X`, repeats `#k`).
 
 ### How the model is loaded (CPU only, with the n-gram table)
 

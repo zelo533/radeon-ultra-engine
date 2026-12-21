@@ -106,6 +106,7 @@ struct WorkspaceLayout {
   std::map<std::string, std::pair<uint64_t, uint64_t>> where;   // name -> (offset, bytes)
   uint64_t total = 0;                                           // arena bytes needed
   uint64_t sum = 0;                                             // bytes without any aliasing
+  uint64_t peak = 0;                                            // the most bytes alive at one stage (the lower bound of `total` for any layout)
 };
 // Pure function (no device): parity = one slot per name; else buffers with disjoint lifetimes share memory.
 WorkspaceLayout layout_workspace(const StepPlan& plan, bool parity);

@@ -22,6 +22,11 @@
 #include <random>
 #include <sstream>
 
+#include <execinfo.h>
+#include <unistd.h>
+
+#include <csignal>
+
 #include "common/common.hpp"
 #include "engine/gpu_core.hpp"
 #include "engine/verify_seq.hpp"
@@ -119,8 +124,15 @@ StateHash hash_state(GpuCore& core, uint32_t pos) {
   part("idx_raw", seq.idx_raw, 0, seq.idx_raw.size);
   const uint64_t nblocks = seq.config().kv_cells / 4;
   for (uint32_t l = 0; l < dims::n_attn; ++l) {
-    part(strf("kv_k.%u", l), seq.kv_k[l], 0, uint64_t(pos) * 1024);
-    part(strf("kv_v.%u", l), seq.kv_v[l], 0, uint64_t(pos) * 1024);
+    if (seq.config().kv.compressed()) {   // a compressed cache: the stored words of the cells [0, pos) (values and scales), neighbours in the last block excluded
+      for (int kv = 0; kv < 2; ++kv) {
+        const std::vector<uint8_t> raw = kv_read_raw(kv ? seq.kv_v[l] : seq.kv_k[l], kv ? seq.config().kv.v : seq.config().kv.k, 0, pos);
+        sh.parts.push_back({strf(kv ? "kv_v.%u" : "kv_k.%u", l), fnv(raw.data(), raw.size())});
+      }
+    } else {
+      part(strf("kv_k.%u", l), seq.kv_k[l], 0, uint64_t(pos) * 1024);
+      part(strf("kv_v.%u", l), seq.kv_v[l], 0, uint64_t(pos) * 1024);
+    }
     part(strf("pooled.%u", l), seq.pooled_keys, l * nblocks * 256, uint64_t(pos / 4) * 256);
   }
   return sh;
@@ -647,8 +659,24 @@ std::vector<CostRow> cost_table(Rig& rig, const std::vector<uint32_t>& ctx, int 
 
 }  // namespace
 
+namespace {
+void crash_backtrace(int sig) {   // RUE_BACKTRACE=1: where a crash happened (offsets for addr2line -e rue-wintest -f -C)
+  void* fr[48];
+  const int n = backtrace(fr, 48);
+  const char msg[] = "\nrue-wintest: fatal signal, backtrace:\n";
+  if (write(2, msg, sizeof msg - 1) < 0) {}
+  backtrace_symbols_fd(fr, n, 2);
+  std::signal(sig, SIG_DFL);
+  std::raise(sig);
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   try {
+    if (env_str("RUE_BACKTRACE") == "1") {
+      std::setvbuf(stdout, nullptr, _IOLBF, 0);
+      for (int sig : {SIGSEGV, SIGFPE, SIGABRT, SIGBUS}) std::signal(sig, crash_backtrace);
+    }
     if (env_str("RUE_MODEL").empty() || env_str("RUE_NGRAM").empty()) {
       std::printf("SKIP: RUE_MODEL / RUE_NGRAM are not set\n");
       return 77;

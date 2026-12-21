@@ -44,6 +44,12 @@ struct PrefillOptions {
   uint32_t poison_pattern = 0x7fc07fc0u;   // a quiet NaN as f32, f16 pair and bf16 pair, and out of range as an index (2.1e9)
   bool stage_cbs = false;         // test mode: the production (aliased) workspace, but one command buffer per stage, so that stage_hook sees the state after every single stage (rue-pfpoison --lifetime)
   bool parity = false;            // test mode: one command buffer per stage and a workspace without aliasing (stage_hook, any buffer readable / writable between stages)
+  // Contexts above 65,536 cells: the chunk is `chunk` or 2,048 (never smaller: the kernels pick other variants below 2,048 rows, which gives other floats), the first of (chunk, DFlash2), (2,048, DFlash2), (chunk, no
+  // DFlash2), (2,048, no DFlash2) whose workspace still leaves room for what the engine will allocate after it (`reserve_after`: the drafters, the checkpoint) within the device-memory budget (minus
+  // RUE_VRAM_RESERVE_MIB). With the last two the read is laid out without the DFlash2 tap arrays and dflash2_dropped() says so. Off (the chunk is `chunk`) when RUE_PREFILL_CHUNK is set. A context of at most
+  // 65,536 cells never changes the chunk.
+  bool auto_chunk = false;
+  uint64_t reserve_after = 0, reserve_dflash2 = 0;
 };
 
 struct PrefillStats {
@@ -69,6 +75,7 @@ class GpuPrefill {
   const PrefillPlan* running_plan() const { return running_plan_; }
   uint32_t capacity() const { return cap_; }
   uint64_t workspace_bytes() const;
+  bool dflash2_dropped() const { return d2_dropped_; }   // auto_chunk: the DFlash2 drafter does not fit beside the smallest workspace: the engine must not attach it (and the tap arrays are not kept)
 
   // Reads tokens[from, to) into the live sequence. Preconditions: seq.pos == from, seq.tokens == tokens[0, from), to <= kv capacity. `progress(done, total)` is
   // called before every chunk with the position reached (false = stop after the chunks already finished). Returns the position reached (== to when not cancelled).
@@ -111,6 +118,7 @@ class GpuPrefill {
   const PrefillPlan* last_plan() const { return last_plan_.get(); }
 
  private:
+  bool d2_dropped_ = false;
   struct Prepared;
   std::unique_ptr<Prepared> prepare(const std::vector<uint32_t>& all, uint32_t pos0, uint32_t T, uint32_t slot);
   void fill_rows(const std::vector<uint32_t>& all, uint32_t pos0, uint32_t T, uint32_t slot) const;

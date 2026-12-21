@@ -1,5 +1,6 @@
 // CPU-only tests of the engine: stage validator, workspace aliasing, n-gram hash rule, state layout, step layout, checksum.
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include "engine/head_fingerprint.hpp"
 #include "engine/head_kappa.hpp"
 #include "engine/host_step.hpp"
+#include "engine/kv_cache.hpp"
 #include "engine/loader.hpp"
 #include "engine/manifest.hpp"
 #include "engine/plan.hpp"
@@ -396,6 +398,161 @@ void test_widths_by_use() {
 
 }  // namespace
 
+// the 8-bit attention cache: format choice and limits, layout invariants, the CPU twin of the quantiser (kernels/support/kv_q8.hpp)
+static void test_kv8() {
+  namespace kv8 = kernels::kv8;
+  // choice of the format and the limits of the contexts
+  CHECK(parse_kv_format("f16") == KvFmt{} && parse_kv_format("q8") == (KvFmt{kernels::kvf::Q8, kernels::kvf::Q8, true}) && parse_kv_format("q8-norot") == (KvFmt{kernels::kvf::Q8, kernels::kvf::Q8, false}));
+  CHECK(parse_kv_format("q8q4") == (KvFmt{kernels::kvf::Q8, kernels::kvf::Q4, true}) && parse_kv_format("nvfp4") == (KvFmt{kernels::kvf::NVFP4, kernels::kvf::NVFP4, true}));
+  CHECK(parse_kv_format("f16-rot") == (KvFmt{kernels::kvf::F16, kernels::kvf::F16, true}) && kv_format_name(parse_kv_format("nvfp4-norot")) == "nvfp4-norot" && kv_format_name(parse_kv_format("q8q4")) == "q8q4");
+  bool threw = false;
+  try { parse_kv_format("f32"); } catch (const std::exception&) { threw = true; }
+  CHECK(threw);
+  if (std::getenv("RUE_KV") == nullptr || std::string(std::getenv("RUE_KV")).empty()) CHECK(parse_kv_format("auto") == KvFmt{} && parse_kv_format("") == KvFmt{});
+  auto refused = [](uint32_t cells) { try { kv_check_cells(cells); } catch (const std::exception&) { return true; } return false; };
+  CHECK(!refused(65536) && !refused(131072) && refused(131076) && !refused(4));
+  CHECK(idx_select_ept(16384) == 16 && idx_select_ept(16385) == 32 && idx_select_ept(32768) == 32);
+  // sizes: a block of 4 cells is 2,176 bytes (53.1 % of the f16 block of 4,096); 131,072 cells = 1,360 MiB for K and V of 10 layers
+  CHECK(kv_layer_bytes(kernels::kvf::F16, 65536) == 65536ull * 1024 && kv_layer_bytes(kernels::kvf::Q8, 131072) == 32768ull * 2176 && kv_layer_bytes(kernels::kvf::Q8, 4) == 2176);
+  CHECK(2 * 10 * kv_layer_bytes(kernels::kvf::Q8, 131072) == 1360ull << 20);
+  CHECK(kv_layer_bytes(kernels::kvf::Q4, 131072) == 32768ull * 1152 && kv_layer_bytes(kernels::kvf::NVFP4, 4) == 1152 && kv_layer_bytes(kernels::kvf::F16, 131072) == 128ull << 20);
+  // layout: every (cell, head) has 256 value bytes and 16 scale bytes inside its block, no two overlap, together they fill the block
+  std::vector<int> owner(kv8::kBlockBytes, 0);
+  bool inside = true;
+  for (uint32_t c = 0; c < 4; ++c)
+    for (uint32_t h = 0; h < 2; ++h) {
+      const uint64_t v = kv8::value_offset(c, h), s = kv8::scale_offset(c, h);
+      inside = inside && v + 256 <= kv8::kScaleOff && s >= kv8::kScaleOff && s + 16 <= kv8::kBlockBytes;
+      for (uint32_t i = 0; i < 256; ++i) owner[v + i]++;
+      for (uint32_t i = 0; i < 16; ++i) owner[s + i]++;
+    }
+  CHECK(inside && std::all_of(owner.begin(), owner.end(), [](int o) { return o == 1; }));
+  CHECK(kv8::value_offset(4, 0) == kv8::kBlockBytes && kv8::scale_offset(7, 1) == 1 * kv8::kBlockBytes + kv8::kScaleOff + 7 * 16);
+  // quantiser: the scale is f16(amax / 127) (one multiply by f32(1/127)), q within half a step of x, |q| <= 127, a zero group stays zero, equal inputs give equal words
+  kernels::Rng rng(7);
+  int bad_err = 0, bad_range = 0, bad_scale = 0;
+  for (int t = 0; t < 2000; ++t) {
+    float x[32];
+    int8_t q[32];
+    const double sc = std::pow(10.0, rng.uniform(-6, 4));
+    for (float& v : x) v = static_cast<float>(rng.normal() * sc);
+    if (t % 7 == 0) x[rng.below(32)] *= 40.f;
+    const uint16_t sb = kv8::quant_group(x, q);
+    const float d = kernels::f16_to_f32(sb);
+    float amax = 0;
+    for (float v : x) amax = std::max(amax, std::fabs(v));
+    if (std::fabs(d - amax / 127.f) > amax / 127.f * 1.0e-3f + 4e-8f) ++bad_scale;
+    for (int i = 0; i < 32; ++i) {
+      if (q[i] < -127 || q[i] > 127) ++bad_range;
+      // half a step, plus (only where the scale is a subnormal f16 and rounded down, amax / d > 127) the clamp at 127
+      if (d > 0 && std::fabs(x[i] - kv8::dequant_f32(q[i], sb)) > (0.5f * d + std::max(0.f, amax - 127.f * d)) * 1.001f + 1e-7f * std::fabs(x[i])) ++bad_err;
+    }
+  }
+  if (bad_err || bad_range || bad_scale) std::fprintf(stderr, "kv8 quantiser: %d values off by more than half a step, %d out of range, %d scales off\n", bad_err, bad_range, bad_scale);
+  CHECK(bad_err == 0 && bad_range == 0 && bad_scale == 0);
+  float zeros[32] = {};
+  int8_t qz[32];
+  CHECK(kv8::quant_group(zeros, qz) == 0 && std::all_of(qz, qz + 32, [](int8_t v) { return v == 0; }));
+  // a whole cell through the layout and back: the dequantised f16 words are what dequant_f16 gives, and the neighbours are untouched
+  std::vector<uint8_t> blk(kv8::kBlockBytes, 0xCD);
+  float cell[256];
+  for (float& v : cell) v = static_cast<float>(rng.normal());
+  kv8::store_cell_head(blk.data(), 2, 1, cell);
+  uint16_t back[256];
+  kv8::load_cell_head_f16(blk.data(), 2, 1, back);
+  bool close = true;
+  for (int i = 0; i < 256; ++i) close = close && std::fabs(kernels::f16_to_f32(back[i]) - cell[i]) < 0.02;
+  CHECK(close);
+  CHECK(kv8::value_offset(2, 0) + 256 <= kv8::kScaleOff && blk[kv8::value_offset(2, 0)] == 0xCD && blk[kv8::scale_offset(3, 1)] == 0xCD);
+}
+
+
+// the compressed attention caches (kernels/support/kv_fmt.hpp): rotation, quantisers, layouts
+static void test_kvf() {
+  namespace kvf = kernels::kvf;
+  // the rotation is the Sylvester Hadamard matrix H (entries (-1)^popcount(i & j) / sqrt(n)), orthonormal and its own inverse
+  kernels::Rng rng(0x4b56);
+  for (uint32_t n : {64u, 256u}) {
+    float x[256], y[256];
+    for (uint32_t i = 0; i < n; ++i) x[i] = static_cast<float>(rng.normal() * 3.0);
+    std::copy(x, x + n, y);
+    kvf::wht(y, n);
+    double worst = 0, e0 = 0, e1 = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      double a = 0;
+      for (uint32_t j = 0; j < n; ++j) a += ((__builtin_popcount(i & j) & 1) ? -1.0 : 1.0) * x[j];
+      a /= std::sqrt(double(n));
+      worst = std::max(worst, std::fabs(a - y[i]));
+      e0 += double(x[i]) * x[i];
+      e1 += double(y[i]) * y[i];
+    }
+    CHECK(worst < 2e-5);
+    CHECK(std::fabs(e0 - e1) < 1e-4 * e0);
+    kvf::wht(y, n);
+    double back = 0;
+    for (uint32_t i = 0; i < n; ++i) back = std::max(back, std::fabs(double(y[i]) - x[i]));
+    CHECK(back < 2e-5);
+  }
+  // layouts: every (cell, head) has its value bytes and 16 scale bytes inside its block, no two overlap, together they fill the block
+  for (kvf::Fmt f : {kvf::Q8, kvf::Q4, kvf::NVFP4}) {
+    std::vector<int> owner(kvf::block_bytes(f), 0);
+    bool inside = true;
+    for (uint32_t c = 0; c < 4; ++c)
+      for (uint32_t h = 0; h < 2; ++h) {
+        const uint64_t v = kvf::value_offset(f, c, h), sc = kvf::scale_offset(f, c, h);
+        inside = inside && v + kvf::value_bytes(f) <= kvf::scale_off(f) && sc >= kvf::scale_off(f) && sc + 16 <= kvf::block_bytes(f);
+        for (uint64_t b = v; b < v + kvf::value_bytes(f) && b < owner.size(); ++b) ++owner[b];
+        for (uint64_t b = sc; b < sc + 16 && b < owner.size(); ++b) ++owner[b];
+      }
+    CHECK(inside && std::all_of(owner.begin(), owner.end(), [](int o) { return o == 1; }));
+    CHECK(kvf::value_offset(f, 4, 0) == kvf::block_bytes(f) && kvf::layer_bytes(f, 131072) == 32768ull * kvf::block_bytes(f));
+  }
+  // UE4M3: every byte decodes and encodes back to itself (the decoded value is half of the real one: the encoder takes the real one)
+  bool ue_ok = true;
+  for (uint32_t b = 1; b < 0x78; ++b) ue_ok = ue_ok &&   // (bytes 0x78 .. 0x7E: the encoder's ceiling is 0x7E for everything from 2^8)
+     kvf::f32_to_ue4m3(2.0f * kvf::ue4m3_to_f32(static_cast<uint8_t>(b))) == b;
+  CHECK(ue_ok && kvf::f32_to_ue4m3(0.f) == 0 && kvf::f32_to_ue4m3(1e9f) == 0x7E && kvf::ue4m3_to_f32(0) == 0.f);
+  // q4: the largest value (with its sign) is code 0 (-8 * d with d = max / -8) and every value is within half a step
+  bool q4_ok = true, fp4_ok = true;
+  for (int t = 0; t < 200; ++t) {
+    float x[32];
+    const double sc = t % 5 == 0 ? 1000.0 : t % 7 == 0 ? 0.05 : 1.0;
+    for (int i = 0; i < 32; ++i) x[i] = static_cast<float>(rng.normal() * sc);
+    uint8_t n[32];
+    const uint16_t sb = kvf::quant_group_q4(x, n);
+    const float d = kernels::f16_to_f32(sb);
+    float amax = 0, mx = 0;
+    for (int i = 0; i < 32; ++i) if (amax < std::fabs(x[i])) { amax = std::fabs(x[i]); mx = x[i]; }
+    int im = 0;
+    for (int i = 0; i < 32; ++i) if (std::fabs(x[i]) == amax) { im = i; break; }
+    q4_ok = q4_ok && n[im] == 0 && std::fabs(d * -8.0f - mx) <= std::fabs(mx) * 1e-3f;
+    // half a step; a value of the sign opposite to the extreme can sit at +8 and is clamped to +7 (one step)
+    for (int i = 0; i < 32; ++i) q4_ok = q4_ok && n[i] <= 15 && std::fabs(x[i] - float(int(n[i]) - 8) * d) <= 1.0f * std::fabs(d) * 1.002f + 1e-7f * std::fabs(x[i]);
+    float xf[16];
+    for (int i = 0; i < 16; ++i) xf[i] = x[i];
+    uint8_t nf[16];
+    const uint8_t ue = kvf::quant_group_nvfp4(xf, nf);
+    const float raw = 2.0f * kvf::ue4m3_to_f32(ue);   // the real scale
+    for (int i = 0; i < 16; ++i) {
+      const float v = float(kvf::kE2M1x2[nf[i]]) * 0.5f * raw;
+      fp4_ok = fp4_ok && nf[i] <= 15 && std::fabs(xf[i] - v) <= raw * 1.001f + 1e-7f * std::fabs(xf[i]) + 1e-12f;
+    }
+  }
+  CHECK(q4_ok);
+  CHECK(fp4_ok);
+  // store / read back through a block: the dequantised values are within the format's error of the input, in the cell and head asked for; the neighbours keep their poison
+  for (kvf::Fmt f : {kvf::Q8, kvf::Q4, kvf::NVFP4}) {
+    std::vector<uint8_t> blk(kvf::block_bytes(f), 0xCD);
+    float cell[256];
+    for (int i = 0; i < 256; ++i) cell[i] = static_cast<float>(rng.normal() * 2.0);
+    kvf::store_cell_head(f, blk.data(), 2, 1, cell);
+    double num = 0, den = 0;
+    for (uint32_t i = 0; i < 256; ++i) { const double v = kvf::dequant_f32(f, blk.data(), 2, 1, i); num += (v - cell[i]) * (v - cell[i]); den += double(cell[i]) * cell[i]; }
+    CHECK(std::sqrt(num / den) < (f == kvf::Q8 ? 0.01 : f == kvf::Q4 ? 0.12 : 0.15));
+    CHECK(blk[kvf::value_offset(f, 2, 0)] == 0xCD && blk[kvf::scale_offset(f, 3, 1)] == 0xCD);
+  }
+}
+
 int main() {
   test_widths_by_use();
   test_window_sampling();
@@ -407,6 +564,8 @@ int main() {
   test_split_groups();
   test_checksum();
   test_head_table();
+  test_kv8();
+  test_kvf();
   std::printf("engine unit test: %d checks, %d failed\n", g_checks, g_fail);
   return g_fail ? 1 : 0;
 }

@@ -8,7 +8,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <cmath>
+#include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 
 namespace rue::engine {
@@ -109,12 +112,62 @@ std::unique_ptr<DeviceModel> DeviceModel::load(vk::Context& ctx, const gguf::Fil
   if (const int keep = static_cast<int>(env_long("RUE_IC_RESIDENT_HC", 1)); keep > 0 && vk::icache::enabled())
     po.resident = [keep](const ManifestEntry& e) { return e.layer >= 0 && e.layer < keep && e.role.compare(0, 3, "hc_") == 0; };
   dm->plan_ = plan_model(model, mo, po);
+  uint64_t avail = ctx.device_memory_available(opts.reserve);
+  {
+    // weights that do not fit: the routed experts of the last layers stay in system memory (LoadOptions::host_weights_mib)
+    uint64_t want = 0;
+    if (opts.host_weights_mib > 0) want = static_cast<uint64_t>(opts.host_weights_mib) << 20;
+    else if (opts.host_weights_mib < 0 && dm->plan_.total_bytes + opts.rest_bytes > avail) want = dm->plan_.total_bytes + opts.rest_bytes + opts.optional_bytes - avail;
+    if (want > 0) {
+      std::map<int, uint64_t> by_layer;   // routed-expert bytes of each layer
+      uint64_t experts = 0;
+      for (const ManifestEntry& e : dm->plan_.manifest.entries)
+        if (e.where == Where::Device && e.expert && e.layer >= 0) {
+          by_layer[e.layer] += (e.tensor->nbytes + 255) / 256 * 256;
+          experts += e.tensor->nbytes;
+        }
+      const uint64_t must = dm->plan_.total_bytes + opts.rest_bytes > avail && opts.host_weights_mib <= 0 ? dm->plan_.total_bytes + opts.rest_bytes - avail : want;   // without the optional parts
+      if (must > experts)
+        throw Error(strf("device memory is short: the model needs %.2f GiB on the card (%.2f GiB with the sequence state and workspaces), the card has %.2f GiB available after a %.0f MiB reserve; "
+                         "even with every routed expert (%.2f GiB) in system memory it does not fit: this model needs a card with at least %.0f GiB",
+                         dm->plan_.total_bytes / 1073741824.0, (dm->plan_.total_bytes + opts.rest_bytes) / 1073741824.0, avail / 1073741824.0, opts.reserve / 1048576.0,
+                         experts / 1073741824.0, std::ceil((dm->plan_.total_bytes + opts.rest_bytes - experts + opts.reserve) / 1073741824.0 / 0.97)));
+      // (the card size named above is for the weights, the state and the workspaces; the optional parts are not counted in it)
+      want = std::min(want, experts);   // the optional parts do not make the load fail: with all experts moved they are left out as they always were when they do not fit
+      std::set<int> chosen;
+      uint64_t got = 0;
+      for (auto it = by_layer.rbegin(); it != by_layer.rend() && got < want; ++it) {
+        chosen.insert(it->first);
+        got += it->second;
+      }
+      po.host = [chosen](const ManifestEntry& e) { return e.expert && e.layer >= 0 && chosen.count(e.layer) != 0; };
+      dm->plan_ = plan_model(model, mo, po);
+      rep.host_layers = static_cast<int>(chosen.size());
+      if (opts.host_weights_mib > 0)
+        RUE_WARN("--offload %ld: the routed experts of %zu layers (%.2f GiB) stay in system memory and are read over PCIe, so decoding is slower", opts.host_weights_mib, chosen.size(),
+                 dm->plan_.host_bytes / 1073741824.0);
+      else
+        RUE_WARN("weights do not fit the card (%.2f GiB + %.2f GiB of state and workspaces%s, %.2f GiB available): the routed experts of %zu layers (%.2f GiB) stay in system memory "
+                 "and are read over PCIe, so decoding is slower (--offload off refuses instead)",
+                 (dm->plan_.total_bytes + dm->plan_.host_bytes) / 1073741824.0, opts.rest_bytes / 1073741824.0,
+                 opts.optional_bytes ? strf(" + %.2f GiB for the drafters asked for", opts.optional_bytes / 1073741824.0).c_str() : "", avail / 1073741824.0, chosen.size(),
+                 dm->plan_.host_bytes / 1073741824.0);
+    }
+  }
   rep.plan_s = now_s() - t0;
   const ModelPlan& plan = dm->plan_;
   rep.arenas = plan.arenas.size();
   rep.arena_bytes = plan.total_bytes;
+  rep.host_weight_bytes = plan.host_bytes;
   {
-    uint64_t avail = ctx.device_memory_available(opts.reserve);
+    if (plan.host_bytes) {   // the system-memory arenas must fit the host heap the card can map
+      uint64_t host_free = 0;
+      for (const vk::HeapInfo& h : ctx.heap_budgets())
+        if (!h.device_local) host_free = std::max<uint64_t>(host_free, h.budget > h.usage ? h.budget - h.usage : 0);
+      if (plan.host_bytes + (1ull << 30) > host_free)
+        throw Error(strf("system memory is short for the weights that do not fit the card: %.2f GiB needed, %.2f GiB available to the card (plus 1 GiB kept free)",
+                         plan.host_bytes / 1073741824.0, host_free / 1073741824.0));
+    }
     // The card gives the memory of a process that has just ended back about 0.1 s after its exit: an engine that is restarted at once would find it short. Wait up to 3 s for it.
     for (int i = 0; i < 60 && plan.total_bytes > avail; ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -125,9 +178,9 @@ std::unique_ptr<DeviceModel> DeviceModel::load(vk::Context& ctx, const gguf::Fil
       for (const vk::HeapInfo& h : ctx.heap_budgets())
         if (h.device_local) heaps += strf(" [heap %u: size %.2f GiB, budget %.2f GiB, in use %.2f GiB]", h.index, h.size / 1073741824.0, h.budget / 1073741824.0, h.usage / 1073741824.0);
       throw Error(strf("device memory is short: the model needs %.2f GiB in %zu arenas, the card has %.2f GiB available after a %.0f MiB reserve (short by %.2f GiB);%s "
-                       "close other GPU programs or lower RUE_VRAM_RESERVE_MIB",
+                       "close other GPU programs or lower RUE_VRAM_RESERVE_MIB%s",
                        plan.total_bytes / 1073741824.0, plan.arenas.size(), avail / 1073741824.0, opts.reserve / 1048576.0,
-                       (plan.total_bytes - avail) / 1073741824.0, heaps.c_str()));
+                       (plan.total_bytes - avail) / 1073741824.0, heaps.c_str(), opts.host_weights_mib == 0 ? " (--offload off: no expert weights in system memory)" : ""));
     }
   }
 
@@ -142,10 +195,10 @@ std::unique_ptr<DeviceModel> DeviceModel::load(vk::Context& ctx, const gguf::Fil
   for (size_t a = 0; a < plan.arenas.size(); ++a) {
     vk::Arena::Options ao;
     ao.bytes = static_cast<size_t>(plan.arenas[a].used);
-    ao.kind = vk::Arena::Kind::Device;
+    ao.kind = plan.arenas[a].host ? vk::Arena::Kind::DeviceToHost : vk::Arena::Kind::Device;   // host: cached system memory the card reads over PCIe
     ao.prefer_mapped = true;
-    ao.name = plan.arenas[a].resident ? std::string("resident-hc") : strf("weights%zu", a);
-    ao.stream = !plan.arenas[a].resident;   // every weight is read once per token: it need not push other data out of the Infinity Cache
+    ao.name = plan.arenas[a].resident ? std::string("resident-hc") : plan.arenas[a].host ? strf("weights%zu-host", a) : strf("weights%zu", a);
+    ao.stream = !plan.arenas[a].resident && !plan.arenas[a].host;   // every weight is read once per token: it need not push other data out of the Infinity Cache
     dm->arenas_.push_back(std::make_unique<vk::Arena>(ctx, ao));
   }
   rep.direct_mapped = !dm->arenas_.empty() && dm->arenas_[0]->direct_mapped_vram();
@@ -188,7 +241,6 @@ std::unique_ptr<DeviceModel> DeviceModel::load(vk::Context& ctx, const gguf::Fil
   std::atomic<uint64_t> conv_ns{0}, conv_bytes{0}, up_bytes{0};
   std::mutex staged_mu, err_mu;
   std::string first_error;
-  const bool host_visible = dm->arenas_.empty() || dm->arenas_[0]->host_visible();
   auto worker = [&] {
     std::vector<uint8_t> bounce;
     try {
@@ -210,7 +262,7 @@ std::unique_ptr<DeviceModel> DeviceModel::load(vk::Context& ctx, const gguf::Fil
           payload = bounce.data();
         }
         vk::Arena& ar = *dm->arenas_[dt.arena];
-        if (host_visible) {
+        if (ar.host_visible()) {
           std::memcpy(ar.host(dt.alloc.offset + static_cast<size_t>(c.off)), payload, static_cast<size_t>(c.len));
         } else {
           std::lock_guard<std::mutex> lk(staged_mu);   // the staged path shares one staging buffer

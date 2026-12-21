@@ -29,7 +29,7 @@ static void serve_usage() {
 
 int cmd_serve(int argc, char** argv, int from) {
   Args a(argc, argv, from,
-         {"backend", "model", "ngram", "ctx", "threads", "ref-mode", "draft", "drafter", "window-rows", "host", "port", "slots", "key-file", "default-effort", "served-model-name"},
+         {"backend", "model", "ngram", "ctx", "threads", "ref-mode", "draft", "drafter", "window-rows", "kv", "offload", "host", "port", "slots", "key-file", "default-effort", "served-model-name"},
          {"quiet", "help", "h", "allow-special-in-messages", "no-infinity-cache", "infinity-cache"});
   if (a.flag("help") || a.flag("h")) {
     serve_usage();
@@ -74,6 +74,7 @@ int cmd_serve(int argc, char** argv, int from) {
   {
     gguf::File f = gguf::File::open(es.options.model);
     tk = std::make_unique<tok::Tokenizer>(tok::Tokenizer::load(f));
+    bo.architecture = std::string(f.get_string("general.architecture"));   // picks the chat format
   }
   RUE_INFO("rue serve: engine %s ready in %.1f s, context %d tokens, %d slot(s), effort default %s", eng->name().c_str(), now_s() - t0,
            eng->context_length(), sc.slots, server::effort_name(sc.default_effort));

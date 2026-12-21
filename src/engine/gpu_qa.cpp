@@ -543,26 +543,37 @@ int main(int argc, char** argv) {
       else fail("usage: rue-gpuqa --mode stab|det|edge|text [--tokens N] [--prompt code|think] [--kv CELLS]");
     }
     if (mode == "edge") return run_edge("");
-    if (mode == "ctxcheck") {   // regression check of the context limit: must throw before the card is touched
-      bool threw = false;
-      try {
-        GpuCoreOptions o;
-        o.kv_cells = 131072;
-        GpuCore c(o);
-      } catch (const std::exception& e) {
-        threw = true;
-        std::printf("ctx 131072: refused (%s)\n", e.what());
-      }
-      EngineOptions eo;
-      eo.context = 70000;
-      bool threw2 = false;
-      try {
-        std::unique_ptr<Engine> eng = make_gpu_engine(eo);
-      } catch (const std::exception&) {
-        threw2 = true;
-      }
-      std::printf("ctx check: GpuCore 131072 %s, Engine 70000 %s\n", threw ? "refused" : "ACCEPTED", threw2 ? "refused" : "ACCEPTED");
-      return (threw && threw2) ? 0 : 1;
+    if (mode == "ctxcheck") {   // regression check of the context limits: every refusal must come before the card is touched
+      // every cache format: at most 131,072 cells. The cache format "auto" is f16 (RUE_KV overrides it).
+      auto refused = [](const char* what, auto&& f) {
+        bool threw = false;
+        try {
+          f();
+        } catch (const std::exception& e) {
+          threw = true;
+          std::printf("%s: refused (%s)\n", what, e.what());
+        }
+        if (!threw) std::printf("%s: ACCEPTED\n", what);
+        return threw;
+      };
+      bool ok = true;
+      ok &= refused("GpuCore 131076 with the f16 cache", [] { GpuCoreOptions o; o.kv_cells = 131076; o.kv = "f16"; GpuCore c(o); });
+      ok &= refused("GpuCore 131076 with the 8-bit cache", [] { GpuCoreOptions o; o.kv_cells = 131076; o.kv = "q8"; GpuCore c(o); });
+      ok &= refused("GpuCore 1000000 with auto", [] { GpuCoreOptions o; o.kv_cells = 1000000; GpuCore c(o); });
+      ok &= refused("Engine 131080 with the f16 cache", [] { EngineOptions eo; eo.context = 131080; eo.kv = "f16"; std::unique_ptr<Engine> eng = make_gpu_engine(eo); });
+      ok &= refused("Engine 131073 with the 8-bit cache", [] { EngineOptions eo; eo.context = 131073; eo.kv = "q8"; std::unique_ptr<Engine> eng = make_gpu_engine(eo); });
+      ok &= refused("kv format 'f32'", [] { parse_kv_format("f32"); });
+      ok &= refused("kv format 'q4'", [] { parse_kv_format("q4"); });
+      // the choices that must be accepted (decided without the card)
+      const bool env_set = !env_str("RUE_KV").empty();
+      auto check = [&](const char* what, bool cond) { std::printf("%s: %s\n", what, cond ? "ok" : "WRONG"); ok &= cond; };
+      check("f16 cache is not compressed, not rotated", !parse_kv_format("f16").compressed() && !parse_kv_format("f16").rot);
+      check("q8 is rotated, q8-norot is not", parse_kv_format("q8").rot && !parse_kv_format("q8-norot").rot);
+      if (!env_set) check("auto is f16", !parse_kv_format("auto").compressed());
+      try { kv_check_cells(65536); kv_check_cells(131072); kv_check_cells(4); std::printf("kv_check_cells accepts 65536, 131072 and 4: ok\n"); }
+      catch (const std::exception& e) { std::printf("kv_check_cells refused an allowed size: %s\n", e.what()); ok = false; }
+      std::printf("ctx check: %s\n", ok ? "all limits as specified" : "FAILED");
+      return ok ? 0 : 1;
     }
     if (mode == "sess") return run_sess(which, ntok);
     GpuCoreOptions go;

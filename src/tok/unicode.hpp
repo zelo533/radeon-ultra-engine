@@ -39,4 +39,8 @@ int cpt_byte(uint32_t cpt);   // -1 when cpt is not one of the 256 characters
 // cpts in, lengths (in codepoints) of the successive pieces out; they add up to cpts.size().
 void pretokenize_qwen35(const uint32_t* cpts, size_t n, std::vector<uint32_t>& lengths);
 
+// The pre-tokenizer of tokenizer.ggml.pre = "tekken" / "pixtral" (num3 = false: every digit alone) and "tekken-num3"
+// (num3 = true: digit runs in right-aligned groups of three), in pretok_tekken.cpp. Same contract as above.
+void pretokenize_tekken(const uint32_t* cpts, size_t n, bool num3, std::vector<uint32_t>& lengths);
+
 }  // namespace rue::tok::uni

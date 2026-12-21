@@ -7,6 +7,7 @@
 
 #include "common/common.hpp"
 #include "engine/gpu_core.hpp"
+#include "engine/plan.hpp"
 
 namespace rue::engine {
 
@@ -23,7 +24,48 @@ GpuPrefill::GpuPrefill(GpuCore& core, const PrefillOptions& opts) : core_(core),
   pcfg_.kv_cells = core.capacity();
   pcfg_.taps = opts_.taps;
   pcfg_.mtp = opts_.mtp;
+  // the indexer scores of a chunk are made in groups of idx_group rows (score buffer = group x blocks floats): 1,024 rows up to 65,536 cells as always; above it 512, so that the buffer stays what it was (64 MiB:
+  // 32,768 blocks x 512 rows instead of 128 MiB). Rows are independent and a group is a multiple of 16 rows: the results do not depend on the group. RUE_PF_IDXGROUP sets it.
+  if (core.capacity() > 65536) pcfg_.idx_group = 512;
+  if (const std::string e = env_str("RUE_PF_IDXGROUP"); !e.empty()) pcfg_.idx_group = static_cast<uint32_t>(std::stoul(e));
   const double t0 = now_s();
+  if (opts_.auto_chunk) {
+    // Contexts above 65,536 cells. The candidates, in the order of preference: the chunk as asked (4,096) and 2,048, with the DFlash2 drafter, then without it (its tap arrays are not kept either). A chunk of 2,048 reads
+    // 7 % slower and gives the same output as one of 4,096 (research/q4ctx/RESULT.md); a smaller one gives other floats (the kernels pick other variants below 2,048 rows) and is never chosen.
+    const uint64_t avail = core.ctx().device_memory_available(GpuCore::optional_reserve());
+    const uint32_t top = cap_;
+    bool chosen = false;
+    for (int pass = 0; pass < (opts_.taps ? 2 : 1) && !chosen; ++pass) {
+      const bool with_d2 = pass == 0;
+      for (uint32_t c : {top, 2048u}) {
+        if (c > top) continue;
+        pcfg_.cap_tokens = c;
+        pcfg_.taps = opts_.taps && with_d2;
+        ChunkSpec s;
+        s.T = c;
+        s.pos0 = 2040;
+        s.superset = true;
+        const uint64_t total = layout_workspace(build_prefill_plan(core.model(), core.seq(), pcfg_, s)->plan, opts_.parity).total;
+        const uint64_t after = opts_.reserve_after - (with_d2 ? 0 : std::min(opts_.reserve_after, opts_.reserve_dflash2));
+        if (opts_.verbose) std::fprintf(stderr, "gpu: prefill: chunk %u%s: workspace %.0f MiB + %.0f MiB for the drafters and the checkpoint, %.0f MiB available\n", c, with_d2 ? "" : " without DFlash2", total / 1048576.0, after / 1048576.0, avail / 1048576.0);
+        if (total + after <= avail) {
+          cap_ = c;
+          d2_dropped_ = !with_d2 && opts_.taps;
+          chosen = true;
+          break;
+        }
+      }
+    }
+    if (!chosen) {   // nothing fits: the smallest of the chunks without DFlash2 (the drafters' own checks then say what does not fit)
+      cap_ = std::min<uint32_t>(top, 2048u);
+      d2_dropped_ = opts_.taps;
+    }
+    if (d2_dropped_) opts_.taps = false;
+    pcfg_.cap_tokens = cap_;
+    pcfg_.taps = opts_.taps;
+    if (cap_ != top || d2_dropped_)
+      std::fprintf(stderr, "gpu: prefill: the context of %u cells leaves room for chunks of %u tokens%s (RUE_PREFILL_CHUNK sets it)\n", core.capacity(), cap_, d2_dropped_ ? " and no DFlash2 drafter" : "");
+  }
   // the workspace is laid out from the SUPERSET plan (every stage kind of a chunk that crosses position 2,051)
   {
     ChunkSpec s;

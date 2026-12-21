@@ -38,9 +38,39 @@ tensor types occur. The device holds 14.35 GiB of weights plus the extra arrays 
 | DFlash2 drafter (optional file) | Q8_0, BF16 | 584 MiB plus plans (section 9.3) |
 
 Per sequence the card holds the recurrent state and rings (1,422.6 MiB at a 65,536-cell context, 433 MiB at 16,384): for each Gated DeltaNet
-layer the state matrix and a convolution ring; for each attention layer the K and V cells (f16), a ring of raw indexer keys and the pooled keys of
+layer the state matrix and a convolution ring; for each attention layer the K and V cells (f16, or 8-bit with `--kv q8`, below), a ring of raw indexer keys and the pooled keys of
 completed 4-cell blocks. Every history ring is indexed by absolute position (`slot = position mod ring_len`) and has `history + 33` entries; this is
 what lets a window write ahead without destroying history: the slack is sized for a window of 32 rows, and `--window-rows` selects 1 to 16 (section 9.2).
+
+### 2.1 The attention cache format (`--kv`) and the context of 131,072 tokens
+
+`--kv f16|q8|q8q4|nvfp4|auto` (`RUE_KV`) chooses the format of the K and V cells; `auto` and the default are `f16`, the lossless cache of v1.2.0. **Every format serves up to 131,072 cells**: `idx_select` runs with
+32 scores per thread above 16,384 blocks (65,536 cells) and with 16 below it, so that a context of at most 65,536 cells runs the plans of v1.2.0 unchanged, buffers included (a longer context also reads the
+prompt's indexer scores in groups of 512 rows instead of 1,024, which keeps that buffer at 64 MiB).
+
+The other formats store blocks of 4 cells (the unit the indexer selects) as small integer codes with one scale per group, and rotate: the keys and the queries by a normalised Walsh-Hadamard transform of
+the whole head (256 values), the values by one of 64 values (llama.cpp's attention rotation, `self_k_rot` / `self_v_rot`: the Sylvester matrix, `H x H = I`; the rotation spreads the outliers of a
+head over all its values, so that a scale per group fits all of them), after the RoPE; the attention output of a head is rotated back (the same 64-point transform) before the gate. The scores `q . k` are invariant.
+
+| `--kv` | K | V | bytes per block of 4 cells (K + V) | share of f16 |
+|---|---|---|---|---|
+| `f16` | f16 | f16 | 4,096 + 4,096 | 100 % |
+| `q8` | int8, f16 scale per 32 dims | the same | 2,176 + 2,176 | 53 % |
+| `q8q4` | int8, f16 scale per 32 dims | 4 bits (llama.cpp q4_0: scale = value of the largest magnitude / -8), f16 scale per 32 dims | 2,176 + 1,152 | 41 % |
+| `nvfp4` | E2M1 4-bit values, UE4M3 scale per 16 dims (llama.cpp NVFP4, no second-level scale) | the same | 1,152 + 1,152 | 28 % |
+
+`-norot` after a name leaves the rotation out (`q8-norot` is the 8-bit cache of the branch `tune/kv8`), `-rot` adds it (`f16-rot` is the rotation alone, for measuring). NVFP4 is an emulation: the card has no FP4 hardware,
+the nibbles are stored and decoded in the shaders (the scales are exact UE4M3 values, the products are exact in f32). The layouts, the quantisers and the transform are in `src/kernels/support/kv_fmt.hpp` (CPU twin, header
+documents the byte layout), `src/kernels/glsl/include/kv_fmt.glsl` and `kv_fmt_w.glsl` (readers, writers). The writers (`attn_prep` for decode steps, windows and the draft block, `pf_kv` for prompt reading) quantise the
+f32 values they computed, with the same butterfly (decode: shared memory and subgroup shuffles; prompt reading: registers and shuffles; the same floats); the readers dequantise at the load: `attn_part` (decode) uses
+`code * d` in f32 (the lane's partial score times the scale, the weights times the scale), `pf_attn2` (prompt reading) `f16(code * d)` for the matrix cores; `attn_merge` and the epilogue of `pf_attn2` rotate the output back.
+The draft block's cache follows the trunk's format. The formats other than `f16` are lossy: their output is not bit-equal to the f16 cache's (`research/q4ctx/RESULT.md` has what they cost).
+
+### 2.2 Weights that do not fit the card (`--offload`), and the card
+
+`plan_model` (`src/engine/manifest.cpp`) can place the routed-expert tensors (`ffn_{gate,up,down}_exps`, 83 % of the weights) of chosen layers in arenas of their own (`PlanOptions::host`, `ArenaPlan::host`); `DeviceModel::load` allocates those from cached system memory (`Arena::Kind::DeviceToHost`, a host-visible type the card can read) and the kernels read them through the same 64-bit buffer addresses as any weight: no kernel knows where a tensor lives, so the output is bit-identical to the all-VRAM load. A decode token reads 8 of the 256 experts of a layer, so the cost is the share of the experts that is on the host over the PCIe link (PCIe 4.0 x16 on the tested box; a smaller link, as on the RX 7600, would cost more). Which layers: the last ones, as many as are missing: the loader compares `plan.total_bytes + rest` with the device-memory budget minus the reserve (`Context::device_memory_available`), where `rest` is the engine's own estimate of the sequence state, head and workspaces (1.8 GiB plus 20.2 KiB per cell, from the measured card use of the tested card) and, only when layers have to move anyway, the drafters asked for. The optional parts check their room before they allocate (`GpuCore::require_device_memory`), at every context when weights are on the host or `RUE_VRAM_LIMIT_MIB` is set. `README.md` has the measured cost on emulated 16, 12 and 8 GB cards.
+
+The card is found by `vk/gpu_family.cpp` (Navi 31 / 32 / 33 by PCI id or RADV name) and everything else comes from Vulkan: memory heaps and budgets (`VK_EXT_memory_budget`), limits, subgroup sizes 32 and 64, cooperative-matrix types. `RUE_VRAM_LIMIT_MIB` caps the device-local heap the context reports and every allocation against it (emulating a smaller card; `vram_limit_gpu` tests it). No kernel parameter, plan or heuristic reads the compute-unit count or the memory size (the sources were searched for both); the sizes of grids come from the problem, and the drafting policy's cost table (`round_loop.cpp`) is a measurement of the tested card.
 
 ## 3. The activation format (act32)
 

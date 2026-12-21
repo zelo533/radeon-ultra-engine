@@ -3,6 +3,34 @@
 All notable changes are listed here, newest first. Versioning: see "Versioning" in `README.md`.
 Every number names its conditions: Radeon RX 7900 XT 20 GB, Mesa RADV 26.3.1, model file `Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_S-00001-of-00002.gguf` with the n-gram table named in `docs/MODEL-FILES.md`, stock clock and voltage, power cap 253 W, greedy sampling, 700 generated tokens, through `rue serve`, client `tools/bench/rue_speed.py`, release gate of 2026-12-14 unless stated otherwise.
 
+## [1.3.0] - 2026-12-20
+
+A second model, Ministral 5 Nano (NemoChonk-Nano-95B-A7B-Preview), in the same binary; a context of 131,072 tokens for Qwen4; the first support for RDNA3 cards other than the one it was written on (emulated, not run on them). Every Qwen4 text hash of 1.2.0 is unchanged at the default context and with the f16 cache: the bench (`e3bc162ed7275c33`) and the server prompts under every draft mode, greedy and sampled (`research/q4ctx/RESULT.md`; the gate of this release: `docs/RELEASE-v1.3.0.md`).
+
+### Added
+- **Ministral 5 Nano** (`general.architecture` `nemochonk`; `src/nc`, `research/m5n/`): the model's gated-delta-product and attention-with-token-indexer blocks, latent mixture of experts in MXFP4, three residual streams, the Mistral tokenizer and chat format (`src/tok/chat_mistral*.cpp`), exact copy drafting (`--draft auto|copy|none`; `mtp` and `dflash2` are refused with the reason), a context of 131,072 tokens (the default), and state checkpoints that make a conversation read only its new tokens. The 48 GB of experts are served from a VRAM cache, a host-memory tier the card reads, and CPU kernels. `rue serve`, `rue generate`, `rue info` pick the engine by the file's architecture. Tools: `rue-ncgpu`, `rue-ncqa`.
+- **`recipes/ministral5-nano/`**: the recipe that makes the model file from the original checkpoint (download, convert, remove the refusal direction, quantise to Q8_0 + MXFP4), with the tools, the pinned versions, the licence note and the measured refusal and KL numbers. No weights are part of the repository.
+- **RDNA3 cards other than the 7900 XT**: the device is the first RDNA3 desktop card (Navi 31 / 32 / 33: `src/vk/gpu_family.cpp`) instead of PCI id `0x744c` only; another device named with `RUE_DEVICE` is used with a warning. `rue-vkinfo` shows the family, the compute-unit count the driver reports (information only) and the memory limit. `RUE_VRAM_LIMIT_MIB` makes the engine see a smaller card (heap, budget and allocations are capped).
+- **`--offload auto|off|MIB`** (Qwen4): weights that do not fit the card keep the routed experts of the last layers in system memory (the card reads them over PCIe), as many layers as are missing; the text is bit-identical to the all-VRAM text. `off` refuses with the memory numbers.
+- `--ctx` up to 131,072 with the f16 cache (`idx_select` with 32 scores per thread above 16,384 blocks; the plans of a context of at most 65,536 cells are 1.2.0's). The indexer was checked against its CPU reference on real text up to position 131,000; planted facts at 2, 25, 50 and 90 % of a 118,000-token text are found.
+- `--kv q8 | q8q4 | nvfp4` (and `-norot` / `-rot` forms): compressed attention caches (int8, int8 K with 4-bit V, emulated NVFP4) with llama.cpp's Walsh-Hadamard rotation of keys, queries and values. Lossy, opt-in; `f16` stays the default and is bit-identical to 1.2.0. `docs/ARCHITECTURE.md` 2.1.
+- Tools: `rue-prefillparity --mode idxcheck`, `rue-iq` (the multiple-choice test with a long reference text read once and the state restored per question), `rue-kvab --kv --control --cellstats`, `RUE_WS_DUMP`, `RUE_WS_PACK`, `RUE_PF_IDXGROUP`.
+
+### Changed
+- The sequence state of a context above 65,536 cells no longer allocates its last arena whole (131,072 cells: 2,742.6 MiB instead of 4,191.6 MiB on the card).
+- Above 65,536 cells the prompt-read chunk is 4,096 or 2,048 tokens, whichever leaves room for the drafters (a chunk of 2,048 reads about 5 % slower), and a drafter that does not fit beside the other buffers is refused with the reason (`--draft auto` then drafts with what fits: at 131,072, MTP and the copy drafter) instead of spilling into host memory. The same check runs at every context when weights are in system memory or `RUE_VRAM_LIMIT_MIB` is set.
+- `--kv` and `--offload` are refused for Mistral 5 Nano (one cache format, its own expert tiers); `RUE_KV` is ignored for it.
+- `docs/`, `AGENTS.md` and `README.md` cover both models and the card question; the research notes carry no personal names or lab paths.
+
+### Fixed
+- The ctest wrapper of the kv8 work split every argument that contains a `;` (`--cases "a,b;c,d"` of six card tests).
+
+### Measured (RX 7900 XT, Mesa RADV 26.3.1, the card tuned as in `docs/CARD-TUNING.md` unless noted)
+- Qwen4 at 131,072 tokens (f16): plain 286 tokens per second at depth 0, 225 at 16,000, 258 at 64,000, 255 at 118,000; code with `--draft auto` 592 / 436 / 451 / 416, thinking text 393 / 359 / 354 / 362; reading 6,432 / 5,990 / 5,778; card 19,256 MiB plain, 19,832 `auto`. In-process benchmark 282.6, hash `e3bc162ed7275c33`. The same hashes as 1.2.0 in 38 server cells.
+- Ministral 5 Nano: decode 60.6 to 62.8 (bench, 4,096 tokens of context), 73 to 75 (code) and 66 to 68 (edits) in the spec bench, 86 to 91 with copy drafting on edits; reading 467 tokens per second at 4,096; needles at 117,800 tokens 8 of 8.
+- Emulated cards (`RUE_VRAM_LIMIT_MIB`, same text as the full card): Qwen4 plain 176 (16 GB), 96 (12 GB), 66 (8 GB) tokens per second against 285; Ministral decode 55, 49, 43 against 61.
+- Tests: `ctest -L unit` 27 of 27; the card suites 85 of 85 (decode, QA, round, MTP, DFlash2, window 35; prefill and kernel 11; poison 19; `gpu_kv128k_*` 4; `kvf_*` 16); `docs/RELEASE-v1.3.0.md` has the table.
+
 ## [1.2.0] - 2026-12-18
 
 Prompt reading is 6.7 % faster and drafting 2 to 7 % faster. Every text hash of 1.1.0 is unchanged: all eight prompts, all four drafters, greedy and sampled, and the plain benchmark (`e3bc162ed7275c33`). The figures below were measured on 2026-12-18 against 1.1.0 on the same card in one session, interleaved, stock clock and voltage.

@@ -118,6 +118,7 @@ ModelPlan plan_model(const gguf::File& model, const ManifestOptions& mo, const P
   plan.arena_of.assign(m.entries.size(), -1);
   plan.slot_of.assign(m.entries.size(), -1);
   std::map<int, Unit> units;
+  std::map<int, Unit> host_units;
   std::vector<uint32_t> resident_items;
   for (uint32_t i = 0; i < m.entries.size(); ++i) {
     const ManifestEntry& e = m.entries[i];
@@ -126,67 +127,72 @@ ModelPlan plan_model(const gguf::File& model, const ManifestOptions& mo, const P
       resident_items.push_back(i);
       continue;
     }
-    Unit& u = units[e.layer];
+    Unit& u = (po.host && po.host(e)) ? host_units[e.layer] : units[e.layer];
     u.layer = e.layer;
     u.items.push_back(i);
     u.bytes += align_up_u64(e.tensor->nbytes, kTensorAlign);
   }
-  // best fit decreasing over units
-  std::vector<Unit*> order;
-  for (auto& kv : units) order.push_back(&kv.second);
-  std::stable_sort(order.begin(), order.end(), [](const Unit* a, const Unit* b) { return a->bytes > b->bytes; });
-  std::vector<std::vector<Unit*>> bins;
-  std::vector<uint64_t> fill;
-  for (Unit* u : order) {
-    if (u->bytes > po.arena_bytes)
-      throw Error(strf("layer unit %d needs %.1f MiB, more than one arena (%.1f MiB)", u->layer, u->bytes / 1048576.0, po.arena_bytes / 1048576.0));
-    int best = -1;
-    for (size_t b = 0; b < bins.size(); ++b)
-      if (fill[b] + u->bytes <= po.arena_bytes && (best < 0 || po.arena_bytes - fill[b] < po.arena_bytes - fill[static_cast<size_t>(best)])) best = static_cast<int>(b);
-    if (best < 0) {
-      bins.emplace_back();
-      fill.push_back(0);
-      best = static_cast<int>(bins.size() - 1);
-    }
-    bins[static_cast<size_t>(best)].push_back(u);
-    fill[static_cast<size_t>(best)] += u->bytes;
-  }
-  // inside an arena: units in layer order (global last), tensors in file order
-  for (auto& b : bins) std::sort(b.begin(), b.end(), [](const Unit* x, const Unit* y) { return (x->layer < 0 ? 1000 : x->layer) < (y->layer < 0 ? 1000 : y->layer); });
-  // arenas in order of their first layer, so the plan reads front to back
-  std::vector<size_t> aorder(bins.size());
-  for (size_t i = 0; i < aorder.size(); ++i) aorder[i] = i;
-  std::sort(aorder.begin(), aorder.end(), [&](size_t x, size_t y) {
-    auto key = [&](size_t i) { return bins[i].front()->layer < 0 ? 1000 : bins[i].front()->layer; };
-    return key(x) < key(y);
-  });
-  for (size_t bi : aorder) {
-    ArenaPlan ap;
-    uint64_t off = 0;
-    for (Unit* u : bins[bi]) {
-      ap.layers.push_back(u->layer);
-      for (uint32_t ei : u->items) {
-        const gguf::Tensor& t = *m.entries[ei].tensor;
-        PlacedTensor pt;
-        pt.entry = ei;
-        pt.offset = off;
-        pt.bytes = t.nbytes;
-        if (po.use_codecs && (!po.use_codec || po.use_codec(m.entries[ei]))) {
-          const quant::LtlCodec* c = quant::ltl_codec(t.type);
-          if (c && c->tile_bytes && t.nbytes % c->tile_bytes == 0) pt.codec = c;
-        }
-        off += align_up_u64(t.nbytes, kTensorAlign);
-        plan.arena_of[ei] = static_cast<int32_t>(plan.arenas.size());
-        plan.slot_of[ei] = static_cast<int32_t>(ap.tensors.size());
-        plan.payload_bytes += t.nbytes;
-        if (pt.codec) plan.converted_bytes += t.nbytes;
-        ap.tensors.push_back(pt);
+  // best fit decreasing over units; `host` units go to arenas of their own (ArenaPlan::host)
+  auto pack = [&](std::map<int, Unit>& units_in, bool host) {
+    std::vector<Unit*> order;
+    for (auto& kv : units_in) order.push_back(&kv.second);
+    std::stable_sort(order.begin(), order.end(), [](const Unit* a, const Unit* b) { return a->bytes > b->bytes; });
+    std::vector<std::vector<Unit*>> bins;
+    std::vector<uint64_t> fill;
+    for (Unit* u : order) {
+      if (u->bytes > po.arena_bytes)
+        throw Error(strf("layer unit %d needs %.1f MiB, more than one arena (%.1f MiB)", u->layer, u->bytes / 1048576.0, po.arena_bytes / 1048576.0));
+      int best = -1;
+      for (size_t b = 0; b < bins.size(); ++b)
+        if (fill[b] + u->bytes <= po.arena_bytes && (best < 0 || po.arena_bytes - fill[b] < po.arena_bytes - fill[static_cast<size_t>(best)])) best = static_cast<int>(b);
+      if (best < 0) {
+        bins.emplace_back();
+        fill.push_back(0);
+        best = static_cast<int>(bins.size() - 1);
       }
+      bins[static_cast<size_t>(best)].push_back(u);
+      fill[static_cast<size_t>(best)] += u->bytes;
     }
-    ap.used = off;
-    plan.total_bytes += off;
-    plan.arenas.push_back(std::move(ap));
-  }
+    // inside an arena: units in layer order (global last), tensors in file order
+    for (auto& b : bins) std::sort(b.begin(), b.end(), [](const Unit* x, const Unit* y) { return (x->layer < 0 ? 1000 : x->layer) < (y->layer < 0 ? 1000 : y->layer); });
+    // arenas in order of their first layer, so the plan reads front to back
+    std::vector<size_t> aorder(bins.size());
+    for (size_t i = 0; i < aorder.size(); ++i) aorder[i] = i;
+    std::sort(aorder.begin(), aorder.end(), [&](size_t x, size_t y) {
+      auto key = [&](size_t i) { return bins[i].front()->layer < 0 ? 1000 : bins[i].front()->layer; };
+      return key(x) < key(y);
+    });
+    for (size_t bi : aorder) {
+      ArenaPlan ap;
+      ap.host = host;
+      uint64_t off = 0;
+      for (Unit* u : bins[bi]) {
+        ap.layers.push_back(u->layer);
+        for (uint32_t ei : u->items) {
+          const gguf::Tensor& t = *m.entries[ei].tensor;
+          PlacedTensor pt;
+          pt.entry = ei;
+          pt.offset = off;
+          pt.bytes = t.nbytes;
+          if (po.use_codecs && (!po.use_codec || po.use_codec(m.entries[ei]))) {
+            const quant::LtlCodec* c = quant::ltl_codec(t.type);
+            if (c && c->tile_bytes && t.nbytes % c->tile_bytes == 0) pt.codec = c;
+          }
+          off += align_up_u64(t.nbytes, kTensorAlign);
+          plan.arena_of[ei] = static_cast<int32_t>(plan.arenas.size());
+          plan.slot_of[ei] = static_cast<int32_t>(ap.tensors.size());
+          plan.payload_bytes += t.nbytes;
+          if (pt.codec) plan.converted_bytes += t.nbytes;
+          ap.tensors.push_back(pt);
+        }
+      }
+      ap.used = off;
+      (host ? plan.host_bytes : plan.total_bytes) += off;
+      plan.arenas.push_back(std::move(ap));
+    }
+  };
+  pack(units, false);
+  pack(host_units, true);
   if (!resident_items.empty()) {
     ArenaPlan ap;
     ap.resident = true;

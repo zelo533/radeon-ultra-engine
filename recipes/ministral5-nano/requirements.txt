@@ -1,0 +1,13 @@
+# Python packages of the environment the recipe was run in (Python 3.15.2). Newer or older versions may work; these are the ones that were used.
+numpy==2.5.5
+torch==2.15.0          # the CPU wheel is enough: pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+transformers==4.57.6
+safetensors==0.8.0
+sentencepiece==0.2.3
+mistral_common==1.13.1
+huggingface_hub==0.36.2
+protobuf==4.25.9
+tiktoken==0.14.0
+tokenizers==0.22.2
+requests==2.34.2
+PyYAML==6.0.5

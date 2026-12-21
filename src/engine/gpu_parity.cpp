@@ -267,10 +267,11 @@ void poison_report(GpuCore& core, HeadMode head) {
   if (const auto cp = env_pattern32("RUE_CELL_POISON")) {
     SeqState& s = core.seq();
     if (s.pos + 8 >= core.capacity()) fail("poison report: position %u is too close to the context size %u", s.pos, core.capacity());
-    const size_t cell = size_t(core.capacity() - 1) * 1024, block = (size_t(core.capacity() / 4) - 1) * 256;
-    std::vector<uint32_t> k(256), v(256), pk(64);
-    s.kv_k[0].download(k.data(), 1024, cell);
-    s.kv_v[0].download(v.data(), 1024, cell);
+    const size_t block = (size_t(core.capacity() / 4) - 1) * 256;
+    const std::vector<uint8_t> kraw = kv_read_raw(s.kv_k[0], core.kv_format().k, core.capacity() - 1, 1), vraw = kv_read_raw(s.kv_v[0], core.kv_format().v, core.capacity() - 1, 1);   // the stored words of the last cell (f16: 1,024 bytes; 8-bit: values and scales)
+    std::vector<uint32_t> k(kraw.size() / 4), v(vraw.size() / 4), pk(64);
+    std::memcpy(k.data(), kraw.data(), k.size() * 4);
+    std::memcpy(v.data(), vraw.data(), v.size() * 4);
     s.pooled_keys.download(pk.data(), 256, block);
     const size_t n = count(k, *cp) + count(v, *cp) + count(pk, *cp);
     std::printf("[poison] cells: %zu of %zu words of the last K cell, V cell and pooled key block still hold the pattern %08x\n", n, k.size() + v.size() + pk.size(), *cp);

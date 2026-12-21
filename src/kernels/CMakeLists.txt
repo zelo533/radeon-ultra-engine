@@ -8,6 +8,11 @@ file(GLOB RUE_KERNEL_SUPPORT CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/supp
 add_library(rue_kernels STATIC kernel.cpp runner.cpp ${RUE_KERNEL_SUPPORT} ${RUE_KERNEL_DEFS})
 target_include_directories(rue_kernels PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(rue_kernels PUBLIC rue_vk rue_quant)
+# the nemochonk (nc_*) definitions use src/ref/nc_ops as their CPU reference (route, relu2_clamp, gdp_step) and the act32 policy copy a32
+if(TARGET rue_ref)
+  target_link_libraries(rue_kernels PUBLIC rue_ref)
+  target_compile_definitions(rue_kernels PRIVATE RUE_KERNELS_WITH_REF=1)
+endif()
 rue_add_shaders(rue_kernels SYMBOL rue::kernels::kernel_shaders GLOB "glsl/*.comp"
                 INCLUDE_DIRS glsl/include "${CMAKE_SOURCE_DIR}/src/vk/glsl/include")
 

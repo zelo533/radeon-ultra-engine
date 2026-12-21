@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#include "rue_bda.glsl"
+#include "nc_exact.glsl"
+
+// nc_exact_check: the helpers of include/nc_exact.glsl on an array, for their parity test (defs/nc_exact_check.cpp):
+// y[i] = nc_expf(x[i]) (x <= 0), nc_rcp_rn(x[i]) or nc_sqrt_rn(x[i]) by pc.op (0, 1, 2); f16 bits of x[i] by the hardware
+// conversion (3) or by nc_f16_rne (4).
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC {
+    RoF32 x;
+    RwF32 y;
+    uint n;
+    uint op;
+} pc;
+
+void main() {
+    nc_exp_init(gl_LocalInvocationID.x);
+    barrier();
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    const float x = pc.x.v[i];
+    if (pc.op == 3u) {   // f32 -> f16 bits: the hardware conversion (float16_t(x)), which must round to nearest even
+        pc.y.v[i] = uintBitsToFloat(uint(float16BitsToUint16(float16_t(x))));
+        return;
+    }
+    if (pc.op == 4u) {   // f32 -> f16 bits by nc_f16_rne
+        pc.y.v[i] = uintBitsToFloat(nc_f16_rne(x));
+        return;
+    }
+    pc.y.v[i] = pc.op == 0u ? nc_expf(x) : pc.op == 1u ? nc_rcp_rn(x) : nc_sqrt_rn(x);
+}

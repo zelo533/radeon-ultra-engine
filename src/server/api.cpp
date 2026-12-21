@@ -225,6 +225,7 @@ void parse_common_sampling(const Value& body, ChatRequest& r, bool negative_top_
   r.sampling.top_p = number_in(body, "top_p", 0.0, 1.0);
   r.sampling.top_k = int_at_least(body, "top_k", negative_top_k_off ? INT_MIN : 0);
   if (r.sampling.top_k && *r.sampling.top_k < 0) r.sampling.top_k = 0;
+  r.sampling.min_p = number_in(body, "min_p", 0.0, 1.0);
   r.sampling.presence_penalty = number_in(body, "presence_penalty", -2.0, 2.0);
   r.sampling.frequency_penalty = number_in(body, "frequency_penalty", -2.0, 2.0);
   if (const Value* s = body.find("seed"); s && !s->is_null()) {

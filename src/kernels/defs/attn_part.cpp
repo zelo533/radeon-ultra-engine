@@ -7,6 +7,8 @@
 // (COLS, heads per workgroup). Dense and sparse shapes. Real data: positions 0..3 of acts/short24 (layer 3, 7, 19, 39): q, K, V from the
 // oracle; the GPU partials are merged in double on the host and compared with the oracle's attn_pregate (tolerance 3e-4 of the largest value:
 // the oracle runs its flash attention with f16 intermediates, MODEL.md measured 1.1e-4).
+// kvq8 = 1 (spec constant 16): K and V are in the 8-bit layout of kernels/support/kv_q8.hpp (the generated f16 cells are quantised on the host; the kernel reads q * d in f32 (exact, no f16
+// rounding) and the reference reads the same exact values back, so the tolerances above apply unchanged and the words of a partial stay independent of COLS / HPW / CG / RSC).
 // Shape keys: ncols (= cols variant), pos (position of logical column 0), off, sparse, cold (K/V in the cold pool), real, layer.
 #include <algorithm>
 #include <cmath>
@@ -19,6 +21,7 @@
 #include "kernels/defs/attn_common.hpp"
 #include "kernels/defs/attn_real.hpp"
 #include "kernels/kernel.hpp"
+#include "kernels/support/kv_q8.hpp"
 
 using namespace rue;
 using namespace rue::kernels;
@@ -62,11 +65,13 @@ RUE_KERNEL(attn_part) {
   k.spec_axis("sparse", 3, {0, 1}, 0);
   k.spec_axis("rsc", 5, {0, 1}, 0);            // scores: the 8 cell sums of a wave reduced together (same tree)
   k.spec_axis("cg", 4, {0, 1, 2, 4}, 0);       // dense: columns per workgroup (0 = all), grid y = ceil(cols / cg); the words of a row do not depend on it
+  k.spec_axis("kvq8", 16, {0, 1}, 0);          // 1: K / V cache in the 8-bit layout (the shape's data is quantised on the host)
   k.spec_axis("dbg", 15, {0, 1, 2, 4, 8, 16, 32, 3, 7, 15, 63}, 0);   // PROFILING ONLY: parts of the kernel switched off (see the shader); only the variant equal to the shape's dbg runs
   k.subgroup_axis("wave", {32}, 32);
   k.valid = [](const Params& v, const Params& s) {   // the defaults (cols 1, dense) must be valid for every shape; they then run that configuration
     const int64_t cols = v.get("cols"), cg = v.get("cg"), ce = v.get("sparse") != 0 ? 1 : ((cg == 0 || cg > cols) ? cols : cg);
     if (v.get("hpw") * ce > 32) return false;   // more than 32 query rows per workgroup do not fit in LDS (the pipeline cannot be created)
+    if (v.get("kvq8") != 0 && v.get("cg") >= 2) return false;   // the 8-bit form: cg 0 / 1 (the engine's choices: dense windows of 5 columns and more use hpw 4 with cg 1); the f16 form keeps its full product
     return (v.get("cols") == s.get("ncols", 1) || v.get("cols") == 1) && (v.get("sparse") == s.get("sparse", 0) || v.get("sparse") == 0) && v.get("dbg") == s.get("dbg", 0);
   };
   auto shp = [](int64_t ncols, int64_t pos, int64_t sparse) { return Params{{"ncols", ncols}, {"pos", pos}, {"off", 0}, {"sparse", sparse}}; };
@@ -97,6 +102,7 @@ RUE_KERNEL(attn_part) {
     const bool sparse = c.variant.get("sparse") != 0;
     const uint32_t pos = sparse ? c.shape.u32("pos") : std::min<uint32_t>(c.shape.u32("pos"), 2111u - off - (ncols - 1));   // dense: cells <= 2111 (33 chunks)
     const bool cold = c.shape.get("cold", 0) != 0, real = c.shape.get("real", 0) != 0;
+    const bool q8 = c.variant.get("kvq8") != 0;
     const bool adv = c.kind == "adversarial";
     const uint64_t seed = hash_str(c.kind) ^ 0x7777;
     const uint32_t p0 = pos + off;
@@ -129,8 +135,19 @@ RUE_KERNEL(attn_part) {
     };
     auto u16bytes = [](const std::vector<uint16_t>& v) { std::vector<uint8_t> b(v.size() * 2); std::memcpy(b.data(), v.data(), b.size()); return b; };
     add("qn", Role::Input, qn.size() * 4, bytes_of(qn));
-    add("kc", cold ? Role::Weights : Role::Input, kc.size() * 2, u16bytes(kc));
-    add("vc", cold ? Role::Weights : Role::Input, vc.size() * 2, u16bytes(vc));
+    std::vector<uint8_t> kbytes = u16bytes(kc), vbytes = u16bytes(vc);
+    if (q8) {   // the cells in the 8-bit layout (the last block padded with zero cells); the reference below reads back what the kernel will dequantise
+      const uint64_t cells4 = (static_cast<uint64_t>(nrows) + 3) / 4 * 4;
+      std::vector<uint16_t> kp(cells4 * 512, 0), vp(cells4 * 512, 0);
+      std::copy(kc.begin(), kc.end(), kp.begin());
+      std::copy(vc.begin(), vc.end(), vp.begin());
+      kbytes.assign(kv8::layer_bytes(cells4), 0);
+      vbytes.assign(kv8::layer_bytes(cells4), 0);
+      kv8::pack_from_f16(kp.data(), cells4, kbytes.data());
+      kv8::pack_from_f16(vp.data(), cells4, vbytes.data());
+    }
+    add("kc", cold ? Role::Weights : Role::Input, kbytes.size(), kbytes);
+    add("vc", cold ? Role::Weights : Role::Input, vbytes.size(), vbytes);
     { std::vector<uint8_t> sb(sel.size() * 4); std::memcpy(sb.data(), sel.data(), sb.size()); add("sel", Role::Input, sb.size(), sb); }
     const size_t part_floats = static_cast<size_t>(ncols) * 16 * kNChunks * kPartStride;
     add("part", Role::Output, part_floats * 4);
@@ -147,7 +164,7 @@ RUE_KERNEL(attn_part) {
     struct Ref {
       std::vector<Partial> parts;   // [col][head][chunk]
     };
-    auto compute = [=](const std::vector<float>& q, const std::vector<uint16_t>& kcache, const std::vector<uint16_t>& vcache, const std::vector<uint32_t>& sl) {
+    auto compute = [=](const std::vector<float>& q, const auto& kcache, const auto& vcache, const std::vector<uint32_t>& sl) {
       Ref r;
       r.parts.resize(static_cast<size_t>(ncols) * 16 * kNChunks);
       for (uint32_t i = 0; i < ncols; ++i)
@@ -157,12 +174,23 @@ RUE_KERNEL(attn_part) {
       return r;
     };
     p.reference = [=](const Blobs& host, unsigned, Reference& out) {
-      std::vector<uint16_t> k16(kc.size()), v16(vc.size());
-      std::memcpy(k16.data(), host[B_KC].data(), k16.size() * 2);
-      std::memcpy(v16.data(), host[B_VC].data(), v16.size() * 2);
+      std::vector<uint16_t> k16, v16;
+      std::vector<float> kf, vf;
+      if (q8) {   // what the kernel's loads turn the stored cells into: q * d in f32, exact
+        const uint64_t cells4 = (static_cast<uint64_t>(nrows) + 3) / 4 * 4;
+        kf.resize(cells4 * 512);
+        vf.resize(cells4 * 512);
+        kv8::unpack_to_f32(host[B_KC].data(), cells4, kf.data());
+        kv8::unpack_to_f32(host[B_VC].data(), cells4, vf.data());
+      } else {
+        k16.resize(kc.size());
+        v16.resize(vc.size());
+        std::memcpy(k16.data(), host[B_KC].data(), k16.size() * 2);
+        std::memcpy(v16.data(), host[B_VC].data(), v16.size() * 2);
+      }
       std::vector<uint32_t> sl(sel.size());
       std::memcpy(sl.data(), host[B_SEL].data(), sl.size() * 4);
-      Ref r = compute(floats_of(host[B_QN]), k16, v16, sl);
+      Ref r = q8 ? compute(floats_of(host[B_QN]), kf, vf, sl) : compute(floats_of(host[B_QN]), k16, v16, sl);
       std::vector<float> e(part_floats);
       std::memset(e.data(), 0xCD, e.size() * 4);
       std::vector<double> tol(part_floats, 0.0);
@@ -206,7 +234,7 @@ RUE_KERNEL(attn_part) {
             if (!present) continue;
             const uint64_t hh = fnv(&pt[((static_cast<size_t>(i) * 16 + h) * kNChunks + ch) * kPartStride], 258 * 4);
             if (!real) {
-              const std::string m = xcheck(strf("attn_part %s sparse=%d position %u head %u chunk %u", kind.c_str(), sparse ? 1 : 0, pp, h, ch), hh);
+              const std::string m = xcheck(strf("attn_part %s%s sparse=%d position %u head %u chunk %u", kind.c_str(), q8 ? " q8" : "", sparse ? 1 : 0, pp, h, ch), hh);
               if (!m.empty()) return m;
             }
           }
@@ -234,7 +262,7 @@ RUE_KERNEL(attn_part) {
           for (size_t d = 0; d < 4096; ++d) {
             const double err = std::fabs(static_cast<double>(got_o[d]) - want[d]);
             worst = std::max(worst, err / mx);
-            if (err > 3e-4 * mx) return strf("oracle attn_pregate position %u [%zu]: got %.9g oracle %.9g (max %.4g)", p0 + i, d, static_cast<double>(got_o[d]), static_cast<double>(want[d]), mx);
+            if (err > (q8 ? 2e-2 : 3e-4) * mx) return strf("oracle attn_pregate position %u [%zu]: got %.9g oracle %.9g (max %.4g)", p0 + i, d, static_cast<double>(got_o[d]), static_cast<double>(want[d]), mx);
           }
         }
         std::fprintf(stderr, "attn_part real layer %lld position %u..%u: worst difference to the oracle's attn_pregate %.3g of the largest value\n", static_cast<long long>(c.shape.get("layer", 0)), p0, p0 + ncols - 1, worst);
@@ -244,7 +272,7 @@ RUE_KERNEL(attn_part) {
     };
     // bytes of K and V the kernel streams: every visible cell of both kv heads (hpw < 8 re-reads the second group member from L2)
     const uint64_t cells = sparse ? 2048 + ((p0 + 1) & 3) : (static_cast<uint64_t>(p0) + 1);
-    p.weight_bytes = cells * 2048ull;
+    p.weight_bytes = cells * (q8 ? 2ull * kv8::kCellRecordBytes : 2048ull);
     p.note = strf("%u column(s) at position %u (%s), %llu cells, %u heads per workgroup", ncols, p0, sparse ? "sparse" : "dense", static_cast<unsigned long long>(cells), hpw);
     return p;
   };

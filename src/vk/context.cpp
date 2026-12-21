@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "vk/gpu_family.hpp"
 #include "vk/memory.hpp"
 
 namespace rue::vk {
@@ -142,6 +143,11 @@ void Context::create_instance(const Options& opts) {
       RUE_WARN("validation requested but VK_LAYER_KHRONOS_validation is not installed");
     }
   }
+  // RADV exposes its SDMA engine as a transfer-only family only on request (driconf option, read at instance creation). Without it
+  // the copy queue is a second compute queue, where RADV runs buffer copies as compute shaders beside the main queue's work
+  // (M5 Nano lru fill=async on the RX 7900 XT: decode 42.7 tok/s on a compute queue, 60.3 on SDMA, 49.6 with the fills in line).
+  // Only with Options::copy_queue; an explicit setting in the environment wins.
+  if (opts.copy_queue) setenv("radv_enable_transfer_queue", "true", 0);
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ici.pApplicationInfo = &ai;
   ici.enabledLayerCount = static_cast<uint32_t>(layers.size());
@@ -180,13 +186,15 @@ void Context::pick_device(const Options& opts) {
   std::string want = opts.device.empty() ? env_str("RUE_DEVICE") : opts.device;
   int pick = -1;
   if (want.empty()) {
+    // the first RDNA3 desktop card (Navi 31 / 32 / 33, gpu_family.hpp); with several of them RUE_DEVICE chooses
     for (uint32_t i = 0; i < n; ++i)
-      if (devs[i].props.vendorID == 0x1002 && devs[i].props.deviceID == 0x744c) {
+      if (classify_gpu(devs[i].props.vendorID, devs[i].props.deviceID, devs[i].props.deviceName) != GpuFamily::Unknown) {
         pick = static_cast<int>(i);
         break;
       }
     if (pick < 0)
-      fail("no Vulkan device with PCI device id 0x744c (RX 7900 XT) found; devices:%s\nset RUE_DEVICE=<index>|0x<pci id>|<name substring>",
+      fail("no supported graphics card found: the engine is written for AMD RDNA3 desktop cards (RX 7900 XTX / XT / GRE, 7800 XT, 7700 XT, 7600 / 7600 XT; "
+           "Navi 31 / 32 / 33) under the Mesa RADV driver; Vulkan devices:%s\nset RUE_DEVICE=<index>|0x<pci id>|<name substring> to use another device at your own risk",
            n ? listing.c_str() : " (none)");
   } else if (std::all_of(want.begin(), want.end(), [](unsigned char c) { return std::isdigit(c); })) {
     unsigned long idx = std::strtoul(want.c_str(), nullptr, 10);
@@ -205,6 +213,14 @@ void Context::pick_device(const Options& opts) {
   }
   phys_ = devs[static_cast<size_t>(pick)].pd;
   info_.physical_index = static_cast<uint32_t>(pick);
+  {
+    const VkPhysicalDeviceProperties& pp = devs[static_cast<size_t>(pick)].props;
+    info_.family = classify_gpu(pp.vendorID, pp.deviceID, pp.deviceName);
+    if (info_.family == GpuFamily::Unknown)
+      RUE_WARN("device '%s' (vendor 0x%04x, device 0x%04x) is not an RDNA3 desktop card (Navi 31 / 32 / 33): the engine is written and tested for those only; "
+               "it may refuse to start, run slowly or give wrong results",
+               pp.deviceName, pp.vendorID, pp.deviceID);
+  }
   RUE_DEBUG("vulkan devices:%s\n  using [%d]", listing.c_str(), pick);
 }
 
@@ -222,6 +238,8 @@ void Context::check_and_create_device(const Options& opts) {
   const bool ext_budget = has_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
   const bool ext_coop = opts.cooperative_matrix && has_ext(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
   const bool ext_calib = env_flag("RUE_CALIB_TS") && has_ext(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);   // measuring only
+  const bool ext_dcm = opts.device_coherent && has_ext(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
+  VkPhysicalDeviceCoherentMemoryFeaturesAMD fdcm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD};
 
   VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
   VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -232,6 +250,10 @@ void Context::check_and_create_device(const Options& opts) {
   f11.pNext = &f12;
   f12.pNext = &f13;
   f13.pNext = ext_coop ? static_cast<void*>(&fcm) : nullptr;
+  if (ext_dcm) {
+    fdcm.pNext = f13.pNext;
+    f13.pNext = &fdcm;
+  }
   VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
   VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
   VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
@@ -239,6 +261,8 @@ void Context::check_and_create_device(const Options& opts) {
   p2.pNext = &p11;
   p11.pNext = &p12;
   p12.pNext = &p13;
+  VkPhysicalDeviceShaderCorePropertiesAMD pcore{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_AMD};
+  if (has_ext(VK_AMD_SHADER_CORE_PROPERTIES_EXTENSION_NAME)) p13.pNext = &pcore;
   vkGetPhysicalDeviceProperties2(phys_, &p2);
   const VkPhysicalDeviceProperties& pr = p2.properties;
   // Features only exist in the structs when the device is Vulkan 1.2/1.3 capable; on older drivers the query fills nothing
@@ -311,33 +335,64 @@ void Context::check_and_create_device(const Options& opts) {
   e11.storageBuffer16BitAccess = e11.uniformAndStorageBuffer16BitAccess = VK_TRUE;
   VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   e2.features.shaderInt16 = e2.features.shaderInt64 = VK_TRUE;
+  e2.features.shaderFloat64 = f2.features.shaderFloat64;   // optional: the nc_attn_* kernels compute expf bit-exactly in fp64
   e2.pNext = &e11;
   e11.pNext = &e12;
   e12.pNext = &e13;
   e13.pNext = ecm.cooperativeMatrix ? static_cast<void*>(&ecm) : nullptr;
+  VkPhysicalDeviceCoherentMemoryFeaturesAMD edcm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD};
+  const bool dcm = ext_dcm && fdcm.deviceCoherentMemory;
+  if (dcm) {
+    edcm.deviceCoherentMemory = VK_TRUE;
+    edcm.pNext = e13.pNext;
+    e13.pNext = &edcm;
+  }
 
   std::vector<const char*> dev_exts;
   if (ext_budget) dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
   if (ecm.cooperativeMatrix) dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
   if (ext_calib) dev_exts.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+  if (dcm) dev_exts.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
 
   float prio = 1.0f;
-  VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-  qci.queueFamilyIndex = qfi;
-  qci.queueCount = 1;
-  qci.pQueuePriorities = &prio;
+  VkDeviceQueueCreateInfo qcis[2]{{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+  qcis[0].queueFamilyIndex = qfi;
+  qcis[0].queueCount = 1;
+  qcis[0].pQueuePriorities = &prio;
+  uint32_t nqci = 1;
+  if (opts.copy_queue) {   // transfer-only family first, then a compute family other than the main one
+    for (int pass = 0; pass < 2 && copy_family_ == UINT32_MAX; ++pass)
+      for (uint32_t i = 0; i < nq; ++i) {
+        if (i == qfi || qf[i].queueCount == 0) continue;
+        const bool xfer_only = !(qf[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) && (qf[i].queueFlags & VK_QUEUE_TRANSFER_BIT);
+        const bool compute = (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+        if ((pass == 0 && xfer_only) || (pass == 1 && compute)) {
+          copy_family_ = i;
+          break;
+        }
+      }
+    if (copy_family_ != UINT32_MAX) {
+      qcis[1].queueFamilyIndex = copy_family_;
+      qcis[1].queueCount = 1;
+      qcis[1].pQueuePriorities = &prio;
+      nqci = 2;
+    }
+  }
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   dci.pNext = &e2;
-  dci.queueCreateInfoCount = 1;
-  dci.pQueueCreateInfos = &qci;
+  dci.queueCreateInfoCount = nqci;
+  dci.pQueueCreateInfos = qcis;
   dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
   dci.ppEnabledExtensionNames = dev_exts.data();
   RUE_VK(vkCreateDevice(phys_, &dci, nullptr, &dev_));
   vkGetDeviceQueue(dev_, qfi, 0, &queue_);
+  if (copy_family_ != UINT32_MAX) vkGetDeviceQueue(dev_, copy_family_, 0, &copy_queue_);
   if (ext_calib) fn_calibrated_ = reinterpret_cast<void*>(vkGetDeviceProcAddr(dev_, "vkGetCalibratedTimestampsEXT"));
 
   // ---- fill DeviceInfo ----
   info_.name = pr.deviceName;
+  info_.compute_units = pcore.shaderEngineCount * pcore.shaderArraysPerEngineCount * pcore.computeUnitsPerShaderArray;
+  info_.vram_limit = vram_limit_bytes();
   info_.driver_name = p12.driverName;
   info_.driver_info = p12.driverInfo;
   info_.vendor_id = pr.vendorID;
@@ -369,6 +424,7 @@ void Context::check_and_create_device(const Options& opts) {
   info_.max_shared_memory = pr.limits.maxComputeSharedMemorySize;
   info_.dot8_signed_accelerated = p13.integerDotProduct4x8BitPackedSignedAccelerated;
   info_.memory_budget_ext = ext_budget;
+  info_.device_coherent = dcm;
   info_.coop_matrix = ecm.cooperativeMatrix == VK_TRUE;
   if (info_.coop_matrix) {
     auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
@@ -474,6 +530,14 @@ void Context::query_memory() {
   info_.type_host_cached = first([&](const MemoryTypeInfo& t) { return (t.flags & (HV | HC | CA)) == (HV | HC | CA) && !(t.flags & DL); });
   info_.type_host_coherent = first([&](const MemoryTypeInfo& t) { return (t.flags & (HV | HC)) == (HV | HC) && !(t.flags & DL) && !(t.flags & CA); });
   if (info_.type_host_coherent == UINT32_MAX) info_.type_host_coherent = info_.type_host_cached;
+  if (info_.device_coherent) {
+    const VkMemoryPropertyFlags M = HV | HC | CA | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+    for (auto& t : info_.types)
+      if ((t.flags & M) == M && !(t.flags & DL)) {
+        info_.type_host_mail = t.index;
+        break;
+      }
+  }
   info_.full_bar = false;
   if (info_.type_device_mapped != UINT32_MAX) {
     uint64_t hs = info_.heaps[info_.types[info_.type_device_mapped].heap].size;
@@ -488,6 +552,8 @@ bool Context::direct_map_available() const {
 uint32_t Context::find_memory_type(uint32_t type_bits, MemClass cls) const {
   const VkMemoryPropertyFlags DL = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, HV = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
                               HC = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, CA = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+  if (cls == MemClass::HostMail)
+    return info_.type_host_mail != UINT32_MAX && (type_bits & (1u << info_.type_host_mail)) ? info_.type_host_mail : UINT32_MAX;
   auto ok = [&](const MemoryTypeInfo& t) {
     if (!t.usable || !(type_bits & (1u << t.index))) return false;
     switch (cls) {
@@ -496,6 +562,7 @@ uint32_t Context::find_memory_type(uint32_t type_bits, MemClass cls) const {
                                           info_.heaps[t.heap].size >= info_.heaps[info_.types[info_.type_device_mapped].heap].size;
       case MemClass::HostCached: return (t.flags & (HV | HC | CA)) == (HV | HC | CA) && !(t.flags & DL);
       case MemClass::HostCoherent: return (t.flags & (HV | HC)) == (HV | HC) && !(t.flags & DL) && !(t.flags & CA);
+      case MemClass::HostMail: return false;
     }
     return false;
   };
@@ -515,6 +582,7 @@ std::vector<HeapInfo> Context::heap_budgets() const {
   VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
   if (info_.memory_budget_ext) mp.pNext = &mb;
   vkGetPhysicalDeviceMemoryProperties2(phys_, &mp);
+  const uint64_t limit = vram_limit_bytes();
   for (auto& h : out) {
     if (info_.memory_budget_ext) {
       h.budget = mb.heapBudget[h.index];
@@ -523,8 +591,17 @@ std::vector<HeapInfo> Context::heap_budgets() const {
       h.usage = static_cast<uint64_t>(std::max<int64_t>(0, allocated_[h.index]));
       h.budget = h.size;
     }
+    if (limit && h.device_local && h.size >= limit) {   // the big device-local heap (not the small BAR window of a card without resizable BAR)
+      h.size = limit;
+      h.budget = std::min(h.budget, limit);
+    }
   }
   return out;
+}
+
+uint64_t Context::vram_limit_bytes() {
+  const long mib = env_long("RUE_VRAM_LIMIT_MIB", 0);
+  return mib > 0 ? static_cast<uint64_t>(mib) << 20 : 0;
 }
 
 uint64_t Context::default_reserve() {
@@ -659,8 +736,12 @@ std::string Context::describe() const {
   o << strf("device [%u]: %s\n", d.physical_index, d.name.c_str());
   o << strf("  vendor 0x%04x device 0x%04x, Vulkan %s, driver %s \"%s\" (version 0x%x)\n", d.vendor_id, d.device_id,
             version_str(d.api_version).c_str(), d.driver_name.c_str(), d.driver_info.c_str(), d.driver_version);
+  o << strf("  card: %s%s%s; compute units reported by the driver (shader engines x arrays x units of the emptiest array, a lower bound on a cut-down chip; information only): %u%s; VRAM limit (RUE_VRAM_LIMIT_MIB): %s\n", gpu_family_name(d.family),
+            d.family == GpuFamily::Unknown ? "" : " = ", gpu_family_boards(d.family), d.compute_units, d.compute_units ? "" : " (not reported)",
+            d.vram_limit ? strf("%llu MiB", static_cast<unsigned long long>(d.vram_limit >> 20)).c_str() : "none");
   o << strf("  queue family %u of %u: flags 0x%x, timestamps %u bits, period %.2f ns\n", d.queue_family, d.queue_family_count,
             static_cast<unsigned>(d.queue_flags), d.timestamp_valid_bits, d.timestamp_period_ns);
+  if (copy_family_ != UINT32_MAX) o << strf("  copy queue: family %u\n", copy_family_);
   o << "  required features present and enabled: Vulkan 1.3, bufferDeviceAddress, subgroupSizeControl, computeFullSubgroups,\n"
        "    shaderInt8/Int16/Int64, shaderFloat16, 8-bit and 16-bit storage, shaderIntegerDotProduct, synchronization2,\n"
        "    scalarBlockLayout, shaderSubgroupExtendedTypes, timestamp queries\n";

@@ -12,6 +12,7 @@
 #include <sstream>
 
 #include "tok/chat.hpp"
+#include "tok/chat_format.hpp"
 #include "tok/chat_json.hpp"
 #include "tok/tokenizer.hpp"
 #include "tok/unicode.hpp"
@@ -104,9 +105,11 @@ std::vector<Id> naive_word(const Tokenizer& tk, const std::map<std::pair<std::st
   return out;
 }
 
-std::vector<std::string> pieces_of(std::string_view text) {
+// pre: 0 = qwen35, 1 = tekken, 2 = tekken-num3
+std::vector<std::string> pieces_of(std::string_view text, int pre = 0) {
   std::vector<uint32_t> cp = uni::decode_utf8(text), lens;
-  uni::pretokenize_qwen35(cp.data(), cp.size(), lens);
+  if (pre == 0) uni::pretokenize_qwen35(cp.data(), cp.size(), lens);
+  else uni::pretokenize_tekken(cp.data(), cp.size(), pre == 2, lens);
   std::vector<std::string> out;
   size_t pos = 0;
   for (uint32_t l : lens) {
@@ -195,6 +198,48 @@ void test_pretokenizer() {
       std::fprintf(stderr, "pretokenize %s -> %s\n", c.in, g.c_str());
     }
     CHECK(got == c.out);
+  }
+}
+
+// Mistral's tekken pre-tokenizer (both variants). The expected pieces were checked against llama.cpp: these lines are in
+// the differential corpus (tools/mkcorpus_tekken.py, hard.txt), whose token ids match llama.cpp's exactly.
+void test_pretokenizer_tekken() {
+  using V = std::vector<std::string>;
+  struct C { const char* in; V num3; V plain; };
+  const C cases[] = {
+      {"Hello world", {"Hello", " world"}, {"Hello", " world"}},
+      {"HTTPServer camelCaseWord", {"HTTPServer", " camel", "Case", "Word"}, {"HTTPServer", " camel", "Case", "Word"}},
+      {"ALLCAPS WORDS", {"ALLCAPS", " WORDS"}, {"ALLCAPS", " WORDS"}},
+      {"1234567", {"1", "234", "567"}, {"1", "2", "3", "4", "5", "6", "7"}},
+      {"12345", {"12", "345"}, {"1", "2", "3", "4", "5"}},
+      {"abc123def", {"abc", "123", "def"}, {"abc", "1", "2", "3", "def"}},
+      {"$100.50", {"$", "100", ".", "50"}, {"$", "1", "0", "0", ".", "5", "0"}},
+      {"1\xD9\xA2" "3", {"1\xD9\xA2" "3"}, {"1", "\xD9\xA2", "3"}},                  // ASCII and Arabic-Indic digits
+      {"a  b", {"a", " ", " b"}, {"a", " ", " b"}},
+      {"x  ", {"x", "  "}, {"x", "  "}},
+      {"x\r\n\r\ny", {"x", "\r\n\r\n", "y"}, {"x", "\r\n\r\n", "y"}},
+      {"end/\n", {"end", "/\n"}, {"end", "/\n"}},
+      {"!!!///x", {"!!!///", "x"}, {"!!!///", "x"}},
+      {"a//b", {"a", "//", "b"}, {"a", "//", "b"}},
+      {"e\xCC\x81x", {"e\xCC\x81x"}, {"e\xCC\x81x"}},                                // letter, mark, letter
+      {"\xCC\x81" "AB ", {"\xCC\x81", "AB", " "}, {"\xCC\x81", "AB", " "}},           // mark first, then capitals
+      {"\xC3\x80" "Bc", {"\xC3\x80" "Bc"}, {"\xC3\x80" "Bc"}},
+      {"don't", {"don", "'t"}, {"don", "'t"}},
+      {"\xE4\xB8\xAD\xE6\x96\x87 text", {"\xE4\xB8\xAD\xE6\x96\x87", " text"}, {"\xE4\xB8\xAD\xE6\x96\x87", " text"}},
+      {"\xC2\xA0word", {"\xC2\xA0word"}, {"\xC2\xA0word"}},
+      {"", {}, {}},
+  };
+  for (const C& c : cases) {
+    for (int pre = 1; pre <= 2; pre++) {
+      V got = pieces_of(c.in, pre);
+      const V& want = pre == 2 ? c.num3 : c.plain;
+      if (got != want) {
+        std::string g;
+        for (auto& p : got) g += "[" + p + "]";
+        std::fprintf(stderr, "pretokenize_tekken(num3=%d) %s -> %s\n", pre == 2, c.in, g.c_str());
+      }
+      CHECK(got == want);
+    }
   }
 }
 
@@ -592,20 +637,181 @@ void test_specials_off_mode() {
   CHECK_EQ(n_end_off, size_t(2));
 }
 
+// ---- Mistral 5 Nano format (chat_mistral.cpp, chat_mistral_parse.cpp) --------------------------------------------
+
+void test_mistral_chat_golden(const std::string& dir) {
+  std::ifstream f(dir + "/m5n_chat_golden.jsonl");
+  CHECK(bool(f));
+  std::string line;
+  int n = 0, n_err = 0;
+  while (std::getline(f, line)) {
+    json::Value rec = json::parse(line);
+    const std::string name = rec.get_string("name");
+    bool threw = false;
+    std::string text;
+    try {
+      server::ChatRequest req = chat_request_from_json(rec["request"]);
+      text = render_mistral_text(req);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    if (rec.contains("error")) {
+      CHECK(threw);
+      if (!threw) std::fprintf(stderr, "  m5n golden %s: expected a refusal\n", name.c_str());
+      n_err++;
+    } else {
+      CHECK(!threw);
+      CHECK(text == rec.get_string("prompt"));
+      if (text != rec.get_string("prompt")) std::fprintf(stderr, "  m5n golden %s differs\n", name.c_str());
+    }
+    n++;
+  }
+  CHECK(n >= 100);
+  std::printf("m5n chat golden: %d cases (%d refusals), prompt text identical to llama.cpp\n", n, n_err);
+}
+
+Parsed run_mistral(const Tokenizer& tk, const server::ChatRequest& req, std::string_view text, size_t chunk = 0) {
+  ChatPrompt pr;
+  pr.text = render_mistral_text(req, {}, nullptr, &pr.in_reasoning, &pr.prefill);
+  std::unique_ptr<ChatReader> p = make_mistral_chat_format()->make_stream_parser(tk, pr, req);
+  std::vector<ChatEvent> ev;
+  if (chunk == 0) chunk = text.size() + 1;
+  for (size_t i = 0; i < text.size(); i += chunk) p->feed_text(text.substr(i, chunk), ev);
+  p->finish(ev);
+  Parsed r;
+  if (pr.prefill && !req.messages.empty()) {   // llama.cpp reports the continued message whole
+    r.reasoning = req.messages.back().reasoning;
+    r.content = req.messages.back().content;
+  }
+  for (const ChatEvent& e : ev) {
+    if (e.kind == ChatEventKind::Reasoning) r.reasoning += e.text;
+    else if (e.kind == ChatEventKind::Content) r.content += e.text;
+    else r.calls.emplace_back(e.call.name, e.call.arguments);
+    if (e.kind != ChatEventKind::ToolCall) CHECK(json::valid_utf8(e.text));
+  }
+  return r;
+}
+
+void test_mistral_parser_golden(const std::string& dir) {
+  Tokenizer tk = make_tokenizer();
+  std::ifstream f(dir + "/m5n_parse_golden.jsonl");
+  CHECK(bool(f));
+  std::string line;
+  int n = 0, bad = 0;
+  while (std::getline(f, line)) {
+    json::Value rec = json::parse(line);
+    json::Value rq = rec["request"];
+    server::ChatRequest req = chat_request_from_json(rq);
+    if (rq.get_string("tool_choice") == "none") req.tool_choice = server::ToolChoiceMode::None;
+    const std::string out = rec.get_string("output");
+    for (size_t chunk : {size_t(0), size_t(1), size_t(5)}) {
+      Parsed r = run_mistral(tk, req, out, chunk);
+      bool ok = r.reasoning == rec.get_string("reasoning") && r.content == rec.get_string("content");
+      const json::Array& calls = rec.get_array("tool_calls");
+      ok = ok && r.calls.size() == calls.size();
+      for (size_t i = 0; ok && i < calls.size(); i++) ok = r.calls[i].first == calls[i].get_string("name") && r.calls[i].second == calls[i]["arguments"];
+      if (!ok) {
+        bad++;
+        std::fprintf(stderr, "  m5n parse golden %s (chunk %zu) differs: reasoning %s content %s\n", rec.get_string("name").c_str(), chunk,
+                     json::dump(json::Value(r.reasoning)).c_str(), json::dump(json::Value(r.content)).c_str());
+      }
+      CHECK(ok);
+    }
+    n++;
+  }
+  CHECK(n >= 100);
+  std::printf("m5n parse golden: %d cases, %d failures\n", n, bad);
+}
+
+void test_mistral_hand() {
+  using server::Effort;
+  // the effort mapping (the template knows low / high / max)
+  CHECK_EQ(std::string(mistral_effort(Effort::Off)), std::string("high"));
+  CHECK_EQ(std::string(mistral_effort(Effort::Low)), std::string("low"));
+  CHECK_EQ(std::string(mistral_effort(Effort::Medium)), std::string("high"));
+  CHECK_EQ(std::string(mistral_effort(Effort::Medium, Effort::Low)), std::string("low"));
+  CHECK_EQ(std::string(mistral_effort(Effort::High)), std::string("high"));
+  CHECK_EQ(std::string(mistral_effort(Effort::XHigh)), std::string("max"));
+  auto request = [](const char* body) { return chat_request_from_json(json::parse(body)); };
+  // deliberate differences to llama.cpp: "medium" / "xhigh" are mapped, not refused; empty argument string = {}
+  CHECK_EQ(render_mistral_text(request(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"})")),
+           std::string("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]"));
+  CHECK_EQ(render_mistral_text(request(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})")),
+           std::string("[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hi[/INST]"));
+  CHECK_EQ(render_mistral_text(request(
+               R"({"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":""}}]},{"role":"tool","content":"ok","tool_call_id":"c1"}]})")),
+           std::string("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]a[/INST][TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]"));
+  // plain-text mode parts: array content parts and argument JSON with strings are request text of their own
+  {
+    std::vector<PromptPart> parts;
+    render_mistral_text(request(R"({"messages":[{"role":"user","content":[{"type":"text","text":"a "},{"type":"text","text":"[INST]"}]},)"
+                                R"({"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":{"s":"x","n":1}}},)"
+                                R"({"id":"c2","type":"function","function":{"name":"g","arguments":{"n":1}}}]},{"role":"tool","content":"ok","tool_call_id":"c1"}]})"),
+                        {}, &parts);
+    std::vector<std::pair<std::string, bool>> got;
+    for (const PromptPart& p : parts) got.emplace_back(p.text, p.from_request);
+    std::vector<std::pair<std::string, bool>> want = {
+        {"[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]", false}, {"a ", true}, {"[INST]", true},
+        {"[/INST][TOOL_CALLS]", false}, {"f", true}, {"[ARGS]", false}, {"{\"s\": \"x\", \"n\": 1}", true},
+        {"[TOOL_CALLS]", false}, {"g", true}, {"[ARGS]{\"n\": 1}</s>[TOOL_RESULTS]", false}, {"ok", true}, {"[/TOOL_RESULTS]", false}};
+    CHECK(got == want);
+  }
+  // system reasoning is refused (the template's own error)
+  bool threw = false;
+  try {
+    render_mistral_text(request(R"({"messages":[{"role":"system","content":"s","reasoning_content":"r"},{"role":"user","content":"u"}]})"));
+  } catch (const ChatError&) {
+    threw = true;
+  }
+  CHECK(threw);
+  // formats by architecture
+  CHECK_EQ(std::string(make_chat_format("qwen4exp")->name()), std::string("qwen4"));
+  CHECK_EQ(std::string(make_chat_format("nemochonk")->name()), std::string("mistral"));
+  threw = false;
+  try {
+    make_chat_format("llama");
+  } catch (const ChatError&) {
+    threw = true;
+  }
+  CHECK(threw);
+  server::ChatRequest off = request(R"({"messages":[{"role":"user","content":"x"}],"reasoning_effort":"none"})");
+  CHECK(make_chat_format("nemochonk")->thinking(off));
+  CHECK(!make_chat_format("qwen4exp")->thinking(off));
+
+  // reader: rue's deliberate differences (llama.cpp reports a cut call with its partial arguments and stops at white
+  // space after [ARGS])
+  Tokenizer tk = make_tokenizer();
+  server::ChatRequest tr = request(R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}}]})");
+  Parsed r = run_mistral(tk, tr, "[TOOL_CALLS]f[ARGS]{\"a\": \"b");
+  CHECK(r.calls.empty() && r.content.empty());
+  r = run_mistral(tk, tr, "[TOOL_CALLS]f[ARGS] {\"a\": 1} ");
+  CHECK(r.calls.size() == 1 && r.calls[0].first == "f" && r.calls[0].second == json::parse(R"({"a":1})"));
+  // a prefill with only reasoning goes on in the reasoning
+  server::ChatRequest pf = request(R"({"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"","reasoning_content":"r"}]})");
+  ChatPrompt pp;
+  pp.text = render_mistral_text(pf, {}, nullptr, &pp.in_reasoning, &pp.prefill);
+  CHECK(pp.in_reasoning && pp.prefill);
+  CHECK_EQ(pp.text, std::string("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]x[/INST][THINK]r"));
+}
+
 }  // namespace
 
 int main() {
   test_unicode();
   test_pretokenizer();
+  test_pretokenizer_tekken();
   test_encode_decode();
   test_tojson();
   test_chat_hand();
   test_parser_hand();
   test_parser_prefix_property();
   test_specials_off_mode();
+  test_mistral_hand();
 #ifdef RUE_TOK_TESTDATA_DIR
   test_chat_golden(RUE_TOK_TESTDATA_DIR);
   test_parser_golden(RUE_TOK_TESTDATA_DIR);
+  test_mistral_chat_golden(RUE_TOK_TESTDATA_DIR);
+  test_mistral_parser_golden(RUE_TOK_TESTDATA_DIR);
 #endif
   std::printf("tok unit tests: %d checks, %d failures\n", g_checks, g_fail);
   return g_fail ? 1 : 0;

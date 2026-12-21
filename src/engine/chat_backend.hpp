@@ -12,6 +12,7 @@
 #include "engine/api.hpp"
 #include "server/backend.hpp"
 #include "tok/chat.hpp"
+#include "tok/chat_format.hpp"
 #include "tok/tokenizer.hpp"
 
 namespace rue::engine {
@@ -21,9 +22,13 @@ struct SamplingDefaults {
   float temperature, top_p;
   int top_k;
   float presence_penalty, frequency_penalty, repetition_penalty;
+  float min_p = 0.0f;
 };
 constexpr SamplingDefaults kThinkingDefaults{1.0f, 0.95f, 20, 0.0f, 0.0f, 1.0f};      // effort low / medium / high / xhigh
 constexpr SamplingDefaults kNonThinkingDefaults{0.7f, 0.8f, 20, 1.5f, 0.0f, 1.0f};    // effort off
+// Mistral 5 Nano (nemochonk), every effort: the model card's "Recommended sampling: temperature=1.0, top_p=1.0 and
+// min_p=0.005" (mistralai/NemoChonk-Nano-95B-A7B-Preview README, revision 734979ee; the repo has no generation_config).
+constexpr SamplingDefaults kMistralDefaults{1.0f, 1.0f, 0, 0.0f, 0.0f, 1.0f, 0.005f};
 
 struct ChatBackendOptions {
   std::string model_name = "rue-qwen4";
@@ -33,6 +38,8 @@ struct ChatBackendOptions {
   bool special_in_messages = false;
   // The template knows off / low / high / xhigh only. Medium (an explicit "medium", and the server default) is rendered as:
   server::Effort medium_is = server::Effort::High;
+  // general.architecture of the model: picks the chat format (tok::make_chat_format: qwen4exp -> Qwen4, nemochonk -> Mistral).
+  std::string architecture = "qwen4exp";
 };
 
 // What a request did, for tools and tests (optional).
@@ -43,7 +50,9 @@ struct ChatTrace {
 };
 
 // The sampling a request resolves to: client fields over the defaults table above; temperature <= 0 means greedy.
+// The Qwen4 tables have no min_p and ignore the client's (min_p stays 0 there: the qwen4 path is unchanged).
 SamplingParams resolve_sampling(const server::ChatRequest& req, bool thinking);
+SamplingParams resolve_sampling(const server::ChatRequest& req, const SamplingDefaults& d);
 
 class ChatBackend : public server::Backend {
  public:
@@ -61,6 +70,7 @@ class ChatBackend : public server::Backend {
   Engine& engine_;
   const tok::Tokenizer& tk_;
   ChatBackendOptions opt_;
+  std::unique_ptr<tok::ChatFormat> fmt_;
   std::mutex mu_;
   std::vector<std::unique_ptr<Session>> sessions_;
 };

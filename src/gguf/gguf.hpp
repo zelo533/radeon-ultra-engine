@@ -49,6 +49,13 @@ struct Tensor {
   uint64_t row_elems() const;      // dims[0] (1 when there are no dims)
   uint64_t n_rows() const;         // product of dims[1..]: rows are numbered across all higher dimensions
   uint64_t row_bytes() const;      // bytes of one row (rows are contiguous, no padding)
+  // dims without trailing 1s (at least one dim when there are any), as ggml sees the shape: some writers store every
+  // tensor with 4 dims ([3072, 262144, 1, 1]); llama.cpp's writer stores ggml_n_dims dims.
+  std::vector<uint64_t> shape() const {
+    std::vector<uint64_t> s = dims;
+    while (s.size() > 1 && s.back() == 1) s.pop_back();
+    return s;
+  }
 };
 
 // Description of one metadata entry (for dumps).

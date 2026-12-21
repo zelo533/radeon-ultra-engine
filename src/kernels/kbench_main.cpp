@@ -6,7 +6,7 @@
 //   rue-kbench bench  NAME|all [--variant SPEC] [--shape SPEC] [--sweep] [--top N] [--pool-mib N] [--target-us N] [--reps N]
 //                              [--runs N] [--warm-ms N] [--no-barrier] [--no-verify] [--profile] [--mem mapped|local] [--seed N] [--json]
 //
-// SPEC = name=value,name=a|b,...   (variant axes / shape parameters; see `list`). Global: --device X (default PCI id 0x744c
+// SPEC = name=value,name=a|b,...   (variant axes / shape parameters; see `list`). Global: --device X (default: the first RDNA3 desktop card
 // or RUE_DEVICE). Exit code 0 = everything ran and matched; 1 = a parity or verification failure; 2 = usage or setup error.
 // With --json the results are JSON lines on stdout (one object per measurement) and the human text goes to stderr.
 #include <algorithm>

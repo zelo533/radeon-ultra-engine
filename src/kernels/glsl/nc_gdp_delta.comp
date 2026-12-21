@@ -1,0 +1,390 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#include "rue_bda.glsl"
+#include "act32.glsl"
+
+// nc_gdp_delta: the gated delta product (GDP) token mixer of one Mistral 5 Nano (nemochonk) layer for COLS consecutive tokens, in ONE
+// dispatch. Derived from gdn_delta.comp (qwen4; that file is not changed). Maths: src/ref/nc_ops.{hpp,cpp} gdp_step (= llama.cpp
+// nemochonk.cpp build_gdp), which the definition (defs/nc_gdp_delta.cpp) calls as its CPU reference.
+//
+// Per head h (24, each with its own q and k: no GQA) and column c (token position p = pos0 + c; columns advance the state in registers):
+//   conv:  x[ch] = silu( sum_{t=0..3} w[ch][t] * raw[p-3+t][ch] ) over the 16896 channels q | k x3 | v x3 (update-major order of the
+//          converter): q h*128+i, k_s 3072+(s*24+h)*128+i, v_s 12288+(s*24+h)*64+j. raw = the projection ring [ring_len][ring_stride],
+//          slot = position mod ring_len; positions < 0 read 0 (sequence start)
+//   L2:    q and the three k_s: x * rsqrt(sum x^2 + 1e-6)
+//   gates: beta_s = sigmoid(ba[s*24+h]) (s = 0..2);  g = softplus(ba[72+h] + dt_b[h]) * ssm_a[h] (clamped to [decay_min, 0] when
+//          decay_min < 0);  e = exp(g)
+//   state: three sequential updates of S[h][j][i] (j < 64 value rows, i < 128 key columns; llama.cpp pads v to 128 with zeros, the
+//          padded rows of its square state stay exactly zero, so only the 64 real rows are kept):
+//            s = 0: S_j *= e;   every s: kv = S_j . k_s;  d = (v_s[j] - kv) * beta_s;  S_j += k_s * d
+//          read after the last:  o_j = (S_j . q) / sqrt(128)            (1/sqrt(d) with d = 128 because llama.cpp pads v to d)
+//   out:   gt_j = o_j * silu(z[h*64+j]);  u_j = gt_j * (1 / sqrt(mean_head(gt^2) + rms_eps)) * ssm_norm[h*64+j]
+//          -> act32 [COLS][1536] (+ floats): the input of wo. This is the order of nemochonk.cpp (gate, then per-head RMS norm, then
+//          ssm_norm per channel), not gdn_delta's (norm, weight, then sigmoid gate).
+// A wave owns CPW state rows j (4 floats per lane, one 16-byte load per row); a workgroup is WGPH-th of a head (64/WGPH rows).
+// Per column the same instruction sequence runs for every COLS and every WGPH, and a replayed column runs the same function as an own
+// column, so the words of column c never depend on COLS, on the other columns or on how the state got there (row-exactness).
+//
+// Workgroup: (1) all conv input loads issued together (unconditional), conv + silu of q, k x3 and this workgroup's v rows, gates;
+// (2) q and the three k of every column L2-normalised once per workgroup (a wave per vector); (3) the replay of stored columns;
+// (4) the own columns; (5) the gate and the per-head norm. WGPH > 1: each workgroup writes its gated values and the partial sums of
+// squares of its rows (the first levels of the 32-lane tree), the LAST workgroup of the head to arrive (counter ctrl[h], reset by it)
+// finishes the norm and writes act32 (the same bits as WGPH = 1, no second dispatch).
+//
+// Window support (as gdn_delta): pc.flags bit 0 leaves S untouched (a window of drafted tokens); STORE (pc.store != 0) writes the
+// per-column replay inputs (khat [3][24][128], v [3][24][64], beta [3][24], e [24] = STORE_COL floats per column); pc.replay /
+// pc.n_replay (<= 33) applies stored columns of an earlier window to S BEFORE this dispatch's own columns (the lazy commit); flags bit 1
+// writes S after the replay, bit 2 (flush) stops after that.
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint COLS = 1;     // 1..8 columns per pass
+layout(constant_id = 2) const uint WGPH = 1;     // workgroups per head: 1, 2, 4
+layout(constant_id = 3) const uint CPW = 4;      // state rows per wave: 1, 2, 4
+layout(constant_id = 6) const uint RS = 1;       // CPW == 4: the four lane sums of a step reduced together (same tree as four subgroupAdd)
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer RwF4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RoF4b { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CoF32 { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer CoU32 { uint v[]; };
+
+layout(push_constant, std430) uniform PC {
+    RoF32 ring;        // [ring_len][ring_stride] raw projection wq|wk|wv x (16896 channels first), slot = position mod ring_len
+    RoF32 z;           // [COLS][z_stride]  output gate input wg x (1536 used)
+    RoF32 ba;          // [COLS][ba_stride] beta_raw [3][24] at 0..71, alpha [24] at 72..95
+    RoF32 convw;       // [16896][4]        ssm_conv1d, tap 0 = oldest, tap 3 = the current token
+    RoF32 ssm_a;       // [24]              -exp(A_log)
+    RoF32 dtb;         // [24]              ssm_dt bias
+    RoF32 nrm;         // [1536]            ssm_norm (one weight per channel)
+    RwF32 state;       // [24][64][128] state in
+    RwF32 sout;        // state out (the same address as state for in-place use; ignored when flags & 1)
+    uint64_t oq;       // act32 q [COLS][1536] bytes
+    uint64_t od;       // act32 d [COLS][48]
+    uint64_t os_;      // act32 s [COLS][96]
+    RwF32 ofl;         // [COLS][1536] u floats (0 = not written)
+    CoF32 oraw;        // WGPH > 1: gated values [COLS][1536] then partial sums [COLS][24][WGPH]
+    RwF32 store;       // replay store written by this pass (0 = no)
+    RoF32 replay;      // replay store to apply first (n_replay columns)
+    RwF32 dbg;         // test taps, DBG_STRIDE floats per (column, head) (0 = no)
+    CoU32 ctrl;        // WGPH > 1: [24] completion counters of this layer's heads (persistent, zero; the last workgroup of a head resets its counter)
+    uint pos0, ring_len, ring_stride, z_stride, ba_stride, n_replay;
+    uint flags;        // bit 0: do not write the state back; bit 1: write the state after the replay, before the own columns; bit 2: stop after that (flush)
+    float decay_min;   // ssm_decay_min: g clamped to [decay_min, 0] only when < 0
+    float l2_eps;      // 1e-6 (build_gdn_l2_norm)
+    float rms_eps;     // f_norm_rms_eps (the per-head output norm)
+} pc;
+
+const uint NW = gl_WorkGroupSize.x / 32u;        // waves per workgroup
+const uint NROW = 64u / WGPH;                    // state rows per workgroup
+const uint ITER = NROW / (NW * CPW);             // must be 1 (the host only builds such variants)
+const uint K_OFF = 3072u;                        // first k channel (24 * 128)
+const uint V_OFF = 12288u;                       // first v channel (24 * 128 * 4)
+const uint STORE_COL = 13920u;                   // 9216 khat + 4608 v + 72 beta + 24 e
+const uint ST_V = 9216u, ST_B = 13824u, ST_E = 13896u;
+const uint DBG_STRIDE = 772u;                    // q 0..127, k_s 128+s*128.., v_s 512+s*64.., o 704..767, beta_s 768+s, e 771
+const uint OUTN = 1536u;
+const float OSCALE = 0.08838834764831845;        // 1/sqrt(128), float
+
+shared float sh_x[COLS * 512u];                  // conv + silu of q, k0, k1, k2 per column (one scalar per thread)
+shared vec4 sh_n4[COLS * 128u];                  // the L2-normalised vectors, vector t = c*4 + (0 q, 1 + s k_s), one vec4 per lane
+shared float sh_v[COLS * 3u * NROW];             // v of this workgroup's rows, [c][s][row]
+shared float sh_o[COLS * NROW];                  // o (core) of this workgroup's rows
+shared float sh_gt[COLS * NROW];                 // o * silu(z)
+shared float sh_g[COLS * 4u];                    // beta0, beta1, beta2, e
+shared uint sh_last;
+
+float sigmoidf(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+// u_j for j = b*32 + lane of head h from the gated value and the head's sum of squares; quantise and store
+void finish_block(uint c, uint h, uint b, uint lane, float sumsq, float gt) {
+    precise float mean = sumsq / 64.0;
+    precise float scale = 1.0 / sqrt(mean + pc.rms_eps);
+    const uint j = b * 32u + lane;
+    precise float y = gt * scale;
+    y = y * pc.nrm.v[h * 64u + j];
+    Act32Out ao = act32_block(y);
+    act32_store(ao, pc.oq, pc.od, pc.os_, c * (OUTN / 32u) + h * 2u + b);
+    if (uint64_t(pc.ofl) != 0ul) pc.ofl.v[c * OUTN + h * 64u + j] = y;
+}
+
+// The four sums over the 32 lanes of (a0, a1, a2, a3), each with the SAME tree as subgroupAdd (gdn_delta.comp red4).
+vec4 red4(float a0, float a1, float a2, float a3) {
+    const bool b0 = (gl_SubgroupInvocationID & 1u) != 0u, b1 = (gl_SubgroupInvocationID & 2u) != 0u;
+    precise float n0 = (b0 ? a1 : a0) + subgroupQuadSwapHorizontal(b0 ? a0 : a1);
+    precise float n1 = (b0 ? a3 : a2) + subgroupQuadSwapHorizontal(b0 ? a2 : a3);
+    precise float m = (b1 ? n1 : n0) + subgroupQuadSwapVertical(b1 ? n0 : n1);
+    precise float m3 = m + subgroupShuffleXor(m, 4u);
+    precise float m4 = m3 + subgroupShuffleXor(m3, 8u);
+    precise float m5 = m4 + subgroupShuffleXor(m4, 16u);
+    return vec4(subgroupBroadcast(m5, 0u), subgroupBroadcast(m5, 1u), subgroupBroadcast(m5, 2u), subgroupBroadcast(m5, 3u));
+}
+
+// the CPW lane sums of a wave, every lane gets them
+void lane_sums(float p[CPW], out float r[CPW]) {
+    if (RS != 0u && CPW == 4u) {
+        const vec4 t = red4(p[0], p[1], p[2 % CPW], p[3 % CPW]);
+        [[unroll]] for (uint cc = 0; cc < CPW; cc++) r[cc] = t[cc & 3u];
+    } else {
+        [[unroll]] for (uint cc = 0; cc < CPW; cc++) r[cc] = subgroupAdd(p[cc]);
+    }
+}
+
+// one delta update of the wave's state rows (decay first when `decay`): the only place the state changes, used by own and replayed columns
+void delta_step(inout vec4 s[CPW], vec4 kk, float beta, bool decay, float ee, float vj[CPW]) {
+    float kvp[CPW];
+    [[unroll]] for (uint cc = 0; cc < CPW; cc++) {
+        if (decay) s[cc] = s[cc] * ee;                       // S_j *= exp(g)
+        precise float p = s[cc].x * kk.x;
+        p = fma(s[cc].y, kk.y, p);
+        p = fma(s[cc].z, kk.z, p);
+        p = fma(s[cc].w, kk.w, p);
+        kvp[cc] = p;
+    }
+    float kv[CPW];
+    lane_sums(kvp, kv);
+    [[unroll]] for (uint cc = 0; cc < CPW; cc++) {
+        precise float d = (vj[cc] - kv[cc]) * beta;
+        s[cc] = fma(kk, vec4(d), s[cc]);                     // S_j += k * d
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid & 31u;
+    const uint wave = tid >> 5;
+
+    const uint h = gl_WorkGroupID.x / WGPH;
+    const uint part = gl_WorkGroupID.x % WGPH;
+    const uint j0 = part * NROW;
+    const bool flush = (pc.flags & 4u) != 0u;
+    const bool storing = uint64_t(pc.store) != 0ul;
+    const bool dbging = uint64_t(pc.dbg) != 0ul;
+
+    // ---- state rows of this wave (loaded first: the loads overlap with the prologue) ----
+    const uint jl0 = wave * CPW;
+    vec4 s[CPW];
+    {
+        RwF4 sp = RUE_PTR(RwF4, pc.state, (((h * 64u + j0 + jl0) * 128u) + lane * 4u) * 4u);
+        [[unroll]] for (uint cc = 0; cc < CPW; cc++) s[cc] = sp.v[cc * 32u];   // row cc: 128 floats = 32 vec4 apart
+    }
+    const uint nrep = min(pc.n_replay, 33u);
+
+    if (!flush) {
+        // ---- prologue: conv + silu of the channels this workgroup needs (all loads first, then the arithmetic), gates ----
+        const uint NCH = 512u + 3u * NROW;
+        const uint NIT = (NCH + gl_WorkGroupSize.x - 1u) / gl_WorkGroupSize.x;
+        vec4 cw[NIT];
+        float xr[NIT * (COLS + 3u)];
+        [[unroll]] for (uint it = 0; it < NIT; it++) {
+            const uint u = tid + it * gl_WorkGroupSize.x;
+            uint chn = 0u;
+            if (u < 128u) chn = h * 128u + u;
+            else if (u < 512u) chn = K_OFF + ((((u - 128u) >> 7) * 24u) + h) * 128u + (u & 127u);
+            else { const uint t = u - 512u; chn = V_OFF + (((t / NROW) * 24u) + h) * 64u + j0 + (t % NROW); }
+            cw[it] = vec4(0.0);
+            [[unroll]] for (uint i = 0; i < COLS + 3u; i++) xr[it * (COLS + 3u) + i] = 0.0;
+            if (u < NCH) {
+                cw[it] = RUE_PTR(RoF4b, pc.convw, chn * 16u).v[0];
+                // the raw projections of positions pos0 - 3 .. pos0 + COLS - 1 (column c uses c .. c + 3), all loads independent and
+                // unconditional; positions below 0 read slot 0 and are replaced by 0
+                [[unroll]] for (uint i = 0; i < COLS + 3u; i++) {
+                    const int pp = int(pc.pos0) - 3 + int(i);
+                    const uint slot = pp < 0 ? 0u : uint(pp) % pc.ring_len;
+                    const float x = pc.ring.v[slot * pc.ring_stride + chn];
+                    xr[it * (COLS + 3u) + i] = pp < 0 ? 0.0 : x;
+                }
+            }
+        }
+        [[unroll]] for (uint it = 0; it < NIT; it++) {
+            const uint u = tid + it * gl_WorkGroupSize.x;
+            if (u < NCH) {
+                const vec4 w = cw[it];
+                float sv[COLS];
+                [[unroll]] for (uint c = 0; c < COLS; c++) {
+                    precise float acc = w.x * xr[it * (COLS + 3u) + c];
+                    acc = fma(w.y, xr[it * (COLS + 3u) + c + 1u], acc);
+                    acc = fma(w.z, xr[it * (COLS + 3u) + c + 2u], acc);
+                    acc = fma(w.w, xr[it * (COLS + 3u) + c + 3u], acc);
+                    precise float t = acc / (1.0 + exp(-acc));
+                    sv[c] = t;
+                }
+                if (u < 512u) {
+                    [[unroll]] for (uint c = 0; c < COLS; c++) sh_x[c * 512u + u] = sv[c];
+                } else {
+                    const uint t = u - 512u, st = t / NROW, jl = t % NROW;
+                    [[unroll]] for (uint c = 0; c < COLS; c++) sh_v[(c * 3u + st) * NROW + jl] = sv[c];
+                    if (storing) { [[unroll]] for (uint c = 0; c < COLS; c++) pc.store.v[c * STORE_COL + ST_V + (st * 24u + h) * 64u + j0 + jl] = sv[c]; }
+                }
+            }
+        }
+        if (tid < COLS * 4u) {
+            const uint c = tid >> 2, w = tid & 3u;
+            float val;
+            if (w < 3u) {
+                precise float braw = pc.ba.v[c * pc.ba_stride + w * 24u + h];
+                val = sigmoidf(braw);
+            } else {
+                precise float a = pc.ba.v[c * pc.ba_stride + 72u + h] + pc.dtb.v[h];
+                precise float t = exp(a);
+                precise float sp = a > 20.0 ? a : (t < 2.44140625e-4 ? t * fma(-0.5, t, 1.0) : log(1.0 + t));
+                precise float g = sp * pc.ssm_a.v[h];
+                if (pc.decay_min < 0.0) g = max(min(g, 0.0), pc.decay_min);
+                val = exp(g);
+            }
+            sh_g[c * 4u + w] = val;
+            if (storing && part == 0u) pc.store.v[c * STORE_COL + (w < 3u ? ST_B + w * 24u + h : ST_E + h)] = val;
+            if (dbging && part == 0u) pc.dbg.v[(c * 24u + h) * DBG_STRIDE + 768u + w] = val;
+        }
+        barrier();
+
+        // ---- L2 norm of q and the three k of every column, ONCE per workgroup (a wave per vector) ----
+        for (uint t = wave; t < 4u * COLS; t += NW) {
+            const uint c = t >> 2, which = t & 3u;
+            vec4 x = vec4(sh_x[t * 128u + lane * 4u], sh_x[t * 128u + lane * 4u + 1u], sh_x[t * 128u + lane * 4u + 2u], sh_x[t * 128u + lane * 4u + 3u]);
+            precise float ss = x.x * x.x;
+            ss = fma(x.y, x.y, ss); ss = fma(x.z, x.z, ss); ss = fma(x.w, x.w, ss);
+            precise float sum = subgroupAdd(ss);
+            precise float nn = inversesqrt(sum + pc.l2_eps);
+            x = x * nn;
+            sh_n4[t * 32u + lane] = x;
+            if (which != 0u && storing && part == 0u) RUE_PTR(RwF4, pc.store, (c * STORE_COL + ((which - 1u) * 24u + h) * 128u + lane * 4u) * 4u).v[0] = x;
+            if (dbging && part == 0u) RUE_PTR(RwF4, pc.dbg, ((c * 24u + h) * DBG_STRIDE + which * 128u + lane * 4u) * 4u).v[0] = x;
+        }
+        barrier();
+    }
+
+    // ---- replay of the previous window's accepted columns (state advance only); in a flush this is all there is ----
+    for (uint r = 0; r < nrep; r++) {
+        const uint rb = r * STORE_COL;
+        const float ee = pc.replay.v[rb + ST_E + h];
+        [[unroll]] for (uint st = 0; st < 3u; st++) {
+            const vec4 kk = RUE_PTR(RoF4b, pc.replay, (rb + (st * 24u + h) * 128u + lane * 4u) * 4u).v[0];
+            const float beta = pc.replay.v[rb + ST_B + st * 24u + h];
+            float vj[CPW];
+            [[unroll]] for (uint cc = 0; cc < CPW; cc++) vj[cc] = pc.replay.v[rb + ST_V + (st * 24u + h) * 64u + j0 + jl0 + cc];
+            delta_step(s, kk, beta, st == 0u, ee, vj);
+        }
+    }
+    if (flush) {
+        if (pc.n_replay != 0u) {
+            RwF4 sp = RUE_PTR(RwF4, pc.sout, (((h * 64u + j0 + jl0) * 128u) + lane * 4u) * 4u);
+            [[unroll]] for (uint cc = 0; cc < CPW; cc++) sp.v[cc * 32u] = s[cc];
+        }
+        return;
+    }
+
+    // lazy commit: flags bit 1 writes the state back NOW (replayed columns applied, this pass's own columns not yet). No barrier needed:
+    // every wave writes the state rows it read.
+    if ((pc.flags & 2u) != 0u && pc.n_replay != 0u) {
+        RwF4 sp = RUE_PTR(RwF4, pc.sout, (((h * 64u + j0 + jl0) * 128u) + lane * 4u) * 4u);
+        [[unroll]] for (uint cc = 0; cc < CPW; cc++) sp.v[cc * 32u] = s[cc];
+    }
+
+    // ---- the columns, in order: three updates, then the read ----
+    for (uint c = 0; c < COLS; c++) {
+        const float ee = sh_g[c * 4u + 3u];
+        [[unroll]] for (uint st = 0; st < 3u; st++) {
+            const vec4 kk = sh_n4[(c * 4u + 1u + st) * 32u + lane];
+            const float beta = sh_g[c * 4u + st];
+            float vj[CPW];
+            [[unroll]] for (uint cc = 0; cc < CPW; cc++) vj[cc] = sh_v[(c * 3u + st) * NROW + jl0 + cc];
+            delta_step(s, kk, beta, st == 0u, ee, vj);
+        }
+        const vec4 q4 = sh_n4[(c * 4u) * 32u + lane];
+        float opp[CPW];
+        [[unroll]] for (uint cc = 0; cc < CPW; cc++) {
+            precise float op = s[cc].x * q4.x;
+            op = fma(s[cc].y, q4.y, op);
+            op = fma(s[cc].z, q4.z, op);
+            op = fma(s[cc].w, q4.w, op);
+            opp[cc] = op;
+        }
+        float ov[CPW];
+        lane_sums(opp, ov);
+        if (lane == 0u) {
+            [[unroll]] for (uint cc = 0; cc < CPW; cc++) sh_o[c * NROW + jl0 + cc] = ov[cc] * OSCALE;
+        }
+    }
+
+    // ---- commit the state ----
+    if ((pc.flags & 1u) == 0u) {
+        RwF4 sp = RUE_PTR(RwF4, pc.sout, (((h * 64u + j0 + jl0) * 128u) + lane * 4u) * 4u);
+        [[unroll]] for (uint cc = 0; cc < CPW; cc++) sp.v[cc * 32u] = s[cc];
+    }
+    barrier();
+
+    // ---- output gate: gt = o * silu(z) ----
+    for (uint i = tid; i < COLS * NROW; i += gl_WorkGroupSize.x) {
+        const uint c = i / NROW, jl = i % NROW;
+        precise float zz = pc.z.v[c * pc.z_stride + h * 64u + j0 + jl];
+        precise float sz = zz / (1.0 + exp(-zz));
+        precise float gt = sh_o[i] * sz;
+        sh_gt[i] = gt;
+        if (dbging) pc.dbg.v[(c * 24u + h) * DBG_STRIDE + 704u + j0 + jl] = sh_o[i];
+    }
+    if (dbging) {   // test taps: v of every state row of this workgroup
+        for (uint i = tid; i < COLS * 3u * NROW; i += gl_WorkGroupSize.x) {
+            const uint c = i / (3u * NROW), st = (i / NROW) % 3u, jl = i % NROW;
+            pc.dbg.v[(c * 24u + h) * DBG_STRIDE + 512u + st * 64u + j0 + jl] = sh_v[i];
+        }
+    }
+    barrier();
+
+    // ---- per-head RMS norm * ssm_norm -> act32 ----
+    if (WGPH == 1u) {
+        for (uint c = wave; c < COLS; c += NW) {
+            // lane l holds rows 2l and 2l+1
+            const float g0 = sh_gt[c * NROW + lane * 2u], g1 = sh_gt[c * NROW + lane * 2u + 1u];
+            precise float t = g0 * g0;
+            t = fma(g1, g1, t);
+            precise float sumsq = subgroupAdd(t);
+            finish_block(c, h, 0u, lane, sumsq, sh_gt[c * NROW + lane]);
+            finish_block(c, h, 1u, lane, sumsq, sh_gt[c * NROW + 32u + lane]);
+        }
+    } else {
+        // gated values and the partial sums of this workgroup go to global memory (coherent); the LAST workgroup of the head to arrive
+        // finishes the norm of all 64 rows
+        for (uint i = tid; i < COLS * NROW; i += gl_WorkGroupSize.x) {
+            const uint c = i / NROW, jl = i % NROW;
+            pc.oraw.v[c * OUTN + h * 64u + j0 + jl] = sh_gt[i];
+        }
+        // lane l (< NROW / 2) holds this workgroup's rows 2l, 2l+1 with the same fma as the single-workgroup form; the clustered add over
+        // NROW / 2 lanes is the first levels of its 32-lane tree
+        for (uint c = wave; c < COLS; c += NW) {
+            precise float t = 0.0;
+            if (lane < NROW / 2u) {
+                const float g0 = sh_gt[c * NROW + lane * 2u], g1 = sh_gt[c * NROW + lane * 2u + 1u];
+                t = g0 * g0;
+                t = fma(g1, g1, t);
+            }
+            precise float sumsq = WGPH >= 4u ? subgroupClusteredAdd(t, 8u) : subgroupClusteredAdd(t, 16u);   // WGPH 2: 16 lanes, 4: 8
+            if (lane == 0u) pc.oraw.v[COLS * OUTN + (c * 24u + h) * WGPH + part] = sumsq;
+        }
+        memoryBarrierBuffer();
+        barrier();
+        if (tid == 0u) {
+            const uint old = atomicAdd(pc.ctrl.v[h], 1u);
+            sh_last = (old + 1u == WGPH) ? 1u : 0u;
+        }
+        barrier();
+        if (sh_last == 0u) return;
+        memoryBarrierBuffer();
+        for (uint u = wave; u < COLS * 2u; u += NW) {
+            const uint c = u >> 1, b = u & 1u;
+            // the remaining levels of the same tree: pairwise sums of neighbours, so the sum is bit-identical for every WGPH
+            float pp[WGPH];
+            [[unroll]] for (uint i = 0; i < WGPH; i++) pp[i] = pc.oraw.v[COLS * OUTN + (c * 24u + h) * WGPH + i];
+            [[unroll]] for (uint n = WGPH; n > 1u; n >>= 1) {
+                [[unroll]] for (uint i = 0; i < n / 2u; i++) { precise float t2 = pp[2u * i] + pp[2u * i + 1u]; pp[i] = t2; }
+            }
+            const float gt = pc.oraw.v[c * OUTN + h * 64u + b * 32u + lane];
+            finish_block(c, h, b, lane, pp[0], gt);
+        }
+        if (tid == 0u) pc.ctrl.v[h] = 0u;
+    }
+}

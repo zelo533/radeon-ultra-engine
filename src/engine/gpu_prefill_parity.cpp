@@ -8,6 +8,7 @@
 //                    (another cut is another float order). The only criterion is the first-token KL of every variant against decode-only (limit 0.05); the comparisons between the feed
 //                    lists and of the states are printed, not judged
 //   --mode oracle    distribution level against llama.cpp: for a sample of positions p of mixed512 / gen code / gen think: prefill p tokens, logits at p
+//   --mode idxcheck  the indexer of the last attention layer on real text at --positions a,b,c (up to 131,000): the card's selection against the CPU's exact top-512, its scores against double precision
 //   --mode kl        prefill-only logits at the last position vs decode-only for an arbitrary id file (--ids-file)
 //   rue-prefillparity [--mode M] [--n N] [--gen G] [--kv CELLS] [--src mixed512|long2100] [--stride S]
 #include <algorithm>
@@ -160,11 +161,13 @@ struct Snap {
   std::vector<uint16_t> idx;
   std::vector<std::vector<uint16_t>> k, v, pooled;
   uint32_t n = 0;
+  bool q8 = false;   // the K / V cells are the dequantised 8-bit cache
 };
 Snap snapshot(GpuCore& core, uint32_t n) {
   SeqState& s = core.seq();
   Snap o;
   o.n = n;
+  o.q8 = core.kv_format().compressed();
   o.gdn.resize(s.gdn_state.size / 4);
   s.gdn_state.download(o.gdn.data(), s.gdn_state.size);
   o.gconv.resize(s.gdn_conv.size / 4);
@@ -175,9 +178,7 @@ Snap snapshot(GpuCore& core, uint32_t n) {
   s.idx_raw.download(o.idx.data(), s.idx_raw.size);
   const size_t nblocks = core.capacity() / 4;
   for (size_t l = 0; l < s.kv_k.size(); ++l) {
-    std::vector<uint16_t> k(size_t(n) * 512), v(size_t(n) * 512), pl(size_t(n / 4) * 128);
-    s.kv_k[l].download(k.data(), k.size() * 2);
-    s.kv_v[l].download(v.data(), v.size() * 2);
+    std::vector<uint16_t> k = kv_read_f16(s.kv_k[l], core.kv_format().k, 0, n), v = kv_read_f16(s.kv_v[l], core.kv_format().v, 0, n), pl(size_t(n / 4) * 128);   // the 8-bit cache: the cells as the readers dequantise them
     if (!pl.empty()) s.pooled_keys.download(pl.data(), pl.size() * 2, l * nblocks * 128 * 2);
     o.k.push_back(std::move(k));
     o.v.push_back(std::move(v));
@@ -239,8 +240,11 @@ void compare_snaps(const Snap& a, const Snap& b, const char* tag, double tol_sta
       pw.rms_rel = std::max(pw.rms_rel, e.rms_rel); pw.max_abs = std::max(pw.max_abs, e.max_abs); pw.max_rel = std::max(pw.max_rel, e.max_rel);
     }
   }
-  report("K cells (worst of 10 layers)", kw, 2e-3);
-  report("V cells (worst of 10 layers)", vw, 2e-3);
+  // 8-bit cache: the two reads (batched, decode steps) quantise values that differ by the float order of the projections (1e-4 .. 1e-3 relative); a value near a rounding boundary of
+  // the step (1/127 of the group's largest) lands one step apart, which is about 1e-2 of the cell's rms for the values that flip: the limit for the dequantised cells is 1e-2 instead of 2e-3
+  const double kv_tol = a.q8 ? 1e-2 : 2e-3;
+  report("K cells (worst of 10 layers)", kw, kv_tol);
+  report("V cells (worst of 10 layers)", vw, kv_tol);
   report("pooled keys (worst of 10 layers)", pw, 2e-3);
 }
 
@@ -594,7 +598,7 @@ int main(int argc, char** argv) {
     double tol = 1e-3;
     bool inject = false;
     int block_arg = 2;
-    std::string dump_file, vs_file;
+    std::string dump_file, vs_file, pos_list;
     bool use_pf = false;
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
@@ -612,6 +616,7 @@ int main(int argc, char** argv) {
       else if (a == "--inject") inject = true;
       else if (a == "--block") block_arg = std::atoi(val().c_str());
       else if (a == "--pf") use_pf = true;
+      else if (a == "--positions") pos_list = val();
       else if (a == "--dump") dump_file = val();
       else if (a == "--vs") vs_file = val();
       else fail("usage: rue-prefillparity [--mode rows|handover|chunks|oracle|kl] [--n N] [--gen G] [--kv CELLS] [--src mixed512|long2100|FILE] [--stride S] [--tol X]");
@@ -624,7 +629,7 @@ int main(int argc, char** argv) {
     g_strict = inject;
     GpuCoreOptions go;
     go.kv_cells = kv;
-    go.parity = false;
+    go.parity = mode == "idxcheck";   // idxcheck reads decode workspace buffers after a step: one slot per buffer
     go.calibrate = true;
     GpuCore core(go);
     GpuPrefill* pfp = core.prefill_enabled() ? &core.prefill() : nullptr;   // RUE_PREFILL=off: no prefill object (decode-only checks)
@@ -642,7 +647,84 @@ int main(int argc, char** argv) {
       if (r != b) fail("prefill stopped at %u of %zu", r, b);
     };
 
-    if (mode == "decode") {
+    if (mode == "idxcheck") {
+      // the indexer of the LAST attention layer (block 39) on real text at the given positions (--positions a,b,c; ascending, >= 2,100): the text is read by batched chunks up to P, then one decode step
+      // at position P (the sparse plan). From that step: the scores (idx.score), the selection (idx.sel) and the roped indexer query (idx.q) of the layer, and its pooled keys from the sequence state.
+      //   (1) the selection must equal the exact CPU top-512 of the card's OWN scores: ties to the lower block id, ascending ids (integer comparison, no tolerance)
+      //   (2) the card's scores against a double-precision recomputation from idx.q and the pooled keys: tolerance of the idx_score kernel test (6e-6 x sum |terms| x 1/sqrt(128) + 1e-9)
+      //   (3) the selection against the top-512 of the double-precision scores (blocks that differ sit at the 512th place within the tolerance: reported)
+      std::vector<uint32_t> cps;
+      for (size_t a = 0; a <= pos_list.size();) {
+        size_t b = pos_list.find(',', a);
+        if (b == std::string::npos) b = pos_list.size();
+        if (b > a) cps.push_back(static_cast<uint32_t>(std::atol(pos_list.substr(a, b - a).c_str())));
+        a = b + 1;
+        if (b == pos_list.size()) break;
+      }
+      if (cps.empty()) fail("idxcheck: --positions a,b,c");
+      if (cps.back() + 1 > ids.size()) fail("idxcheck: %zu ids, a checkpoint needs %u", ids.size(), cps.back() + 1);
+      if (cps.back() + 8 > core.capacity()) fail("--kv must be at least %u", cps.back() + 8);
+      std::vector<int32_t> t32(ids.begin(), ids.end());
+      core.reset_state();
+      uint32_t done = 0;
+      const uint32_t nblocks = core.capacity() / 4;
+      int bad = 0;
+      for (uint32_t P : cps) {
+        double t0 = now_s();
+        if (P > done) done = pfp->feed(t32, done, P);
+        core.step(static_cast<uint32_t>(ids[P]), HeadMode::None);
+        done = P + 1;
+        DecodeExec* ex = core.last_exec();
+        const std::vector<float> score = to_floats(ex->ws->read("idx.score"));
+        std::vector<uint8_t> selraw = ex->ws->read("idx.sel");
+        const uint32_t* sel = reinterpret_cast<const uint32_t*>(selraw.data());
+        const std::vector<float> iq = to_floats(ex->ws->read("idx.q"));
+        const uint32_t nv = (P + 1) / 4;
+        std::vector<uint16_t> pk(static_cast<size_t>(nv) * 128);
+        core.seq().pooled_keys.download(pk.data(), pk.size() * 2, static_cast<size_t>(9) * nblocks * 128 * 2);
+        // (1) exact select on the card's scores
+        auto key = [](float x) { uint32_t u; std::memcpy(&u, &x, 4); if (std::isnan(x)) return 0u; return (u & 0x80000000u) ? ~u : (u | 0x80000000u); };
+        std::vector<uint32_t> idx(nv);
+        for (uint32_t b = 0; b < nv; ++b) idx[b] = b;
+        std::stable_sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) { return key(score[a]) > key(score[b]); });
+        idx.resize(std::min<uint32_t>(nv, 512));
+        std::sort(idx.begin(), idx.end());
+        uint32_t sel_diff = 0;
+        for (uint32_t j = 0; j < 512; ++j) sel_diff += (j < idx.size() ? idx[j] : 0xFFFFFFFFu) != sel[j];
+        // (2) the scores against double precision
+        std::vector<double> ref(nv);
+        uint32_t viol = 0;
+        double worst = 0;
+        for (uint32_t b = 0; b < nv; ++b) {
+          double sum = 0, sabs = 0;
+          for (int h = 0; h < 4; ++h) {
+            double a = 0, aa = 0;
+            for (int d = 0; d < 128; ++d) {
+              const double x = double(iq[h * 128 + d]) * double(kernels::f16_to_f32(pk[static_cast<size_t>(b) * 128 + d]));
+              a += x; aa += std::fabs(x);
+            }
+            sum += std::max(a, 0.0); sabs += aa;
+          }
+          ref[b] = sum * 0.08838834764831845;
+          const double tol = 6e-6 * sabs * 0.08838834764831845 + 1e-9, err = std::fabs(double(score[b]) - ref[b]);
+          worst = std::max(worst, err / tol);
+          viol += err > tol;
+        }
+        // (3) the selection against the top-512 of the double-precision scores
+        std::vector<uint32_t> id2(nv);
+        for (uint32_t b = 0; b < nv; ++b) id2[b] = b;
+        std::stable_sort(id2.begin(), id2.end(), [&](uint32_t a, uint32_t b) { return ref[a] > ref[b]; });
+        id2.resize(std::min<uint32_t>(nv, 512));
+        std::sort(id2.begin(), id2.end());
+        uint32_t flips = 0;
+        { size_t i = 0, j = 0; while (i < id2.size() && j < 512) { if (id2[i] == sel[j]) { ++i; ++j; } else if (id2[i] < sel[j]) { ++flips; ++i; } else ++j; } flips += static_cast<uint32_t>(id2.size() - i); }
+        const bool ok = sel_diff == 0 && viol == 0;
+        std::printf("idxcheck position %6u (%5u blocks, %s): select vs exact top-512 of the card's scores: %u of 512 differ; scores outside tolerance: %u of %u (worst %.2f of the tolerance); selection vs double-precision top-512: %u block(s) differ  [%.1f s]  %s\n",
+                    P, nv, P >= 65536 ? "EPT 32" : "EPT 16", sel_diff, viol, nv, worst, flips, now_s() - t0, ok ? "ok" : "FAIL");
+        bad += !ok;
+      }
+      g_fail += bad;
+    } else if (mode == "decode") {
       // decode-only: N plain steps then a logits step (isolates decode-path faults from the prefill)
       const size_t N = static_cast<size_t>(n);
       const std::vector<long> ids2 = load_ids(src);

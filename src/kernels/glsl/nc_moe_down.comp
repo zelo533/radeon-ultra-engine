@@ -1,0 +1,154 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// nc_moe_down: Mistral 5 Nano routed-expert down projection of the 10 selected experts and their weighted sum into the
+// 768-float latent (research/m5n/DESIGN.md 2.4, 3.3, 3.4).
+//
+//   y_j[r] = D_e . hid[j]  (e = ids[j], D_e = [768][4096]),   out[r] = sum over j = 0..9 IN SLOT ORDER of w_j * y_j[r]
+//
+// Source of y_j per slot j (mail slot word, host status bit j of pc.hstat):
+//   hit                      -> computed here from the slot pool (pool + slot * slot_bytes + down_off)
+//   miss, host bit j set     -> y_j = hp[j][r], the host worker's UNWEIGHTED partial (f32 [10][768])
+//   miss, host bit j clear   -> computed here from the host copy over PCIe (host + id * host_stride + down_off);
+//                               nc_moe_up mode 2 must have produced hid[j] first.
+// DIRECTORIES (pc.pdir / pc.hdir != 0, the engine's form): the pool and the host copy are not one strided array each but any number
+// of allocations: hit -> pool + pdir[slot], miss -> host + hdir[id] (u64 byte offsets; the engine passes pool = host = 0 and absolute
+// addresses). slot_bytes / host_stride are then unused. 0 = the strided form above.
+// A host partial made by nc::down_row_card (defs/nc_host.hpp) is bit-identical to the card's y_j, and the weighting is the
+// same fma for both sources, so the result does not depend on which experts the host computed.
+// Float arithmetic (mirrored by nc::down_row_card / nc::down_sum): K = 4096 = 4 tiles per row; lane l owns block 32 t + l of
+// tile t = 0..3: acc = fma(float(isum_t), f_t, acc) in t order (acc from 0; f as in nc_moe_up), then the xor butterfly
+// 16, 8, 4, 2, 1 (acc += shuffleXor); out = fma(y_j, w_j, out) for j = 0..9 (out from 0).
+// GROUP (pc.group; prefill over a batch of tokens, directory form only):
+//   1 GROUPED: pc.mail is an array of grouped mails (nc_moe_up GROUP 1; word 33 + j = token or 0xFFFFFFFF = empty, word 43 + j =
+//     the pair index p of pick j); grid y = mail; hidden of pick j at row (mail * 10 + j) of hq / hd; the UNWEIGHTED y_j goes to
+//     yout + p * 768 floats (no sum). Every y_j is the GROUP 0 value bit for bit.
+//   2 COMBINE: grid y = token t; pc.mail = the routers' mails [t][64 words]; every pick's y_j is taken from hp + t * 7680 floats
+//     (hp[t][j][768] = the GROUP 1 output with p = t * 10 + j) and summed as in GROUP 0 (out = fma(y_j, w_j, out), j = 0..9);
+//     out goes to yout + t * pc.host_stride bytes. So a token's sum is the GROUP 0 sum bit for bit.
+// Geometry: one wave per NR consecutive rows (the act32 blocks of a slot are loaded once for the NR rows); grid
+// 768 / (NR * NWV). Variants: nc_moe_down_t<0..3> as nc_moe_up. spec 0 WG, 1 NR (1, 2, 4).
+// rue:variant nc_moe_down_t0 NC_T=0
+// rue:variant nc_moe_down_t1 NC_T=1 IQ_T=0 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant nc_moe_down_t2 NC_T=2 IQ_T=3 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+// rue:variant nc_moe_down_t3 NC_T=3 IQ_T=5 IQ_TBL_LDS=1 IQ_SIGN_TBL=1
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint NR = 2;
+#include "rue_bda.glsl"
+#if NC_T == 0
+#include "nc_mxfp4.glsl"
+const uint TILE_BYTES = NC_MX_TILE_BYTES;
+#else
+#include "dec_iq.glsl"
+const uint TILE_BYTES = IQ_TILE_BYTES;
+#endif
+#include "act32.glsl"
+
+layout(push_constant, std430) uniform PC {
+    uint64_t pool;
+    uint64_t host;
+    uint64_t mail;    // u32 [64] (nc_router)
+    uint64_t hq;      // hidden act32 q [10][4096] (nc_moe_up)
+    uint64_t hd;      // d [10][128]
+    uint64_t hp;      // host partials f32 [10][768]
+    uint64_t hstat;   // u32 host status (bit j: hp[j] present); 0 = no host answer
+    uint64_t yout;    // f32 [768]
+    uint slot_bytes;
+    uint host_stride;
+    uint down_off;
+    uint group;       // 0: one token; 1 grouped prefill mails; 2 combine (see above)
+    uint64_t hdir;    // u64 [512] byte offset of expert id in the host copy (0 = host + id * host_stride)
+    uint64_t pdir;    // u64 [slots] byte offset of slot s in the pool (0 = pool + slot * slot_bytes)
+} pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer RoU64d { uint64_t v[]; };
+
+const uint ROWS = 768u;
+const uint TPR = 4u;   // tiles per row (4096 / 32 / 32)
+const uint NS = 10u;
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint NWV = gl_WorkGroupSize.x / 32u;
+    const uint r0 = (gl_WorkGroupID.x * NWV + (lid >> 5)) * NR;
+#if NC_T != 0
+    iq_tbl_init(lid, gl_WorkGroupSize.x);
+    barrier();
+#endif
+    if (r0 >= ROWS) return;
+
+    const uint gm = gl_WorkGroupID.y;   // 0 for GROUP 0 (grid y = 1)
+    RoU32 mail = RoU32(pc.mail + uint64_t(gm) * 256u);
+    RoF32 mw = RoF32(pc.mail + uint64_t(gm) * 256u);
+    const uint hs = pc.group == 2u ? 0x3FFu : ((pc.hstat != uint64_t(0)) ? RoU32(pc.hstat).v[0] : 0u);
+    const uint64_t hpb = pc.hp + (pc.group == 2u ? uint64_t(gm) * uint64_t(NS * ROWS * 4u) : uint64_t(0));
+    float outv[NR];
+    [[unroll]] for (uint i = 0u; i < NR; i++) outv[i] = 0.0;
+
+    for (uint j = 0u; j < NS; j++) {
+        const uint id = mail.v[j];
+        const float wj = mw.v[NS + j];
+        const uint slot = mail.v[2u * NS + j];
+        const bool miss = slot == 0xFFFFFFFFu;
+        if (pc.group == 1u && mail.v[33u + j] == 0xFFFFFFFFu) continue;
+        const uint hj = pc.group == 1u ? gm * NS + j : j;   // row of the hidden act32
+        float y[NR];
+        if ((pc.group == 2u || miss) && ((hs >> j) & 1u) != 0u) {
+            [[unroll]] for (uint i = 0u; i < NR; i++) y[i] = RUE_PTR(RoF32, hpb, (j * ROWS + r0 + i) * 4u).v[0];
+        } else {
+            const uint64_t eb = (miss ? uint64_t(pc.host) + (pc.hdir != uint64_t(0) ? RoU64d(pc.hdir).v[id] : uint64_t(id) * uint64_t(pc.host_stride))
+                                      : uint64_t(pc.pool) + (pc.pdir != uint64_t(0) ? RoU64d(pc.pdir).v[slot] : uint64_t(slot) * uint64_t(pc.slot_bytes)))
+                                + uint64_t(pc.down_off);
+            uvec4 q0[TPR], q1[TPR];
+            float dv[TPR];
+            [[unroll]] for (uint t = 0u; t < TPR; t++) {
+                RoV4 qp = RUE_PTR(RoV4, pc.hq, hj * 4096u + (32u * t + lane) * 32u);
+                q0[t] = qp.v[0];
+                q1[t] = qp.v[1];
+                dv[t] = RUE_PTR(RoF32, pc.hd, (hj * 128u + 32u * t + lane) * 4u).v[0];
+            }
+            [[unroll]] for (uint i = 0u; i < NR; i++) {
+                const uint64_t rb = eb + uint64_t((r0 + i) * TPR * TILE_BYTES);
+                float acc = 0.0;
+#if NC_T == 0
+                uvec4 qs[TPR];
+                uint sc[TPR];
+                [[unroll]] for (uint t = 0u; t < TPR; t++) {
+                    qs[t] = RUE_PTR(RoV4, rb, t * TILE_BYTES + lane * 16u).v[0];
+                    sc[t] = uint(RUE_PTR(RoU8, rb, t * TILE_BYTES + 512u + lane).v[0]);
+                }
+                [[unroll]] for (uint t = 0u; t < TPR; t++)
+                    acc = fma(float(mx_isum(qs[t], q0[t], q1[t])), ldexp(dv[t], int(sc[t]) - 128), acc);
+#else
+                IqRaw rr[TPR];
+                [[unroll]] for (uint t = 0u; t < TPR; t++) rr[t] = iq_load(rb + uint64_t(t * TILE_BYTES), lane);
+                [[unroll]] for (uint t = 0u; t < TPR; t++) {
+                    precise float f = iq_dscale(rr[t]) * dv[t];
+                    acc = fma(float(iq_isum(rr[t], lane, q0[t], q1[t])), f, acc);
+                }
+#endif
+                for (uint o = 16u; o > 0u; o >>= 1) acc += subgroupShuffleXor(acc, o);
+                y[i] = acc;
+            }
+        }
+        if (pc.group == 1u) {
+            if (lane == 0u) {
+                const uint64_t yb = pc.yout + uint64_t(mail.v[43u + j]) * uint64_t(ROWS * 4u);
+                [[unroll]] for (uint i = 0u; i < NR; i++) RUE_PTR(RwF32, yb, (r0 + i) * 4u).v[0] = y[i];
+            }
+            continue;
+        }
+        [[unroll]] for (uint i = 0u; i < NR; i++) outv[i] = fma(y[i], wj, outv[i]);
+    }
+    if (pc.group == 1u) return;
+    if (lane == 0u) {
+        const uint64_t ob = pc.yout + (pc.group == 2u ? uint64_t(gm) * uint64_t(pc.host_stride) : uint64_t(0));
+        [[unroll]] for (uint i = 0u; i < NR; i++) RUE_PTR(RwF32, ob, (r0 + i) * 4u).v[0] = outv[i];
+    }
+}

@@ -67,6 +67,46 @@ int main() {
     Sampler s3(f); s3.accept(1); s3.accept(1);
     z = z0; CHECK(s3.sample(z.data(), V) == 2);                  // 2.0 - 0.6 < 1.5
   }
+  { // min_p: tokens below min_p x the top probability never come out; the ones above do
+    std::vector<float> z0(V, -30.0f);
+    z0[3] = 0.0f; z0[7] = std::log(0.02f); z0[9] = std::log(0.004f);   // relative to the top: 1, 0.02, 0.004
+    SamplingParams p; p.temperature = 1.0f; p.min_p = 0.005f; p.seed = 3;
+    Sampler s(p);
+    std::map<int, int> n;
+    for (int i = 0; i < 4000; ++i) { auto z = z0; ++n[s.sample(z.data(), V)]; }
+    CHECK(n.size() == 2 && n.count(3) && n.count(7) && !n.count(9));
+    p.min_p = 0.0f;   // off: the 0.004 token appears too
+    Sampler s0(p);
+    std::map<int, int> n0;
+    for (int i = 0; i < 4000; ++i) { auto z = z0; ++n0[s0.sample(z.data(), V)]; }
+    CHECK(n0.count(9) == 1);
+  }
+  { // sample_draft: greedy = argmax and whether it equals the draft
+    SamplingParams p; p.temperature = 0;
+    Sampler s(p);
+    bool acc = false;
+    auto z = base;
+    CHECK(s.sample_draft(z.data(), V, amax, &acc) == amax && acc);
+    z = base;
+    CHECK(s.sample_draft(z.data(), V, (amax + 1) % V, &acc) == amax && !acc);
+  }
+  { // sample_draft keeps the distribution: drafted (any draft, also a cut one) and plain sampling give the same frequencies
+    for (int draft : {0, 3, 7, 9, amax}) {
+      std::vector<float> z0(V, -30.0f);
+      z0[3] = 0.0f; z0[7] = std::log(0.3f); z0[9] = std::log(0.05f); z0[11] = std::log(0.6f);
+      SamplingParams p; p.temperature = 0.8f; p.top_p = 0.97f; p.seed = 11;
+      Sampler a(p), b(p);
+      const int N = 200000;
+      std::map<int, double> fa, fb;
+      int nacc = 0;
+      for (int i = 0; i < N; ++i) {
+        auto z = z0; fa[a.sample(z.data(), V)] += 1.0 / N;
+        z = z0; bool acc = false; fb[b.sample_draft(z.data(), V, draft, &acc)] += 1.0 / N; nacc += acc;
+      }
+      for (int t = 0; t < V; ++t) CHECK(std::fabs(fa[t] - fb[t]) < 0.006);
+      CHECK(std::fabs(static_cast<double>(nacc) / N - fb[draft]) < 1e-9);   // accepted exactly when the draft came out
+    }
+  }
   std::puts(fails ? "sampler test FAILED" : "sampler test OK");
   return fails ? 1 : 0;
 }

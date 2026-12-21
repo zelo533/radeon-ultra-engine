@@ -31,6 +31,15 @@ struct LoadOptions {
   bool will_need = true;                  // madvise(WILLNEED) the file before uploading
   bool release_host_mappings = true;      // after the upload: madvise(DONTNEED) the weights ranges (drops our page-table mappings: RSS falls by the model size; the page cache keeps them for a warm restart)
   bool populate_source = true;            // each worker maps its source range in bulk (MADV_POPULATE_READ) before copying
+  // Weights that do not fit the card: the routed-expert tensors (ffn_*_exps, 83 % of the file) of the last layers stay in system memory and the card reads them
+  // over PCIe (every token reads 8 of 256 experts of a layer, so the cost is the share of the experts that is on the host). Output is bit-identical to the all-VRAM
+  // load: the same kernels read the same bytes.
+  //   host_weights_mib < 0: auto (default): only when the weights plus `rest_bytes` do not fit the device-memory budget minus `reserve`; then as much as is missing;
+  //   0: never (a model that does not fit is refused with the numbers); > 0: exactly that many MiB, rounded up to whole layers (measuring).
+  long host_weights_mib = -1;
+  uint64_t rest_bytes = 0;                // what the caller must allocate on the card after the weights (sequence state, head, workspaces): counted by the auto mode
+  uint64_t optional_bytes = 0;            // what it would like to allocate besides (the drafters): counted only when the weights have to move anyway, so that they still fit then;
+                                          // a card that holds the weights and the mandatory part keeps its experts and the optional parts are left out as they always were
 };
 
 struct VerifyReport {
@@ -48,7 +57,9 @@ struct LoadReport {
   unsigned threads = 0;
   size_t arenas = 0, tensors = 0;
   bool direct_mapped = false;
-  uint64_t arena_bytes = 0;               // total capacity of the weight arenas
+  uint64_t arena_bytes = 0;               // total capacity of the weight arenas in device memory
+  uint64_t host_weight_bytes = 0;         // weight arenas kept in system memory (LoadOptions::host_weights_mib); 0 = everything is on the card
+  int host_layers = 0;                    // layers whose routed experts are among them
   MemStatus peak;                         // peaks of the host memory counters during the load
   uint64_t rss_after_release_kb = 0;      // VmRSS when the load returned
   uint64_t device_allocated = 0;          // our own counter, device-local heap

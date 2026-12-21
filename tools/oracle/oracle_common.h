@@ -1,5 +1,7 @@
 // Shared helpers of the oracle tools. Header only; every tool is one .cpp that includes this.
 // Built against the llama.cpp tree at $RUE_LLAMACPP (commit b344b48); see tools/oracle/README.md.
+// With ORACLE_M5N defined (build.sh with ORACLE_TREE=m5n: the tree $RUE_LLAMACPP_M5N, llama.cpp 77ea610b2) the tools serve
+// Mistral 5 Nano (nemochonk): the model defaults to $RUE_M5N_MODEL and no second (n-gram) shard is passed by default.
 #pragma once
 
 #include "llama.h"
@@ -104,8 +106,13 @@ static inline std::vector<llama_token> read_ids(const std::string & path) {
 
 // ---- model and context -------------------------------------------------------------------------------------------
 struct Options {
+#ifdef ORACLE_M5N
+    std::string model = env_or("RUE_M5N_MODEL", env_or("RUE_MODEL"));
+    std::string ngram;        // nemochonk files are one shard
+#else
     std::string model = env_or("RUE_MODEL");
     std::string ngram = env_or("RUE_NGRAM");
+#endif
     int  threads    = 16;     // generation (single token) threads
     int  threads_b  = 0;      // prompt/batch threads; 0 = same as threads
     int  n_ctx      = 4096;

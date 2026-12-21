@@ -19,6 +19,7 @@
 #include "engine/manifest.hpp"
 #include "engine/state.hpp"
 #include "gguf/gguf.hpp"
+#include "gguf/model_kind.hpp"
 #include "vk/context.hpp"
 
 using namespace rue;
@@ -70,9 +71,16 @@ std::string model_path(const Args& a) {
 }
 std::string ngram_path(const Args& a) { return a.pos.size() > 1 ? a.pos[1] : env_str("RUE_NGRAM"); }
 
+// `info` and `load` describe the qwen4 plan. A nemochonk file is recognised but has no plan of its own yet: say so instead of failing on a missing qwen4 key.
+void require_qwen4(const gguf::File& m, const char* cmd) {
+  const ModelKind k = gguf::detect_model_kind(m);
+  if (k != ModelKind::Qwen4) fail("%s holds a %s model: `rue %s` is not implemented for it yet", m.path().c_str(), model_kind_name(k), cmd);
+}
+
 int cmd_info(const Args& a) {
   std::printf("rue %s (Radeon Ultra Engine)\n%s\n\n", RUE_VERSION, kNotice);
   gguf::File m = gguf::File::open(model_path(a));
+  require_qwen4(m, "info");
   ManifestOptions mo;
   mo.include_mtp = a.mtp;
   PlanOptions po;
@@ -89,6 +97,7 @@ int cmd_info(const Args& a) {
 
 int cmd_load(const Args& a) {
   gguf::File m = gguf::File::open(model_path(a));
+  require_qwen4(m, "load");
   verify_dims(m);
   vk::Context ctx;
   LoadOptions lo;

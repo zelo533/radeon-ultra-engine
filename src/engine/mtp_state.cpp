@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "common/common.hpp"
+#include "engine/kv_cache.hpp"
 #include "engine/state.hpp"
 
 #ifndef RUE_MTP_DATA_DIR
@@ -216,19 +217,20 @@ int64_t MtpModel::slot_of(uint32_t token) const {
 }
 
 // ======================================================================================================================================
-MtpState::MtpState(vk::Context& ctx, const MtpStateConfig& cfg) : cells_(cfg.kv_cells) {
+MtpState::MtpState(vk::Context& ctx, const MtpStateConfig& cfg) : cells_(cfg.kv_cells), kv_(cfg.kv) {
   if (cells_ == 0 || cells_ % dims::block_tokens) fail("MtpStateConfig::kv_cells (%u) must be a positive multiple of %u", cells_, dims::block_tokens);
-  const uint64_t kv = uint64_t(cells_) * dims::kv_heads * dims::head_dim * 2;
+  kv_check_cells(cells_);
+  const uint64_t kvk = kv_layer_bytes(kv_.k, cells_), kvv = kv_layer_bytes(kv_.v, cells_);
   const uint64_t ring = uint64_t(dims::idx_ring) * dims::idx_dim * 2;
   const uint64_t pool = uint64_t(cells_ / dims::block_tokens) * dims::idx_dim * 2;
   vk::Arena::Options ao;
-  ao.bytes = static_cast<size_t>(2 * kv + ring + pool + 4096);
+  ao.bytes = static_cast<size_t>(kvk + kvv + ring + pool + 4096);
   ao.kind = vk::Arena::Kind::Device;
   ao.prefer_mapped = false;
   ao.name = "mtp-state";
   arena_ = std::make_unique<vk::Arena>(ctx, ao);
-  kv_k = arena_->alloc(static_cast<size_t>(kv));
-  kv_v = arena_->alloc(static_cast<size_t>(kv));
+  kv_k = arena_->alloc(static_cast<size_t>(kvk));
+  kv_v = arena_->alloc(static_cast<size_t>(kvv));
   idx_raw = arena_->alloc(static_cast<size_t>(ring));
   pooled = arena_->alloc(static_cast<size_t>(pool));
   arena_->fill_zero(0, arena_->capacity());

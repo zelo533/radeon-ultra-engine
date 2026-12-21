@@ -2,7 +2,7 @@
 
 Radeon Ultra Engine is an independent project, not affiliated with or endorsed by AMD.
 Radeon is a trademark of Advanced Micro Devices, Inc. Other product and project names in this repository
-(Vulkan, Qwen, Hugging Face, llama.cpp, Citron, AMD-Engine, Strata, OpenAI, Anthropic and others) are used only to
+(Vulkan, Qwen, Mistral, Ministral, NemoChonk, Hugging Face, llama.cpp, Citron, AMD-Engine, Strata, OpenAI, Anthropic and others) are used only to
 identify the things they name and belong to their owners.
 
 ## Licence of this repository
@@ -48,18 +48,25 @@ What was taken, file by file (each file's header names the source file):
 | `src/quant/tools/make_tables.py` | `ggml/src/ggml-common.h` | regenerates `tables.cpp` from a llama.cpp checkout |
 | `src/kernels/glsl/include/dec_iq_tables.glsl`, `dec_iq_gen_tables.py` | the same tables, through `tables.cpp` | generated copy for the GPU decoders |
 | `src/quant/quant.cpp` | `ggml/src/ggml-quants.c` (`dequantize_row_*`) | the CPU decoders, expressions and evaluation order kept the same |
+| `src/quant/mxfp4.cpp` | `ggml/src/ggml-quants.c` (`dequantize_row_mxfp4`), `ggml/src/ggml-cpu/quants.c` (`ggml_vec_dot_mxfp4_q8_0_generic`), `ggml/src/ggml-common.h` (`kvalues_fp4`), `ggml/src/ggml-impl.h` (`ggml_e8m0_to_fp32_half`) | the MXFP4 decoder and scalar dot product, same expressions and order; taken from the llama.cpp tree used for Mistral 5 Nano (commit 77ea610b2), same MIT licence as above |
 | `src/ref/ggml_math.cpp`, `src/ref/ggml_math.hpp` | `ggml/src/ggml-cpu/` `quants.c`, `vec.h`, `vec.cpp`, `ops.cpp`, `arch/x86/quants.c`, and `ggml/src/ggml-quants.c` | activation quantisers, integer dot products, `ggml_v_expf` (see Arm below), softmax and RMS norm, ported with the same operation order |
 | `src/ref/ref.cpp` | `src/models/qwen4exp.cpp` | the structure of the CPU reference forward pass follows that graph node by node |
 | `src/draft/dflash2*.cpp`, `src/draft/dflash2*.hpp` | `src/models/dflash.cpp`, `dflash2.cpp`, `common/speculative.cpp` (`draft_dflash2`) | the DFlash2 reference computes what that source computes; the algorithm is read from it, the code is ours |
 | `src/tok/tokenizer.cpp`, `tokenizer.hpp` | `src/llama-vocab.cpp` | byte-level BPE algorithm and pre-tokenizer; the data structures are ours |
+| `src/tok/pretok_tekken.cpp` | `src/llama-vocab.cpp` (pre types `TEKKEN`, `TEKKEN_NUM3`: the regex), `src/unicode.cpp` (`unicode_regex_split`: the class collapsing, `unicode_regex_split_custom_digit`), at commit 77ea610b2 | the expression and the class rules are taken from there; llama.cpp runs `std::regex`, the scanner is ours |
 | `src/tok/unicode.cpp`, `unicode.hpp`, `unicode_tables.inc`, `tools/gen_unicode_tables.py` | `src/unicode.cpp`, `src/unicode-data.cpp` | Unicode helpers and the character-class table (Unicode 15.1), ported or generated |
 | `src/tok/chat.cpp` | `common/jinja/value.cpp` (`float_repr`) | ported; the prompt rendering mirrors what llama.cpp's server does with the model's chat template |
+| `src/tok/chat_mistral.cpp`, `src/tok/chat_mistral_parse.cpp` | `common/parsers/ministral3.cpp`, `common/chat.cpp`, `common/jinja/value.cpp` (`tojson` input marks), `tools/server/server-common.cpp` (`tokenize_chat_prompt`), at commit 77ea610b2 | behaviour only: the prompt and reader rules were read there and in the model's template; the code is ours |
 | `src/tok/chat_parse.cpp` | `common/json-schema.cpp` (`may_be_string`), `common/chat-auto-parser-generator.cpp` | typing of tool-call parameter values; the rest of the scanner is ours |
+| `src/ref/nc_ops.cpp`, `src/ref/nc_ops.hpp` | llama.cpp commit 77ea610b2 (Mistral 5 Nano tree): `src/models/nemochonk.cpp`, `src/models/delta-net-base.cpp`, `src/llama-graph.cpp` (`build_moe_ffn`, `build_ffn`, `build_norm`), `ggml/src/ggml-cpu/` `ops.cpp`, `vec.cpp`, `vec.h` | the Mistral 5 Nano graph pieces (hyper-connections, GDP mixer, MQA, lightning indexer, router, latent MoE), ported with the same operation order; same MIT licence and authors as above |
 
 Data produced by running llama.cpp or ggml (nothing of their source in it):
 
 * `src/quant/testdata/*.bin`: pseudo-random blocks and the floats ggml's decoder produces for them.
-* `src/tok/testdata/chat_golden.jsonl`, `parse_golden.jsonl`: requests written for this project, with the prompts, token ids and
+* `src/quant/testdata/mxfp4.bin`: pseudo-random MXFP4 blocks and activations, and what ggml's decoder, Q8_0 quantiser and MXFP4 dot products produce for them (`tools/oracle/mxfp4_fixture.c`).
+* `src/ref/testdata/ncops/*.bin`: pseudo-random inputs and the floats ggml's CPU ops (llama.cpp 77ea610b2) produce for them
+  (`tools/oracle/oracle_ncops.cpp`).
+* `src/tok/testdata/chat_golden.jsonl`, `parse_golden.jsonl`, `m5n_chat_golden.jsonl`, `m5n_parse_golden.jsonl`: requests written for this project, with the prompts, token ids and
   parsed answers that llama.cpp produced for them with the model's chat template.
 * `tools/oracle/`, `src/tok/tools/oracle_batch/`, `src/ref/tools/oracle_mtp.cpp`: programs that are compiled against a llama.cpp
   checkout the user provides (`RUE_LLAMACPP`); llama.cpp is not part of this repository.

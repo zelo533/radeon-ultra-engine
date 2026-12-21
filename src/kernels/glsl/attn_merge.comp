@@ -3,6 +3,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "rue_bda.glsl"
 #include "act32.glsl"
 
@@ -14,6 +15,8 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 1) const uint COLS = 1;
 layout(constant_id = 2) const uint SPARSE = 0;
+layout(constant_id = 18) const uint ROT = 0;      // 1: the V cache holds values rotated by the 64-point Walsh-Hadamard transform (kv_fmt.hpp): the head's output is rotated back (the same transform) before the gate
+shared float shr[256];
 
 layout(push_constant, std430) uniform PC {
     RoF32 part;      // [COLS][16][33][260]
@@ -52,6 +55,21 @@ void main() {
         }
     }
     precise float ov = o / L;
+    if (ROT != 0u) {
+        for (uint s = 1u; s < 64u; s <<= 1) {
+            if (s < 32u) {
+                const float pv = subgroupShuffleXor(ov, s);
+                ov = (d & s) != 0u ? pv - ov : ov + pv;
+            } else {
+                shr[d] = ov;
+                barrier();
+                const float pv = shr[d ^ s];
+                barrier();
+                ov = (d & s) != 0u ? pv - ov : ov + pv;
+            }
+        }
+        ov = ov * 0.125;
+    }
     float gate = pc.qraw.v[(c * 16u + h) * 512u + 256u + d];
     precise float u = ov * (1.0 / (1.0 + exp(-gate)));
     if (uint64_t(pc.opre) != 0ul) pc.opre.v[c * 4096u + h * 256u + d] = ov;

@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include "engine/kv_cache.hpp"
 #include "engine/poison_env.hpp"
 
 namespace rue::engine {
@@ -68,17 +69,19 @@ SeqState::SeqState(vk::Context& ctx, const SeqConfig& cfg) : ctx_(ctx), cfg_(cfg
   view(penalty, small_.penalty, small_.penalty_bytes);
 
   const uint64_t blocks = cfg.kv_cells / dims::block_tokens;
-  const uint64_t kv_bytes = blocks * dims::block_tokens * dims::kv_heads * dims::head_dim * 2;   // f16
+  kv_check_cells(cfg.kv_cells);
+  const uint64_t kv_bytes_k = kv_layer_bytes(cfg.kv.k, cfg.kv_cells), kv_bytes_v = kv_layer_bytes(cfg.kv.v, cfg.kv_cells);   // f16: cells x 2 x 256 x 2; q8: blocks x 2,176; q4 / nvfp4: blocks x 1,152
   const uint64_t other_bytes = uint64_t(dims::n_attn) * blocks * dims::idx_dim * 2 + 256 + 2 * uint64_t(dims::ring_extra) * 5 * dims::n_embd * 4 + 4096;
   vk::ArenaSet::Options so;
   so.prefer_mapped = false;
   so.name = "seq-big";
   so.stream = true;   // the attention cache: read through once per token, in full
-  so.chunk = static_cast<size_t>(std::min<uint64_t>(vk::kMaxArenaBytes, (2 * dims::n_attn * kv_bytes + other_bytes + (1 << 20) - 1) / (1 << 20) * (1 << 20) + (4 << 20)));
+  so.chunk = static_cast<size_t>(std::min<uint64_t>(vk::kMaxArenaBytes, (dims::n_attn * (kv_bytes_k + kv_bytes_v) + other_bytes + (1 << 20) - 1) / (1 << 20) * (1 << 20) + (4 << 20)));
+  so.expect = static_cast<size_t>((dims::n_attn * (kv_bytes_k + kv_bytes_v) + other_bytes + (1 << 20) - 1) / (1 << 20) * (1 << 20) + (4 << 20));   // every allocation below, so that the last arena is no larger than its rest
   big_ = std::make_unique<vk::ArenaSet>(ctx, so);
   for (uint32_t l = 0; l < dims::n_attn; ++l) {
-    kv_k.push_back(big_->alloc(static_cast<size_t>(kv_bytes)));
-    kv_v.push_back(big_->alloc(static_cast<size_t>(kv_bytes)));
+    kv_k.push_back(big_->alloc(static_cast<size_t>(kv_bytes_k)));
+    kv_v.push_back(big_->alloc(static_cast<size_t>(kv_bytes_v)));
   }
   pooled_keys = big_->alloc(static_cast<size_t>(uint64_t(dims::n_attn) * blocks * dims::idx_dim * 2));
   tok_ring = big_->alloc(64 * 4);

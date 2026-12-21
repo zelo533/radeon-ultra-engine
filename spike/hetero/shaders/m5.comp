@@ -1,0 +1,70 @@
+#version 450
+// het mail: the Mistral 5 Nano card -> host mail inside one token (research/m5n/DESIGN.md 3.4). One shader, five roles (spec constant ROLE):
+//   0 mix     stream pc.aux 64 KiB tiles of device memory starting at tile pc.base (a mixer / expert stage; writes nothing unless a magic value shows up)
+//   1 route   the same stream, and workgroup 0 writes the layer's mail (1,024 words derived from pc.serial) into the device-local mail slot pc.slot,
+//             or with DIRECT = 1 straight into the host mail slot followed by the serial word (no separate mail dispatch)
+//   2 mail    one workgroup copies the device-local mail slot into the host mail slot (DIRECT = 1: writes the pattern itself, reads nothing),
+//             then one lane stores the serial word (SER = 2: no serial store)
+//   3 ans     one lane reads the host's answer word of slot pc.slot (after the card waited for the host-set event) and copies it to the sink
+//   4 tiny    one lane writes one word of the sink (a dispatch that does nothing else)
+// Host mail slot layout (words): [0] serial, [16 .. 16 + 1024) data. Every loop is bounded by constants.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint ROLE = 0;
+layout(constant_id = 1) const uint DIRECT = 0;
+layout(constant_id = 2) const uint SER = 0;    // serial store: 0 plain store, 1 atomicExchange, 2 none (the host's serial comes from a transfer command)
+layout(push_constant) uniform PC { uint base; uint slot; uint serial; uint aux; } pc;
+layout(binding = 0, std430) readonly buffer A { uvec4 a[]; };
+layout(binding = 1, std430) coherent buffer DM { uint dm[]; };
+layout(binding = 2, std430) coherent buffer HM { uint hm[]; };
+layout(binding = 3, std430) volatile coherent buffer AN { uint an[]; };
+layout(binding = 4, std430) buffer S { uint s[]; };
+const uint SLOTW = 2048u, DATA0 = 16u, NW = 1024u;
+uint pat(uint serial, uint i) { return (serial * 0x9E3779B1u) ^ (i * 0x85EBCA77u) ^ 0x5bd1e995u; }
+
+void stream_tile() {
+    const uint g = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x;
+    const uint base = (pc.base + g) * 4096u;   // 64 KiB = 4096 uvec4 per workgroup
+    uvec4 acc = uvec4(0);
+    for (uint it = 0; it < 2u; it++) {
+        uvec4 v[8];
+        for (uint u = 0; u < 8u; u++) v[u] = a[base + (it * 8u + u) * 256u + lid];
+        for (uint u = 0; u < 8u; u++) acc ^= v[u];
+    }
+    const uint x = acc.x ^ acc.y ^ acc.z ^ acc.w;
+    if (x == 0x13579bdfu) s[16384u + (g & 1023u)] = x;   // keeps the loads alive; the buffers are filled so that this never happens
+}
+
+void serial_store(uint idx) {
+    if (SER == 0u) hm[idx] = pc.serial;
+    else if (SER == 1u) atomicExchange(hm[idx], pc.serial);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    if (ROLE == 0u) { stream_tile(); return; }
+    if (ROLE == 1u) {
+        stream_tile();
+        if (gl_WorkGroupID.x == 0u) {
+            for (uint k = 0; k < 4u; k++) {
+                const uint w = lid * 4u + k;
+                if (DIRECT == 1u) hm[pc.slot * SLOTW + DATA0 + w] = pat(pc.serial, w);
+                else dm[pc.slot * SLOTW + w] = pat(pc.serial, w);
+            }
+            if (DIRECT == 1u) {
+                memoryBarrierBuffer();
+                barrier();
+                if (lid == 0u) serial_store(pc.slot * SLOTW);
+            }
+        }
+        return;
+    }
+    if (ROLE == 2u) {
+        for (uint k = 0; k < 4u; k++) { const uint w = lid * 4u + k; hm[pc.slot * SLOTW + DATA0 + w] = DIRECT == 1u ? pat(pc.serial, w) : dm[pc.slot * SLOTW + w]; }
+        memoryBarrierBuffer();
+        barrier();
+        if (lid == 0u) serial_store(pc.slot * SLOTW);
+        return;
+    }
+    if (ROLE == 3u) { if (lid == 0u) s[4096u + pc.slot] = an[pc.slot * 16u]; return; }
+    if (lid == 0u) s[8192u + (pc.slot & 63u)] = pc.serial;
+}

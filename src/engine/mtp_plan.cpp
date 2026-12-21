@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "common/common.hpp"
+#include "engine/kv_cache.hpp"
 
 namespace rue::engine {
 
@@ -313,7 +314,7 @@ std::unique_ptr<MtpChainPlan> build_mtp_chain_plan(const MtpModel& model, const 
       }
       {
         B::St st = b.stage(P + ".attn.prep", "attn_prep");
-        PlanDispatch& d = b.add(st, "attn_prep", pd("attn_prep", {{1, 1}}), 19, 1, sizeof(PcAttnPrep));
+        PlanDispatch& d = b.add(st, "attn_prep", kv_spec(pd("attn_prep", {{1, 1}}), state.kv_format()), 19, 1, sizeof(PcAttnPrep));
         d.addr(offsetof(PcAttnPrep, qraw), "qraw").addr(offsetof(PcAttnPrep, kraw), "kraw").addr(offsetof(PcAttnPrep, vraw), "vraw").addr(offsetof(PcAttnPrep, ikraw), "ikraw")
             .addr(offsetof(PcAttnPrep, qnw), wqn).addr(offsetof(PcAttnPrep, knw), wkn).addr(offsetof(PcAttnPrep, iknw), wikn).addr(offsetof(PcAttnPrep, qn), "qn")
             .addr(offsetof(PcAttnPrep, kc), "st.kv_k").addr(offsetof(PcAttnPrep, vc), "st.kv_v").addr(offsetof(PcAttnPrep, ikring), "st.idx_raw")
@@ -322,7 +323,7 @@ std::unique_ptr<MtpChainPlan> build_mtp_chain_plan(const MtpModel& model, const 
         pos_at(offsetof(PcAttnPrep, pos0), j);
       }
       if (sparse) {
-        b.ws("idx.score", uint64_t(std::max(nblocks, 16384u)) * 4);   // idx_select (EPT 16) reads 1,024 x 16 scores whatever n is: the buffer must be that large
+        b.ws("idx.score", uint64_t(std::max(nblocks, 1024u * idx_select_ept(nblocks))) * 4);   // idx_select (EPT 16, or 32 above 16,384 blocks) reads 1,024 x EPT scores whatever n is: the buffer must be that large
         b.ws("idx.q", 4 * 128 * 4);
         b.ws("idx.sel", 512 * 4);
         {
@@ -338,7 +339,7 @@ std::unique_ptr<MtpChainPlan> build_mtp_chain_plan(const MtpModel& model, const 
         }
         {
           B::St st = b.stage(P + ".attn.idx_select", "idx_select");
-          PlanDispatch& d = b.add(st, "idx_select", pd("idx_select", {{1, 16}}), 1, 1, sizeof(PcIdxSelect));
+          PlanDispatch& d = b.add(st, "idx_select", pd("idx_select", {{1, idx_select_ept(nblocks)}}), 1, 1, sizeof(PcIdxSelect));
           PcIdxSelect pc{};
           pc.score_stride = nblocks;
           std::memcpy(d.push.data(), &pc, sizeof pc);
@@ -350,7 +351,7 @@ std::unique_ptr<MtpChainPlan> build_mtp_chain_plan(const MtpModel& model, const 
       {
         B::St st = b.stage(P + ".attn.part", "attn_part");
         const uint32_t hpw = 2;
-        PlanDispatch& d = b.add(st, "attn_part", pd("attn_part", {{1, 1}, {2, hpw}, {3, sparse ? 1u : 0u}}), (16 / hpw) * 33, 1, sizeof(PcAttnPart));
+        PlanDispatch& d = b.add(st, "attn_part", kv_spec(pd("attn_part", {{1, 1}, {2, hpw}, {3, sparse ? 1u : 0u}}), state.kv_format()), (16 / hpw) * 33, 1, sizeof(PcAttnPart));
         d.addr(offsetof(PcAttnPart, qn), "qn").addr(offsetof(PcAttnPart, kc), "st.kv_k").addr(offsetof(PcAttnPart, vc), "st.kv_v").addr(offsetof(PcAttnPart, part), "attn.part")
             .addr(offsetof(PcAttnPart, sel), sparse ? "idx.sel" : "attn.part");
         d.rd("qn").wr("attn.part");
@@ -359,7 +360,7 @@ std::unique_ptr<MtpChainPlan> build_mtp_chain_plan(const MtpModel& model, const 
       }
       {
         B::St st = b.stage(P + ".attn.merge", "attn_merge");
-        PlanDispatch& d = b.add(st, "attn_merge", pd("attn_merge", {{1, 1}, {2, sparse ? 1u : 0u}}), 16, 1, sizeof(PcAttnMerge));
+        PlanDispatch& d = b.add(st, "attn_merge", kv_spec_merge(pd("attn_merge", {{1, 1}, {2, sparse ? 1u : 0u}}), state.kv_format()), 16, 1, sizeof(PcAttnMerge));
         d.addr(offsetof(PcAttnMerge, part), "attn.part").addr(offsetof(PcAttnMerge, qraw), "qraw").addr(offsetof(PcAttnMerge, oq), o.q).addr(offsetof(PcAttnMerge, od), o.d)
             .addr(offsetof(PcAttnMerge, os_), o.s);
         d.rd("attn.part").rd("qraw").wr(o.q).wr(o.d).wr(o.s);
@@ -550,7 +551,7 @@ std::unique_ptr<MtpCatchupPlan> build_mtp_catchup_plan(const MtpModel& model, co
     }
     {
       B::St st = b.stage("C.attn.prep", "attn_prep");
-      PlanDispatch& d = b.add(st, "attn_prep", pd("attn_prep", {{1, rows}}), 19, rows, sizeof(PcAttnPrep));
+      PlanDispatch& d = b.add(st, "attn_prep", kv_spec(pd("attn_prep", {{1, rows}}), state.kv_format()), 19, rows, sizeof(PcAttnPrep));
       d.addr(offsetof(PcAttnPrep, qraw), "qraw").addr(offsetof(PcAttnPrep, kraw), "kraw").addr(offsetof(PcAttnPrep, vraw), "vraw").addr(offsetof(PcAttnPrep, ikraw), "ikraw")
           .addr(offsetof(PcAttnPrep, qnw), wqn).addr(offsetof(PcAttnPrep, knw), wkn).addr(offsetof(PcAttnPrep, iknw), wikn).addr(offsetof(PcAttnPrep, qn), "qn")
           .addr(offsetof(PcAttnPrep, kc), "st.kv_k").addr(offsetof(PcAttnPrep, vc), "st.kv_v").addr(offsetof(PcAttnPrep, ikring), "st.idx_raw")

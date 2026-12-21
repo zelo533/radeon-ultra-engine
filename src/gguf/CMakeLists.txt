@@ -15,3 +15,8 @@ add_executable(rue_gguf_model_test gguf_model_test.cpp)
 target_link_libraries(rue_gguf_model_test PRIVATE rue_gguf)
 add_test(NAME gguf_model COMMAND rue_gguf_model_test)
 set_tests_properties(gguf_model PROPERTIES LABELS model SKIP_RETURN_CODE 77)
+
+add_executable(rue_model_kind_test model_kind_test.cpp)
+target_link_libraries(rue_model_kind_test PRIVATE rue_gguf)
+add_test(NAME model_kind COMMAND rue_model_kind_test)
+set_tests_properties(model_kind PROPERTIES LABELS unit)

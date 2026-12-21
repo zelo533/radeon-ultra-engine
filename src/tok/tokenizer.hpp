@@ -1,4 +1,5 @@
-// Radeon Ultra Engine: byte-level BPE tokenizer for Qwen4 (GGUF tokenizer.ggml.model = "gpt2", pre = "qwen4").
+// Radeon Ultra Engine: byte-level BPE tokenizer for Qwen4 (GGUF tokenizer.ggml.model = "gpt2", pre = "qwen4") and for
+// Mistral's tekken vocabularies (pre = "tekken", "pixtral", "tekken-num3"; Mistral 5 Nano is "tekken-num3").
 //
 // Behaves like llama.cpp's llama_vocab (src/llama-vocab.cpp, b344b48): the same ids for every input, including
 // invalid UTF-8. See src/tok/README.md for what is and is not reproduced.
@@ -33,7 +34,7 @@ struct Spec {
   std::vector<int32_t> types;            // empty = all Normal
   std::vector<std::string> merges;       // "left right" in byte-encoded (GPT-2) spelling, in rank order
   bool ignore_merges = true;             // a pre-token that is a vocabulary entry is emitted without merging
-  std::string pre = "qwen4";             // "qwen4" (ignore_merges) or "qwen35"
+  std::string pre = "qwen4";             // "qwen4" (ignore_merges), "qwen35", "tekken" / "pixtral" / "tekken-num3" (ignore_merges, BOS)
   Id eos = kNoToken;
   Id pad = kNoToken;
   bool add_bos = false;
@@ -54,7 +55,7 @@ class Tokenizer {
   std::string_view text(Id id) const;              // the vocabulary spelling (GPT-2 byte-encoded for normal tokens)
   TokenType type(Id id) const;
   bool is_control(Id id) const;                    // control, unknown or user-defined: matched in text when parse_special
-  bool is_eog(Id id) const;                        // end of generation: <|im_end|>, <|endoftext|> (llama.cpp's rule by text)
+  bool is_eog(Id id) const;                        // end of generation: EOS, and by text <|im_end|>, <|endoftext|> (qwen) or </s> (tekken)
   Id eos() const;
   Id pad() const;
   Id bos() const;
@@ -62,7 +63,7 @@ class Tokenizer {
   bool add_eos() const;
 
   // Text -> ids. parse_special: control tokens written in the text ("<|im_start|>") become their id (user-defined
-  // tokens are always parsed). add_special: add BOS/EOS when the model says so (this model: never).
+  // tokens are always parsed). add_special: add BOS/EOS when the model says so (Qwen4: never; tekken: BOS).
   // The append form adds to `out`.
   std::vector<Id> encode(std::string_view text, bool parse_special, bool add_special = false) const;
   void encode(std::string_view text, bool parse_special, std::vector<Id>& out, bool add_special = false) const;

@@ -1,4 +1,4 @@
-add_library(rue_common STATIC common.cpp)
+add_library(rue_common STATIC common.cpp model_kind.cpp)
 target_include_directories(rue_common PUBLIC "${CMAKE_SOURCE_DIR}/src")
 
 add_executable(rue_common_test common_test.cpp)

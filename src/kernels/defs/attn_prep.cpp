@@ -3,6 +3,10 @@
 // CPU reference in double with the exact RoPE angle (long double) for synthetic data; real data: the oracle's Qcur_normed / Qcur /
 // Kcur_normed / Kcur / Vcur at the six positions of acts/short24 and the two of acts/long2100 (positions 2098, 2099: the RoPE accuracy
 // at long positions), and the pooled key of block 0 (window of the four first positions).
+// kvq8 = 1 (spec constant 16): the K / V cells are written in the 8-bit layout of kernels/support/kv_q8.hpp (int8 values + an f16 scale per 32 dims, blocks of 4 cells), quantised
+// from the f32 values the kernel computes. The reference is exact where the input is exact (V: the stored words must equal the CPU twin quantisation of the f32 input bit for bit) and
+// within the quantisation step elsewhere (K: the dequantised cell is within half a step of the double-precision RoPE result, plus the rounding of the f32 chain; the scale within an
+// f16 ulp of amax / 127); cells the dispatch does not own must keep the poison. The row-exactness hash covers the raw words.
 // Shape keys: ncols (must equal the cols variant), pos, off (logical column 0 is position pos+off), real (+ layer, src 0 short24 / 1 long2100).
 #include <cmath>
 #include <cstring>
@@ -10,6 +14,7 @@
 #include "kernels/defs/attn_common.hpp"
 #include "kernels/defs/attn_real.hpp"
 #include "kernels/kernel.hpp"
+#include "kernels/support/kv_q8.hpp"
 
 using namespace rue;
 using namespace rue::kernels;
@@ -42,6 +47,7 @@ void make_cols(uint64_t seed, int64_t p, bool adv, float* q, float* k, float* v,
 RUE_KERNEL(attn_prep) {
   k.doc = "attention layer prep: q/k RMS norm + RoPE (exact angle), f16 K/V cell append, index-key ring and pooled keys of completed blocks";
   k.spec_axis("cols", 1, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, 1);
+  k.spec_axis("kvq8", 16, {0, 1}, 0);   // 1: the 8-bit attention cache
   k.subgroup_axis("wave", {32}, 32);
   k.valid = [](const Params& v, const Params& s) { return v.get("cols") == s.get("ncols", 1) || v.get("cols") == 1; };   // cols = 1 = default variant must be valid for every shape
   auto shp = [](int64_t ncols, int64_t pos, int64_t off) { return Params{{"ncols", ncols}, {"pos", pos}, {"off", off}}; };
@@ -67,6 +73,7 @@ RUE_KERNEL(attn_prep) {
   k.generate = [](const GenCtx& c) {
     const uint32_t ncols = c.variant.u32("cols"), pos = c.shape.u32("pos"), off = c.shape.u32("off");
     const bool real = c.shape.get("real", 0) != 0;
+    const bool q8 = c.variant.get("kvq8") != 0;
     const uint32_t layer = static_cast<uint32_t>(c.shape.get("layer", 3));
     const bool adv = c.kind == "adversarial";
     const uint64_t seed = hash_str(c.kind) ^ 0x5151;
@@ -129,8 +136,8 @@ RUE_KERNEL(attn_prep) {
       add("ring", Role::Input, rb.size(), rb);
     }
     add("qn", Role::Output, static_cast<size_t>(ncols) * 4096 * 4);
-    add("kc", Role::Output, static_cast<size_t>(nrows) * 1024);
-    add("vc", Role::Output, static_cast<size_t>(nrows) * 1024);
+    add("kc", Role::Output, q8 ? static_cast<size_t>(kv8::layer_bytes(static_cast<uint64_t>(nblk) * 4)) : static_cast<size_t>(nrows) * 1024);
+    add("vc", Role::Output, q8 ? static_cast<size_t>(kv8::layer_bytes(static_cast<uint64_t>(nblk) * 4)) : static_cast<size_t>(nrows) * 1024);
     add("pooled", Role::Output, static_cast<size_t>(nblk) * 256);
     add("qdbg", Role::Output, static_cast<size_t>(ncols) * 4096 * 4);
     add("kdbg", Role::Output, static_cast<size_t>(ncols) * 512 * 4);
@@ -149,6 +156,7 @@ RUE_KERNEL(attn_prep) {
       std::vector<float> qn, qdbg, kdbg, pdbg;
       std::vector<uint16_t> kc, vc, pooled;
       std::vector<double> qtol, ktol, ptol;
+      std::vector<double> kexact, kqtol;   // the K values (double RoPE result) and the tolerance of the f32 chain, [col][2][256]
     };
     auto compute = [=](const std::vector<float>& qr, const std::vector<float>& kr, const std::vector<float>& vr, const std::vector<float>& ikr, const std::vector<uint16_t>& ring0) {
       Ref r;
@@ -159,6 +167,8 @@ RUE_KERNEL(attn_prep) {
       r.ktol.assign(r.kdbg.size(), 0.0);
       r.pdbg.assign(static_cast<size_t>(ncols) * 128, 0.f);
       r.ptol.assign(r.pdbg.size(), 0.0);
+      r.kexact.assign(static_cast<size_t>(ncols) * 512, 0.0);
+      r.kqtol = r.kexact;
       r.kc.assign(static_cast<size_t>(nrows) * 512, 0xCDCD);
       r.vc = r.kc;
       r.pooled.assign(static_cast<size_t>(nblk) * 128, 0xCDCD);
@@ -183,6 +193,8 @@ RUE_KERNEL(attn_prep) {
           for (int d = 0; d < 256; ++d) {
             r.kdbg[(static_cast<size_t>(i) * 2 + g) * 256 + d] = static_cast<float>(y[d]);
             r.ktol[(static_cast<size_t>(i) * 2 + g) * 256 + d] = 3e-6 * std::fabs(y[d]) + 1e-9;
+            r.kexact[(static_cast<size_t>(i) * 2 + g) * 256 + d] = yr[d];
+            r.kqtol[(static_cast<size_t>(i) * 2 + g) * 256 + d] = (d < 64 ? 8e-6 * (std::fabs(y[d & 31]) + std::fabs(y[(d & 31) + 32])) : 3e-6 * std::fabs(y[d])) + 1e-9;
             r.kc[static_cast<size_t>(pp) * 512 + g * 256 + d] = f32_to_f16(static_cast<float>(yr[d]));
             r.vc[static_cast<size_t>(pp) * 512 + g * 256 + d] = f32_to_f16(vr[static_cast<size_t>(i) * 512 + g * 256 + d]);
           }
@@ -236,24 +248,52 @@ RUE_KERNEL(attn_prep) {
         out.tol[buf].assign(v.size(), 0.0);
         for (size_t i = 0; i < v.size(); ++i) if (v[i] != 0xCDCD) out.tol[buf][i] = 1.2e-3 * std::fabs(f16_to_f32(v[i])) + 1e-6;
       };
-      f16_out(B_KC, r.kc);
-      f16_out(B_VC, r.vc);
+      if (!q8) {
+        f16_out(B_KC, r.kc);
+        f16_out(B_VC, r.vc);
+      }
       f16_out(B_POOL, r.pooled);
     };
     p.checks = {Check{B_QN, Elem::F32, 1e-9, 0.0}, Check{B_QDBG, Elem::F32, 1e-9, 0.0}, Check{B_KDBG, Elem::F32, 1e-9, 0.0}, Check{B_PDBG, Elem::F32, 1e-9, 0.0},
-                Check{B_KC, Elem::F16, 1e-9, 0.0}, Check{B_VC, Elem::F16, 1e-9, 0.0}, Check{B_POOL, Elem::F16, 1e-9, 0.0}};
+                Check{B_POOL, Elem::F16, 1e-9, 0.0}};
+    if (!q8) { p.checks.push_back(Check{B_KC, Elem::F16, 1e-9, 0.0}); p.checks.push_back(Check{B_VC, Elem::F16, 1e-9, 0.0}); }
     auto orcs = std::make_shared<std::vector<AttnOracle>>(orc);
     const std::string kind = c.kind;
-    p.validate = [=](const Blobs&, const Blobs& got, unsigned) -> std::string {
+    p.validate = [=](const Blobs& host, const Blobs& got, unsigned) -> std::string {
+      if (q8) {
+        // the 8-bit cells: every cell of the window against the exact values, every other cell of the array untouched
+        std::vector<uint16_t> ring0(kIdxRing * 128);
+        std::memcpy(ring0.data(), host[B_RING].data(), ring0.size() * 2);
+        const std::vector<float> vr = floats_of(host[B_VRAW]);
+        const Ref r = compute(floats_of(host[B_QRAW]), floats_of(host[B_KRAW]), vr, floats_of(host[B_IKRAW]), ring0);
+        const uint8_t* kcb = got[B_KC].data();
+        const uint8_t* vcb = got[B_VC].data();
+        for (uint32_t cell = 0; cell < nblk * 4; ++cell)
+          for (uint32_t g = 0; g < 2; ++g) {
+            if (cell < p0 || cell >= p0 + ncols) {
+              if (!kv8_head_is_poison(kcb, cell, g) || !kv8_head_is_poison(vcb, cell, g)) return strf("8-bit cache: cell %u (head %u) is outside the dispatch's window but was written", cell, g);
+              continue;
+            }
+            const uint32_t i = cell - p0;
+            if (const std::string m = kv8_check_head(kcb, cell, g, &r.kexact[(static_cast<size_t>(i) * 2 + g) * 256], &r.kqtol[(static_cast<size_t>(i) * 2 + g) * 256], "K"); !m.empty()) return m;
+            // V is the f32 input itself: the stored words must be exactly what the CPU twin makes of it
+            if (const std::string m = kv8_check_twin(vcb, cell, g, &vr[static_cast<size_t>(i) * 512 + g * 256], "V"); !m.empty()) return m;
+          }
+      }
       // row-exactness: the words of a logical position's outputs are the same in every variant of the process
       for (uint32_t i = 0; i < ncols; ++i) {
         uint64_t h = fnv(&got[B_QN][static_cast<size_t>(i) * 16384], 16384);
         h = fnv(&got[B_KDBG][static_cast<size_t>(i) * 2048], 2048, h);
-        h = fnv(&got[B_KC][static_cast<size_t>(p0 + i) * 1024], 1024, h);
-        h = fnv(&got[B_VC][static_cast<size_t>(p0 + i) * 1024], 1024, h);
+        if (q8) {
+          h = kv8_cell_hash(got[B_KC].data(), p0 + i, h);
+          h = kv8_cell_hash(got[B_VC].data(), p0 + i, h);
+        } else {
+          h = fnv(&got[B_KC][static_cast<size_t>(p0 + i) * 1024], 1024, h);
+          h = fnv(&got[B_VC][static_cast<size_t>(p0 + i) * 1024], 1024, h);
+        }
         if (((p0 + i) & 3) == 3) h = fnv(&got[B_PDBG][static_cast<size_t>(i) * 512], 512, h);
         if (!orcs->empty()) continue;   // real data: same words in every variant too, but the history of the ring is the same too
-        const std::string m = xcheck(strf("attn_prep %s position %u", kind.c_str(), p0 + i), h);
+        const std::string m = xcheck(strf("attn_prep %s%s position %u", kind.c_str(), q8 ? " q8" : "", p0 + i), h);
         if (!m.empty()) return m;
       }
       if (orcs->empty()) return {};
@@ -282,13 +322,23 @@ RUE_KERNEL(attn_prep) {
         std::vector<float> kc(512), vc(512);
         for (int d = 0; d < 512; ++d) {
           uint16_t kb, vb;
-          std::memcpy(&kb, &got[B_KC][(static_cast<size_t>(p0 + i) * 512 + d) * 2], 2);
-          std::memcpy(&vb, &got[B_VC][(static_cast<size_t>(p0 + i) * 512 + d) * 2], 2);
+          if (q8) {
+            uint16_t kk[256], vv[256];
+            kv8::load_cell_head_f16(got[B_KC].data(), p0 + i, d / 256, kk);
+            kv8::load_cell_head_f16(got[B_VC].data(), p0 + i, d / 256, vv);
+            kb = kk[d % 256];
+            vb = vv[d % 256];
+          } else {
+            std::memcpy(&kb, &got[B_KC][(static_cast<size_t>(p0 + i) * 512 + d) * 2], 2);
+            std::memcpy(&vb, &got[B_VC][(static_cast<size_t>(p0 + i) * 512 + d) * 2], 2);
+          }
           kc[d] = f16_to_f32(kb);
           vc[d] = f16_to_f32(vb);
         }
-        if (auto m = cmp("Kcur (f16 cache)", kc.data(), o.krope.data(), 512, rope_tol + 1.2e-3); !m.empty()) return strf("position %u: %s", p0 + i, m.c_str());
-        if (auto m = cmp("Vcur (f16 cache)", vc.data(), o.vcur.data(), 512, 1.2e-3); !m.empty()) return strf("position %u: %s", p0 + i, m.c_str());
+        // the 8-bit cache is coarser than f16 (half a step of 1/127 of the group's largest value, up to 1/254 = 3.9e-3 of it): the oracle comparison is a quarter-percent of the largest value looser
+        const double qslack = q8 ? 6e-3 : 0.0;
+        if (auto m = cmp(q8 ? "Kcur (8-bit cache)" : "Kcur (f16 cache)", kc.data(), o.krope.data(), 512, rope_tol + 1.2e-3 + qslack); !m.empty()) return strf("position %u: %s", p0 + i, m.c_str());
+        if (auto m = cmp(q8 ? "Vcur (8-bit cache)" : "Vcur (f16 cache)", vc.data(), o.vcur.data(), 512, 1.2e-3 + qslack); !m.empty()) return strf("position %u: %s", p0 + i, m.c_str());
         if (!o.pool_new.empty() && p0 == 0 && ((p0 + i) & 3) == 3) {
           const float* pd = reinterpret_cast<const float*>(got[B_PDBG].data()) + static_cast<size_t>(i) * 128;
           if (auto m = cmp("indexer_pool_k_new", pd, o.pool_new.data(), 128, 2e-3); !m.empty()) return strf("position %u: %s", p0 + i, m.c_str());

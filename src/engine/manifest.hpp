@@ -77,6 +77,7 @@ struct ArenaPlan {
   uint64_t used = 0;                 // bytes up to the end of the last tensor (the arena is created at this size)
   std::vector<int> layers;           // layer units placed here, in placement order (-1 = global)
   bool resident = false;             // the extra arena of PlanOptions::resident tensors (kept allocating in the Infinity Cache)
+  bool host = false;                 // arenas of PlanOptions::host tensors: system memory that the card reads over PCIe (loader.cpp)
 };
 
 struct PlanOptions {
@@ -87,12 +88,16 @@ struct PlanOptions {
   // Optional: tensors that go to one extra arena at the end of the plan (ArenaPlan::resident), which the loader maps as ordinary
   // allocating memory while the other weight arenas are streaming memory (vk/cache_policy.hpp). The extra arena is not split.
   std::function<bool(const ManifestEntry&)> resident;
+  // Optional: tensors that stay in system memory (ArenaPlan::host arenas, packed like the others but separately). The card reads them over PCIe; used when the
+  // weights do not fit the card (DeviceModel::load, LoadOptions::host_weights). ModelPlan::total_bytes counts the device arenas only; host_bytes the others.
+  std::function<bool(const ManifestEntry&)> host;
 };
 
 struct ModelPlan {
   Manifest manifest;
   std::vector<ArenaPlan> arenas;
-  uint64_t total_bytes = 0;          // sum of arena `used`
+  uint64_t total_bytes = 0;          // sum of arena `used` of the arenas in device memory
+  uint64_t host_bytes = 0;           // sum of arena `used` of the ArenaPlan::host arenas
   uint64_t payload_bytes = 0;        // sum of tensor bytes (without alignment padding)
   uint64_t converted_bytes = 0;      // bytes that go through a layout codec
   // Where tensor `entry` lives: arena index and PlacedTensor index (valid for Device entries, else -1).

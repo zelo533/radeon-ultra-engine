@@ -1,4 +1,4 @@
-add_library(rue_tok STATIC unicode.cpp tokenizer.cpp chat.cpp chat_parse.cpp chat_json.cpp)
+add_library(rue_tok STATIC unicode.cpp pretok_tekken.cpp tokenizer.cpp chat.cpp chat_parse.cpp chat_format.cpp chat_mistral.cpp chat_mistral_parse.cpp chat_json.cpp)
 target_include_directories(rue_tok PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(rue_tok PUBLIC rue_common rue_gguf rue_json)
 

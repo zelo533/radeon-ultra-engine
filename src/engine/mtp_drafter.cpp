@@ -21,12 +21,17 @@ MtpDrafter::MtpDrafter(GpuCore& core, const MtpDrafterOptions& opts) : core_(cor
   if (opts_.max_depth < 1 || opts_.max_depth > 4) fail("MtpDrafter: max_depth %u (1..4)", opts_.max_depth);
   vk::Context& ctx = core_.ctx();
   const double t0 = now_s();
+  {   // block + shortlist head 0.72 GiB, the cache of its one attention layer, 4 MiB: the card must have it beyond the reserve (above 65,536 cells it may not)
+    const uint64_t cells = core_.capacity();
+    core_.require_device_memory((950ull << 20) + kv_layer_bytes(core_.kv_format().k, cells) + kv_layer_bytes(core_.kv_format().v, cells) + cells / 4 * 256 + (4ull << 20), "the MTP drafter");
+  }
   MtpModelOptions mo;
   mo.ring_slots = opts_.ring_slots;
   mo.verbose = opts_.verbose;
   model_ = MtpModel::load(ctx, core_.weights_file(), mo);
   MtpStateConfig sc;
   sc.kv_cells = core_.capacity();
+  sc.kv = core_.kv_format();
   state_ = std::make_unique<MtpState>(ctx, sc);
   // cells of positions that were never written (a gap, a cut) must hold finite numbers: the arena starts zeroed
   state_->kv_k.arena->fill_zero(0, state_->kv_k.arena->capacity());

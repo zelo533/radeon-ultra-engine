@@ -1,4 +1,4 @@
-# rue_tok: tokenizer and chat format of Qwen4
+# rue_tok: tokenizer and chat format of Qwen4 (and the tekken tokenizer of Mistral 5 Nano)
 
 Byte-level BPE tokenizer, the chat format (messages, tools, reasoning effort -> prompt ids) and the reader of what the
 model writes back (reasoning, answer, tool calls), all natively, no template engine, no regex library. Target `rue_tok`
@@ -10,15 +10,20 @@ prompt that llama.cpp's server builds from the model's own chat template. Both a
 
 ```
 unicode.{hpp,cpp}        UTF-8 decoding as llama.cpp does it, character classes, GPT-2 byte map, the pre-tokenizer
+pretok_tekken.cpp        the pre-tokenizer of Mistral's tekken vocabularies (tekken, pixtral, tekken-num3)
 unicode_tables.inc       generated: N / L / M / white-space classes, Unicode 15.1 (tools/gen_unicode_tables.py)
 tokenizer.{hpp,cpp}      Tokenizer (encode, decode), Detokenizer (streaming, never half a character)
 chat.{hpp,cpp}           render_chat_text / build_chat_prompt: messages + tools + effort -> prompt text and ids
 chat_parse.cpp           ChatStreamParser: generated tokens -> reasoning / content / tool call events
+chat_format.{hpp,cpp}    ChatFormat: one interface over the formats, make_chat_format(general.architecture)
+chat_mistral.cpp         Mistral 5 Nano (nemochonk): render_mistral_text / build_mistral_prompt
+chat_mistral_parse.cpp   MistralStreamParser: [THINK] / [TOOL_CALLS]NAME[ARGS]{json} -> events
 chat_json.{hpp,cpp}      OpenAI request body -> server::ChatRequest (tests and rue-tok; the server has its own)
 tok_main.cpp             rue-tok
 tok_test.cpp             unit tests (synthetic vocabulary, golden files)       label unit
 tok_model_test.cpp       model tests (real vocabulary, llama.cpp as oracle)    label model
-testdata/                chat_golden.jsonl, parse_golden.jsonl: llama.cpp's own answers (see tools/mkgolden.py)
+testdata/                chat_golden.jsonl, parse_golden.jsonl (Qwen4), m5n_chat_golden.jsonl, m5n_parse_golden.jsonl
+                         (Mistral 5 Nano): llama.cpp's own answers (see tools/mkgolden.py)
 tools/                   gen_unicode_tables.py, mkcorpus.py, mkgolden.py, oracle_batch/ (batch oracle, built on the box)
 ```
 
@@ -70,6 +75,27 @@ Everything `const` is thread-safe (`count_prompt_tokens` may be called while `ge
 
 Not reproduced (none matters for this model): `lstrip`/`rstrip` token attributes (llama.cpp sets them for a few other
 models), other `tokenizer.ggml.pre` values (a clear error), the unspecified order of two special tokens of equal text length.
+
+### Tekken vocabularies (Mistral 5 Nano)
+
+`tokenizer.ggml.pre = tekken-num3` (also accepted: `tekken`, `pixtral`), `tokenizer.ggml.model = gpt2`. Mistral 5 Nano
+(`nemochonk`): 262,144 tokens (1,000 control = ids 0..999, 261,144 normal), 532,391 merges, BOS `<s>` = 1 added
+(`add_bos_token`; llama.cpp also forces it for these pre-tokenizers), EOS `</s>` = 2, unk 0, pad 11, no EOS added.
+Settings as llama.cpp: `ignore_merges`, no space cleanup.
+
+* **Pre-tokenizer** (`pretok_tekken.cpp`): llama.cpp runs tokenizer.json's regex through `std::regex` on a collapsed text (one
+  byte per code point class); we scan it by hand with the same backtracking order. `tekken-num3` cuts digit runs into
+  right-aligned groups of three (`1234567` -> `1`,`234`,`567`); `tekken`/`pixtral` have no number rule, and every digit
+  becomes its own piece (llama.cpp's second `\p{N}` pass). Classes: the same Unicode 15.1 table as above.
+* **Special tokens**: all ids 0..999 are control tokens in the GGUF (including `[THINK]`/`[/THINK]`, which tekken.json
+  lists as non-control), so they are parsed only with `parse_special` and decode to nothing without `special`.
+  End of generation: `</s>`. The Qwen control-looking / end-of-generation texts are not applied (none exist here).
+* With `parse_special`, a literal `<s>` in the text gives a second BOS, as in llama.cpp.
+
+Validation (2026-12-18, llama.cpp 77ea610b2 = src-m5n on the box; `tools/diff_tekken.sh`): encode in four modes (plain,
+parse_special, add_special, both) and decode of the results (special and not) over the m5n corpus, `tools/mkcorpus_tekken.py`
+(hard cases, 200,000 fuzz lines at the class boundaries, 60,000 special-token lines) and the 40 MB Qwen corpus; whole-file
+encodes; the decode of every id alone. 0 differing lines, for `tekken-num3` and for a copy of the vocabulary set to `tekken`.
 
 ## Chat format
 
@@ -152,6 +178,51 @@ request is read (llama.cpp drops the call); a call cut before its `</function>` 
 arguments); text after a tool call becomes content (llama.cpp ignores it); parameters in any order (llama.cpp's grammar wants
 the required ones first); a value that does not fit its non-string schema is kept as a string (llama.cpp stops parsing).
 
+## Mistral 5 Nano chat format
+
+`tok::make_chat_format(arch)` picks the format by `general.architecture`: `qwen4exp` -> the Qwen4 format above (chat.cpp,
+chat_parse.cpp, unchanged), `nemochonk` -> Mistral (anything else is refused). `engine::ChatBackend` uses it for the prompt,
+the reader and the sampling table (`ChatBackendOptions::architecture`, set by `rue serve` / `rue generate` from the GGUF).
+The rules come from the model's template (`tokenizer.chat_template`, "NemoChonk") and llama.cpp's handler for it
+(`common/parsers/ministral3.cpp`, server request parsing, `tokenize_chat_prompt`):
+
+1. **Text and ids.** The template starts with `<s>`; llama.cpp drops it from the text and the tokenizer adds BOS (id 1), so
+   `ChatPrompt::text` has no `<s>` and `ids` = `[1] + encode(text)`.
+2. **Messages.** System: `[SYSTEM_PROMPT]..[/SYSTEM_PROMPT]`. The first user message gets `[AVAILABLE_TOOLS][tool, tool][/AVAILABLE_TOOLS]`
+   (when there are tools; `{"type": "function", "function": {"name", "description" or "", "parameters" or {}}}`) and
+   `[MODEL_SETTINGS]{"reasoning_effort": "X"}[/MODEL_SETTINGS]`. Consecutive messages of one role are one turn: users are
+   `[INST]a\n\nb[/INST]`, assistants `[THINK]reasoning[/THINK]content`, calls `[TOOL_CALLS]NAME[ARGS]{json}`, then `</s>`.
+   Tool results `[TOOL_RESULTS]..[/TOOL_RESULTS]` in the order of the calls' ids (every result per id), then those no id matches.
+   A system message with reasoning is refused ("Unsupported content for system"); so are argument strings that are not JSON.
+3. **Reasoning effort.** The template knows `low`, `high` (its default) and `max`, and no "off":
+
+   | rue `Effort` (request word)         | template value | llama.cpp with the same word         |
+   |-------------------------------------|----------------|--------------------------------------|
+   | Off (`none`, `enable_thinking:false`) | `high`       | `high` (drops none/off, default applies) |
+   | Low (`low`, `minimal`)              | `low`          | `low`; `minimal` is a 400            |
+   | Medium (`medium`, no effort given)  | `medium_is` (default High) -> `high` | no effort: `high`; `medium` is a 400 |
+   | High (`high`)                       | `high`         | `high`                               |
+   | XHigh (`xhigh`, `max`)              | `max`          | `max`; `xhigh` is a 400              |
+
+   Every request reasons, so `ChatFormat::thinking()` is always true; the chat backend uses the model card's sampling for this
+   architecture (temperature 1.0, top_p 1.0, min_p 0.005: `kMistralDefaults` in engine/chat_backend.hpp).
+4. **Prefill** (last message from the assistant): as llama.cpp, `[THINK]reasoning` plus `[/THINK]content` unless only reasoning
+   was given (then generation goes on inside the reasoning); an empty last assistant message is dropped; two assistant
+   messages at the end and a continued message with tool calls are refused.
+5. **Plain-text mode** (`special_in_messages = false`, llama.cpp's `--no-chat-input-special`): request text is tokenised
+   without control tokens, each piece on its own as llama.cpp's template engine keeps it: every text part of an array
+   content, a tool name, and the JSON of call arguments when they hold a string (template text otherwise).
+6. **Reader.** `[THINK]` is read only as the first token; reasoning is raw and ends at `[/THINK]` or `[TOOL_CALLS]`; content
+   loses its leading white space; with tools (and `tool_choice` not none) `[TOOL_CALLS]NAME[ARGS]{json}` calls follow each
+   other directly, an unknown name or other text after a call ends the answer (dropped, as llama.cpp does). Without tools
+   the markers are content text. Differences: a call cut before its JSON closes is dropped (llama.cpp reports the partial
+   text), white space between `[ARGS]` and the JSON is accepted (llama.cpp returns `{`).
+
+Checked on 2026-12-18 against llama.cpp 77ea610b2 with the model's template (`tools/cases/gen_m5n.py`: 73 named requests +
+200 random conversations, in both tokenisation modes; `gen_m5n_parse.py`: 37 named outputs + 300 random ones): prompt text
+and ids identical except the deliberate differences (`medium`, `minimal`, `xhigh`, empty argument string accepted); reader
+identical except the two above. The golden files keep llama.cpp's answers for `ctest -L unit`.
+
 ## Validation
 
 Oracle: llama.cpp's own code on the box (`tools/oracle_batch`, a batch version of `oracle_tok`: same `common_tokenize`,
@@ -164,4 +235,7 @@ Oracle: llama.cpp's own code on the box (`tools/oracle_batch`, a batch version o
 Contract differences between this tokenizer / chat format and llama.cpp: `Effort::Medium` has no template equivalent; llama.cpp joins text parts
 and system blocks with nothing, the server README says `"\n"` / `"\n\n"`; an empty argument string is `{}` here but a 400 in
 llama.cpp; `tool_choice` required/named needs constrained decoding the engine does not have; the HF-style `special tokens are not
-parsed in messages` statement of docs/MODEL.md is not what llama.cpp does by default.
+parsed in messages` statement of docs/MODEL.md is not what llama.cpp does by default. Mistral 5 Nano: its template takes typed
+content, and llama.cpp joins the text parts of a message with nothing, while the server's OpenAI parser joins them with `"\n"`
+and does not record the part boundaries (`ChatMessage::content_breaks`, filled by chat_json only), so array content through
+the server differs from llama.cpp for this model.

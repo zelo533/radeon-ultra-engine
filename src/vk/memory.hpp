@@ -36,12 +36,14 @@ class Arena {
     Device,         // weights, activations, scratch: VRAM; mapped through the BAR when prefer_mapped and available
     HostToDevice,   // CPU writes, GPU reads: BAR VRAM when available (the GPU reads at VRAM speed), else host memory
     DeviceToHost,   // GPU writes, CPU reads: cached host memory
+    Mail,           // GPU writes, CPU polls inside a submit: Context::MemClass::HostMail when enabled, else as DeviceToHost
   };
   struct Options {
     size_t bytes = 0;               // capacity, at most kMaxArenaBytes
     Kind kind = Kind::Device;
     bool prefer_mapped = true;      // Kind::Device only: use the BAR (DeviceMapped) type when direct_map_available()
     std::string name = "arena";
+    bool concurrent = false;        // shared between the main queue and Context::copy_queue (VK_SHARING_MODE_CONCURRENT; no effect without a copy queue)
     bool stream = false;            // streaming memory: read once per pass, never worth a place in the Infinity Cache (see vk/cache_policy.hpp); only device-local AMD memory is affected
   };
 
@@ -122,6 +124,8 @@ class ArenaSet {
  public:
   struct Options {
     size_t chunk = kMaxArenaBytes;      // size of each new arena (grows to fit one big request)
+    size_t expect = 0;                  // 0 = unknown. Else the bytes the caller will allocate in all (with the alignment slack): a new arena is no larger than what is still expected
+                                        // (a set that needs 2.6 GiB then holds 2 GiB + 0.6 GiB, not 2 GiB + 2 GiB: the last arena of v1.2.0's sequence state was allocated whole)
     uint64_t reserve = Context::default_reserve();   // VRAM left alone (other processes, the desktop)
     bool prefer_mapped = true;
     std::string name = "weights";

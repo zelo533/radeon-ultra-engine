@@ -1,0 +1,354 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "rue_bda.glsl"
+
+// OpExecutionMode DenormPreserve 32: nothing here does float arithmetic (keys are compared as integers), declared for symmetry
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
+
+// nc_idx_select: Mistral 5 Nano lightning indexer, the top 2048 of n = pos0 + c + 1 scores of column c (grid y = column), as
+// ggml_top_k picks them (nc::top_k: std::partial_sort of the indices with data[a] > data[b], libstdc++'s heap algorithm,
+// then the first two swapped). Scores are compared as floats (-0 == +0; NaN scores are not supported).
+// n <= 2048 (no sparse attention): out = 0 .. n-1, then 0xFFFFFFFF.
+// mode 0 (SET, for the sparse attention): the picked cells in ASCENDING order. Radix select (3 passes, 11/11/10 bits) gives the
+//   2048th largest key T, G = #{> T}, E = #{== T}. E == 2048 - G (no tie at the threshold): the set is {>= T}, taken from the
+//   candidates and sorted (or written by one block-wide scan of the column). Otherwise which tied cells partial_sort keeps depends on its heap: the heap is replayed exactly (below)
+//   and its 2048 indices sorted ascending (bitonic, in shared memory).
+// mode 1 (ORDER, for taps / comparisons with llama.cpp's indexer_top_k): always the replay, then libstdc++'s sort_heap and the
+//   swap of the first two: the exact ggml order.
+// Replay: libstdc++ __heap_select on (key, index) pairs in shared memory, run by one lane (make_heap of the first 2048, then
+//   for every later i with key_i > root: pop_heap = adjust_heap(0, 2048, i)); windows of 1024 elements are prefiltered by the
+//   whole workgroup against the current root (the root never decreases, so an element not above it now never enters) and the
+//   candidates are replayed in index order. All loops are bounded.
+// Candidates: one read of the column puts the cells with key >= L (L from 4096 samples; L = 0 when n <= 4096) into shared
+//   memory, about 1.3 K to 1.7 K of them; the radix passes and the ascending set (a counting sort by cell) then run in shared
+//   memory. When the sample was off (fewer than K or more than 4096 candidates) the passes and the scan read the column instead
+//   (the result is the same). 128-bit loads when the column is 16-byte aligned. n = 131072: 39 us against 85 us when the radix
+//   passes read the column (rue-kbench, warm cache).
+// info[c][4] (optional): T key, G, E, path (0 = n <= 2048, 1 = scan, 2 = heap replay).
+layout(local_size_x = 1024) in;
+
+layout(push_constant, std430) uniform PC {
+    RoU32 score;      // [COLS][score_stride] float bits
+    RwU32 out_;       // [COLS][out_stride]
+    RwU32 info;       // [COLS][4] or 0
+    uint pos0;
+    uint score_stride;
+    uint out_stride;
+    uint mode;
+} pc;
+
+const uint K = 2048u;
+const uint CAP = 4096u;   // candidates the shared-memory path holds
+shared uint hist[2048];
+// sm: heap replay hk = [0, K), hi = [K, 2K), ck = [2K, 2K + 1024), ci = [2K + 1024, 2K + 2048); the 4096 samples [0, 4096), then
+// the bin starts [0, 2048); candidate keys [4096, 4096 + CAP), their cells [4096 + CAP, 4096 + 2 CAP); the picked cells in hi
+shared uint sm[4096u + 2u * CAP];
+#define hk(i) sm[(i)]
+#define hi(i) sm[K + (i)]
+#define ck(i) sm[2u * K + (i)]
+#define ci(i) sm[2u * K + 1024u + (i)]
+#define cand_key(i) sm[4096u + (i)]
+#define cand_idx(i) sm[4096u + CAP + (i)]
+shared uint sh_scan[32];
+shared uint sh_digit, sh_above, sh_cnt;
+
+uint to_key(uint u) {
+    if ((u & 0x7fffffffu) == 0u) return 0x80000000u;          // -0 == +0
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0u;           // NaN (unsupported): lowest
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+// exclusive prefix of v over the 1024 threads (total in `total`); every thread calls it
+uint block_excl(uint v, out uint total) {
+    const uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, wave = gl_SubgroupID;
+    const uint nw = gl_NumSubgroups;
+    uint ex = subgroupExclusiveAdd(v);
+    uint ws = subgroupAdd(v);
+    if (lane == 0u) sh_scan[wave] = ws;
+    barrier();
+    uint off = 0u, tot = 0u;
+    for (uint w = 0; w < nw; w++) {
+        uint x = sh_scan[w];
+        off += w < wave ? x : 0u;
+        tot += x;
+    }
+    total = tot;
+    barrier();
+    return off + ex;
+}
+
+// libstdc++ std::__adjust_heap with comp(a, b) = key[a] > key[b] (the root is the smallest), then __push_heap
+void adjust_heap(int hole, int len, uint vk, uint vi) {
+    const int top = hole;
+    int sc = hole;
+    for (int it = 0; it < 16 && sc < (len - 1) / 2; it++) {
+        sc = 2 * (sc + 1);
+        if (hk(sc) > hk(sc - 1)) sc--;
+        hk(hole) = hk(sc);
+        hi(hole) = hi(sc);
+        hole = sc;
+    }
+    if ((len & 1) == 0 && sc == (len - 2) / 2) {
+        sc = 2 * (sc + 1);
+        hk(hole) = hk(sc - 1);
+        hi(hole) = hi(sc - 1);
+        hole = sc - 1;
+    }
+    for (int it = 0; it < 16 && hole > top; it++) {
+        const int parent = (hole - 1) / 2;
+        if (!(hk(parent) > vk)) break;
+        hk(hole) = hk(parent);
+        hi(hole) = hi(parent);
+        hole = parent;
+    }
+    hk(hole) = vk;
+    hi(hole) = vi;
+}
+
+// after hist is filled (and a barrier): the digit (bin) that holds the need-th largest key, bins in descending order;
+// need drops by the count above that bin. Every thread calls it; the caller reads hist[digit] and then sets a barrier.
+uint pick_digit(inout uint need) {
+    const uint tid = gl_LocalInvocationID.x;
+    // thread t holds bins 2047-2t (first) and 2046-2t: descending key order
+    const uint ba = hist[2047u - 2u * tid], bb = hist[2046u - 2u * tid];
+    const uint v = ba + bb;
+    uint tot;
+    const uint ex = block_excl(v, tot);
+    if (ex < need && ex + v >= need) {
+        if (ex + ba >= need) { sh_digit = 2047u - 2u * tid; sh_above = ex; }
+        else { sh_digit = 2046u - 2u * tid; sh_above = ex + ba; }
+    }
+    barrier();
+    need -= sh_above;
+    return sh_digit;
+}
+
+// the need-th largest (from 1) of the 4096 sampled keys sm[0, 4096), its top 22 bits with the low 10 bits zero: a lower bound
+// of that key (two radix passes, 11 + 11 bits)
+uint sample_bound(uint need) {
+    const uint tid = gl_LocalInvocationID.x;
+    uint prefix = 0u, pmask = 0u;
+    for (uint pass = 0; pass < 2u; pass++) {
+        const uint shift = pass == 0u ? 21u : 10u;
+        hist[tid] = 0u;
+        hist[tid + 1024u] = 0u;
+        barrier();
+        for (uint i = tid; i < 4096u; i += 1024u) {
+            const uint k = sm[i];
+            if ((k & pmask) == prefix) atomicAdd(hist[(k >> shift) & 2047u], 1u);
+        }
+        barrier();
+        const uint dg = pick_digit(need);
+        prefix |= dg << shift;
+        pmask |= 2047u << shift;
+        barrier();
+    }
+    return prefix;
+}
+
+// bitonic sort of the K indices in hi, ascending (every thread calls it)
+void sort_hi_ascending() {
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint size = 2u; size <= K; size <<= 1) {
+        for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+            const uint a = 2u * stride * (tid / stride) + (tid % stride), b = a + stride;
+            const bool up = (a & size) == 0u;
+            const uint xa = hi(a), xb = hi(b);
+            if ((xa > xb) == up) { hi(a) = xb; hi(b) = xa; }
+            barrier();
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint col = gl_WorkGroupID.y;
+    const uint n = pc.pos0 + col + 1u;
+    RoU32 sp = RUE_PTR(RoU32, pc.score, col * pc.score_stride * 4u);
+    RwU32 op = RUE_PTR(RwU32, pc.out_, col * pc.out_stride * 4u);
+    const bool has_info = uint64_t(pc.info) != 0ul;
+    if (n <= K) {
+        for (uint i = tid; i < K; i += 1024u) op.v[i] = i < n ? i : 0xffffffffu;
+        if (has_info && tid == 0u) {
+            RwU32 ip = RUE_PTR(RwU32, pc.info, col * 16u);
+            ip.v[0] = 0u; ip.v[1] = 0u; ip.v[2] = 0u; ip.v[3] = 0u;
+        }
+        return;
+    }
+    const uint64_t cbase = uint64_t(pc.score) + uint64_t(col) * uint64_t(pc.score_stride) * 4ul;
+    const bool al = (cbase & 15ul) == 0ul;
+    RoV4 s4 = RoV4(cbase);
+    // ---- candidates: cells with key >= L, L from 4096 samples (n > CAP; else L = 0: every cell) ----
+    // e = the samples expected above the K-th largest key; L = (a lower bound of) the (e + 3 sqrt(e) + 3)-th largest sample, so about
+    // (e + 3 sqrt(e)) n / 4096 cells are >= L: at least K unless the sample is 3 sd off, at most CAP for n up to ~260000.
+    uint L = 0u;
+    if (n > CAP) {
+        for (uint j = tid; j < 4096u; j += 1024u) sm[j] = to_key(sp.v[(j * n) >> 12]);
+        barrier();
+        const uint e = (4096u * K) / n;
+        L = sample_bound(e + 3u * uint(sqrt(float(e))) + 3u);
+    }
+    if (tid == 0u) sh_cnt = 0u;
+    barrier();
+    // one read of the column: the candidates (key, cell) into shared memory, unordered (the first CAP of them). (Four or eight
+    // 128-bit loads per thread and step measured 4 to 12 % faster at n >= 131072 and slower below 40000.)
+    for (uint b0 = 0u; b0 < n; b0 += 4096u) {
+        const uint i0 = b0 + 4u * tid;
+        uint k0 = 0u, k1 = 0u, k2 = 0u, k3 = 0u;
+        if (al && i0 + 3u < n) {
+            const uvec4 u = s4.v[i0 >> 2];
+            k0 = to_key(u.x); k1 = to_key(u.y); k2 = to_key(u.z); k3 = to_key(u.w);
+        } else {
+            if (i0 < n) k0 = to_key(sp.v[i0]);
+            if (i0 + 1u < n) k1 = to_key(sp.v[i0 + 1u]);
+            if (i0 + 2u < n) k2 = to_key(sp.v[i0 + 2u]);
+            if (i0 + 3u < n) k3 = to_key(sp.v[i0 + 3u]);
+        }
+        const bool p0 = i0 < n && k0 >= L, p1 = i0 + 1u < n && k1 >= L, p2 = i0 + 2u < n && k2 >= L, p3 = i0 + 3u < n && k3 >= L;
+        const uint c = (p0 ? 1u : 0u) + (p1 ? 1u : 0u) + (p2 ? 1u : 0u) + (p3 ? 1u : 0u);
+        const uint ex = subgroupExclusiveAdd(c), sum = subgroupAdd(c);
+        uint at = 0u;
+        if (subgroupElect() && sum != 0u) at = atomicAdd(sh_cnt, sum);
+        at = subgroupBroadcastFirst(at) + ex;
+        if (p0) { if (at < CAP) { cand_key(at) = k0; cand_idx(at) = i0; } at++; }
+        if (p1) { if (at < CAP) { cand_key(at) = k1; cand_idx(at) = i0 + 1u; } at++; }
+        if (p2) { if (at < CAP) { cand_key(at) = k2; cand_idx(at) = i0 + 2u; } at++; }
+        if (p3) { if (at < CAP) { cand_key(at) = k3; cand_idx(at) = i0 + 3u; } }
+    }
+    barrier();
+    const uint C = sh_cnt;
+    // K <= C <= CAP: everything below works on the candidates in shared memory. Otherwise (the sample was off) the radix passes
+    // read the column again: with the bound L when C > CAP (at least K cells are >= L), with no bound when C < K.
+    const bool lds = C >= K && C <= CAP;
+    const uint Lg = C >= K ? L : 0u;
+    // ---- radix select of the K-th largest key ----
+    uint need = K, prefix = 0u, pmask = 0u, eq = 0u;
+    for (uint pass = 0; pass < 3u; pass++) {
+        const uint shift = pass == 0u ? 21u : (pass == 1u ? 10u : 0u);
+        const uint dmask = pass == 2u ? 1023u : 2047u;
+        hist[tid] = 0u;
+        hist[tid + 1024u] = 0u;
+        barrier();
+        if (lds) {
+            for (uint i = tid; i < C; i += 1024u) {
+                const uint k = cand_key(i);
+                if ((k & pmask) == prefix) atomicAdd(hist[(k >> shift) & dmask], 1u);
+            }
+        } else {
+            for (uint i = tid; i < n; i += 1024u) {
+                const uint k = to_key(sp.v[i]);
+                if (k >= Lg && (k & pmask) == prefix) atomicAdd(hist[(k >> shift) & dmask], 1u);
+            }
+        }
+        barrier();
+        const uint dg = pick_digit(need);
+        prefix |= dg << shift;
+        pmask |= dmask << shift;
+        eq = hist[dg];
+        barrier();
+    }
+    const uint T = prefix, E = eq, G = K - need;
+    const bool heap = pc.mode != 0u || E != need;
+    if (has_info && tid == 0u) {
+        RwU32 ip = RUE_PTR(RwU32, pc.info, col * 16u);
+        ip.v[0] = T; ip.v[1] = G; ip.v[2] = E; ip.v[3] = heap ? 2u : 1u;
+    }
+    if (!heap && lds) {
+        // ---- the K candidates >= T in ascending cell order: counted into bins of 2^bs cells (at most 2048 bins), placed at
+        // their bin's start in any order, then each written at bin start + #{cells of its bin below it} ----
+        uint bs = 0u;
+        while (((n - 1u) >> bs) >= 2048u) bs++;
+        hist[tid] = 0u;
+        hist[tid + 1024u] = 0u;
+        barrier();
+        for (uint i = tid; i < C; i += 1024u)
+            if (cand_key(i) >= T) atomicAdd(hist[cand_idx(i) >> bs], 1u);
+        barrier();
+        const uint h0 = hist[2u * tid], h1 = hist[2u * tid + 1u];
+        uint tot;
+        const uint ex = block_excl(h0 + h1, tot);
+        sm[2u * tid] = ex;   // bin starts (the samples' area is free now)
+        sm[2u * tid + 1u] = ex + h0;
+        hist[2u * tid] = ex;   // cursors; after the scatter each holds its bin's end
+        hist[2u * tid + 1u] = ex + h0;
+        barrier();
+        for (uint i = tid; i < C; i += 1024u)
+            if (cand_key(i) >= T) hi(atomicAdd(hist[cand_idx(i) >> bs], 1u)) = cand_idx(i);
+        barrier();
+        for (uint p = tid; p < K; p += 1024u) {
+            const uint x = hi(p), b = x >> bs, q1 = hist[b];
+            uint r = sm[b];
+            for (uint q = sm[b]; q < q1; q++) r += hi(q) < x ? 1u : 0u;
+            op.v[r] = x;
+        }
+        return;
+    }
+    if (!heap) {
+        // ---- the set {key >= T}, ascending, from the column: contiguous segments per thread (a multiple of 4 cells), one scan ----
+        const uint seg = (((n + 1023u) / 1024u) + 3u) & ~3u;
+        const uint s0 = min(tid * seg, n), s1 = min(s0 + seg, n);
+        const uint v0 = al ? min(s1, s0 + ((s1 - s0) & ~3u)) : s0;   // [s0, v0) by 128-bit loads (s0 is a multiple of 4)
+        uint cnt = 0u;
+        for (uint i = s0; i < v0; i += 4u) {
+            const uvec4 u = s4.v[i >> 2];
+            cnt += (to_key(u.x) >= T ? 1u : 0u) + (to_key(u.y) >= T ? 1u : 0u) + (to_key(u.z) >= T ? 1u : 0u) + (to_key(u.w) >= T ? 1u : 0u);
+        }
+        for (uint i = v0; i < s1; i++) cnt += to_key(sp.v[i]) >= T ? 1u : 0u;
+        uint tot;
+        uint o = block_excl(cnt, tot);
+        for (uint i = s0; i < v0; i += 4u) {
+            const uvec4 u = s4.v[i >> 2];
+            if (to_key(u.x) >= T && o < K) { op.v[o] = i; o++; }
+            if (to_key(u.y) >= T && o < K) { op.v[o] = i + 1u; o++; }
+            if (to_key(u.z) >= T && o < K) { op.v[o] = i + 2u; o++; }
+            if (to_key(u.w) >= T && o < K) { op.v[o] = i + 3u; o++; }
+        }
+        for (uint i = v0; i < s1; i++)
+            if (to_key(sp.v[i]) >= T && o < K) { op.v[o] = i; o++; }
+        return;
+    }
+    // ---- heap replay ----
+    for (uint j = tid; j < K; j += 1024u) { hk(j) = to_key(sp.v[j]); hi(j) = j; }
+    barrier();
+    if (tid == 0u) {   // __make_heap
+        for (int parent = int(K - 2u) / 2; parent >= 0; parent--) adjust_heap(parent, int(K), hk(parent), hi(parent));
+    }
+    barrier();
+    const uint nwin = (n - K + 1023u) / 1024u;
+    for (uint w = 0; w < nwin; w++) {
+        const uint i = K + w * 1024u + tid;
+        const uint k = i < n ? to_key(sp.v[i]) : 0u;
+        const bool cand = i < n && k > hk(0);
+        uint tot;
+        const uint pos = block_excl(cand ? 1u : 0u, tot);
+        if (cand) { ck(pos) = k; ci(pos) = i; }
+        barrier();
+        if (tid == 0u) {
+            for (uint c = 0; c < tot; c++)
+                if (ck(c) > hk(0)) adjust_heap(0, int(K), ck(c), ci(c));
+        }
+        barrier();
+    }
+    if (pc.mode == 0u) {
+        sort_hi_ascending();
+    } else {
+        if (tid == 0u) {   // __sort_heap, then ggml's swap of the first two
+            for (int last = int(K) - 1; last >= 1; last--) {
+                const uint vk = hk(last), vi = hi(last);
+                hk(last) = hk(0);
+                hi(last) = hi(0);
+                adjust_heap(0, last, vk, vi);
+            }
+            const uint t = hi(0);
+            hi(0) = hi(1);
+            hi(1) = t;
+        }
+        barrier();
+    }
+    op.v[tid] = hi(tid);
+    op.v[tid + 1024u] = hi(tid + 1024u);
+}

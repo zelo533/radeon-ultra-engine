@@ -2,8 +2,33 @@
 # StepPlan + validator + workspace + executor. Depends on rue_common, rue_gguf, rue_quant, rue_vk, rue_kernels.
 find_package(Threads REQUIRED)
 
+# The tests of this directory are registered by add_test() below; the 8-bit cache's copies of them (end of this file) need each test's command line, which get_test_property() cannot give
+# back, so add_test() is wrapped here: the original call is made with every argument as a bracket argument (a ';' inside an argument, as in `--cases "a,b;c,d"`, stays inside it: forwarding
+# ${ARGV} would split it) and the arguments after COMMAND are kept, as the text of bracket arguments, in a global property.
+function(add_test)
+  set(_call "")
+  math(EXPR _lastarg "${ARGC} - 1")
+  foreach(_i RANGE 0 ${_lastarg})
+    string(APPEND _call " [==[${ARGV${_i}}]==]")
+  endforeach()
+  cmake_language(EVAL CODE "_add_test(${_call})")
+  if(ARGV0 STREQUAL "NAME")
+    set(_text "")
+    set(_seen FALSE)
+    math(EXPR _last "${ARGC} - 1")
+    foreach(_i RANGE 2 ${_last})
+      if(_seen)
+        string(APPEND _text " [==[${ARGV${_i}}]==]")
+      elseif(ARGV${_i} STREQUAL "COMMAND")
+        set(_seen TRUE)
+      endif()
+    endforeach()
+    set_property(GLOBAL PROPERTY RUE_CMD_${ARGV1} "${_text}")
+  endif()
+endfunction()
+
 include(RueShaders)
-add_library(rue_engine STATIC manifest.cpp loader.cpp state.cpp host_step.cpp plan.cpp sysinfo.cpp decode_plan.cpp gpu_core.cpp dflash2_gpu.cpp dflash2_plan.cpp prefill_plan.cpp gpu_prefill.cpp window_verify.cpp prefill_taps.cpp anatomy.cpp)
+add_library(rue_engine STATIC manifest.cpp loader.cpp state.cpp kv_cache.cpp host_step.cpp plan.cpp sysinfo.cpp decode_plan.cpp gpu_core.cpp dflash2_gpu.cpp dflash2_plan.cpp prefill_plan.cpp gpu_prefill.cpp window_verify.cpp prefill_taps.cpp anatomy.cpp)
 # (verify_seq.cpp and mtp_drafter.cpp are appended to rue_engine below, the round loop and the copy drafter to rue_serve)
 # the engine's own small shaders (decode_*.comp); they use the act32 include of src/kernels
 rue_add_shaders(rue_engine SYMBOL rue::engine::decode_shaders GLOB "glsl/*.comp"
@@ -43,14 +68,21 @@ add_test(NAME engine_gpu COMMAND rue_engine_gpu_test)
 set_tests_properties(engine_gpu PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 1200)
 
 # The serving path: engines behind the token-level interface (api.hpp) and the chat backend for the HTTP server.
-#   ref_engine.cpp         make_ref_engine: Engine/Session on the CPU reference (src/ref)
-#   gpu_engine.cpp         make_gpu_engine: Engine / Session on GpuCore (gpu_core.cpp, decode_plan.cpp in rue_engine)
+#   api.cpp                make_ref_engine / make_gpu_engine: by the file's architecture to the qwen4 engines below or to rue_nc
+#   ref_engine.cpp         make_qwen4_ref_engine: Engine/Session on the CPU reference (src/ref)
+#   gpu_engine.cpp         make_qwen4_gpu_engine: Engine / Session on GpuCore (gpu_core.cpp, decode_plan.cpp in rue_engine)
 #   serve_sampler.cpp      the CPU sampler (exact rule in serve_sampler.hpp)
 #   chat_backend.cpp       server::Backend: chat prompt -> session -> events (rue_server is only needed by users of it)
 if(TARGET rue_ref AND TARGET rue_tok)
-  add_library(rue_serve STATIC ref_engine.cpp gpu_engine.cpp serve_sampler.cpp chat_backend.cpp)
+  add_library(rue_serve STATIC api.cpp ref_engine.cpp gpu_engine.cpp serve_sampler.cpp chat_backend.cpp)
   target_include_directories(rue_serve PUBLIC "${CMAKE_SOURCE_DIR}/src")
   target_link_libraries(rue_serve PUBLIC rue_engine rue_ref rue_tok rue_gguf rue_json rue_common)
+  # api.cpp: the public factories; they send a nemochonk file to rue_nc (configured later, hence the variable of the top level)
+  if(RUE_HAVE_NC)
+    target_link_libraries(rue_serve PUBLIC rue_nc)
+  else()
+    target_compile_definitions(rue_serve PRIVATE RUE_WITHOUT_NC)
+  endif()
   if(TARGET rue_draft)   # the round loop, the copy drafter and the policy
     target_sources(rue_serve PRIVATE round_loop.cpp copy_drafter.cpp)
     target_link_libraries(rue_serve PUBLIC rue_draft)
@@ -62,6 +94,12 @@ if(TARGET rue_serve)
   target_link_libraries(rue_serve_sampler_test PRIVATE rue_serve)
   add_test(NAME serve_sampler COMMAND rue_serve_sampler_test)
   set_tests_properties(serve_sampler PROPERTIES LABELS unit)
+
+  # the factories' dispatch on the model file's architecture (synthetic metadata-only GGUF files; no model, no card)
+  add_executable(rue_api_dispatch_test api_dispatch_test.cpp)
+  target_link_libraries(rue_api_dispatch_test PRIVATE rue_serve)
+  add_test(NAME api_dispatch COMMAND rue_api_dispatch_test)
+  set_tests_properties(api_dispatch PROPERTIES LABELS unit)
 endif()
 
 # GPU parity and bring-up tool: per block kind errors against the CPU reference in feed mode, chained runs, logits (label gpu + model).
@@ -73,9 +111,12 @@ if(TARGET rue_ref AND TARGET rue_tok)
   # batched prompt reading against plain decode steps, feeds cut at other positions, the oracle
   add_executable(rue-prefillparity gpu_prefill_parity.cpp)
   target_link_libraries(rue-prefillparity PRIVATE rue_serve rue_engine rue_tok)
+  # the multiple-choice test with a long reference text in front of every question (the text is read once, the state restored per question); docs: research/q4ctx/RESULT.md
+  add_executable(rue-iq iq_ctx_main.cpp)
+  target_link_libraries(rue-iq PRIVATE rue_serve rue_engine rue_tok)
   add_executable(rue-gpuqa gpu_qa.cpp)
   target_link_libraries(rue-gpuqa PRIVATE rue_serve rue_engine rue_ref rue_tok)
-  add_test(NAME gpu_qa_ctx COMMAND rue-gpuqa --mode ctxcheck)                    # the 65,536-cell limit is refused before the card is touched
+  add_test(NAME gpu_qa_ctx COMMAND rue-gpuqa --mode ctxcheck)                    # the 131,072-cell limit is refused before the card is touched
   add_test(NAME gpu_qa_edge COMMAND rue-gpuqa --mode edge)                       # Session interface edge cases (32 checks)
   add_test(NAME gpu_qa_det COMMAND rue-gpuqa --mode det --tokens 200)            # two runs, identical tokens and logits
   add_test(NAME gpu_qa_sparseeq COMMAND rue-gpuqa --mode sparseeq --kv 4096)     # dense plan == indexer plan while every block is selected
@@ -201,6 +242,12 @@ if(TARGET rue_tok AND TARGET rue_serve)
   target_compile_definitions(rue-mtpcatch PRIVATE RUE_MTP_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 endif()
 
+# ---- the 8-bit attention cache against the f16 cache on the same tokens (KL and top-1 agreement of the logits; a smoke measurement of the build, not the quality study)
+if(TARGET rue_tok AND TARGET rue_serve)
+  add_executable(rue-kvab kv_ab_test.cpp)
+  target_link_libraries(rue-kvab PRIVATE rue_serve rue_engine rue_tok)
+endif()
+
 # ---- the poison test of the batched prompt read. A chunk's workspace, the staging rows behind its rows and the sequence's not yet written
 # cells are filled with zero / two finite patterns / a quiet NaN / random finite data / the leftovers of the previous read; the sequence state (and with --resid the residual after
 # every block) must be bit-identical for every pattern. The text is this tree's own documents (any natural text does): docs/DESIGN.md, docs/MODEL.md and docs/FORMATS.md are TEST INPUT
@@ -269,4 +316,77 @@ if(TARGET rue_tok AND TARGET rue_serve)
   set_tests_properties(gpu_pfpoison_chain gpu_pfpoison_pats gpu_pfpoison_chunkcap gpu_pfpoison_lifetime gpu_pfpoison_control_lifetime gpu_pfpoison_control_oldfetch PROPERTIES LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 1500)
   set_tests_properties(gpu_pfpoison_tails gpu_pfpoison_mod16 gpu_pfpoison_cross gpu_pfpoison_repro gpu_pfpoison_resid gpu_pfpoison_parity gpu_pfpoison_decode gpu_pfpoison_right
                        gpu_pfpoison_tiles gpu_pfpoison_multi gpu_pfpoison_ngram gpu_pfpoison_snap gpu_pfpoison_draft PROPERTIES LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 1500)
+endif()
+
+# ---- the compressed attention caches (--kv, kv_cache.hpp) ------------------------------------------------------------------------------------------
+# The card suites that read or write the sequence state run a second time with RUE_KV=q8-norot (the 8-bit cache without the rotation: the stored values are the model's own, so the tests that compare
+# them with an oracle still hold) as `q8_gpu_<name>` (the f16 gate selects `^gpu_`, the 8-bit gate `^q8_gpu_`; same exclusions: -E 'wide|_q4k|_q5k'). A test with its own tolerance for the cache (the comparison
+# of two reads that quantise slightly different float values) says so in its tool (gpu_prefill_parity.cpp). The rotated formats (q8, q8q4, nvfp4) store rotated values: the tests that are about
+# consistency (prefill against decode, windows against plain steps, poison) run for them as `kvf_<format>_...` below.
+get_property(_rue_tests DIRECTORY PROPERTY TESTS)
+set(_q8_clones "")
+foreach(_t ${_rue_tests})
+  if(_t MATCHES "^gpu_(decode|qa|round|mtp|window|prefill|pfpoison)" AND NOT _t STREQUAL "gpu_qa_ctx" AND NOT _t MATCHES "^gpu_pfpoison_control")
+    get_property(_text GLOBAL PROPERTY RUE_CMD_${_t})
+    string(APPEND _q8_clones "_add_test(NAME q8_${_t} COMMAND${_text})\n")
+    list(APPEND _q8_names ${_t})
+  endif()
+endforeach()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/q8_tests.cmake" "${_q8_clones}")
+include("${CMAKE_CURRENT_BINARY_DIR}/q8_tests.cmake")
+foreach(_t ${_q8_names})
+  set(_env "RUE_KV=q8-norot")
+  get_test_property(${_t} ENVIRONMENT _e)
+  if(_e)
+    set(_env "${_e};RUE_KV=q8-norot")
+  endif()
+  set_tests_properties(q8_${_t} PROPERTIES ENVIRONMENT "${_env}")
+  foreach(_p LABELS SKIP_RETURN_CODE SKIP_REGULAR_EXPRESSION PASS_REGULAR_EXPRESSION TIMEOUT)
+    get_test_property(${_t} ${_p} _v)
+    if(_v)
+      set_tests_properties(q8_${_t} PROPERTIES ${_p} "${_v}")
+    endif()
+  endforeach()
+endforeach()
+
+# a 131,072-cell context: prompt reading over 65,536 tokens in chunks, decode and verification windows near the end of the cache, poison at large positions.
+if(TARGET rue-wintest AND TARGET rue-pfpoison)
+  # windows (widths 2 .. 8, the default: the wide plans of --window-rows 16 crash the shader compiler of this Mesa, with the f16 cache and v1.2.0 as well: the 'wide' tests are outside the gate) against
+  # plain steps, bit for bit, from position 70,000 (past the 16,384-block limit of the 16-score idx_select) and from 131,000 (the last 72 cells). The context is read with decode steps (about 260 tokens
+  # per second), so the two long ones take 5 and 9 minutes before the windows start.
+  add_test(NAME q8_gpu_kv128k_window_p70000 COMMAND rue-wintest --mode cross --p0 70000 --tokens 120 --kv 131072)
+  add_test(NAME q8_gpu_kv128k_window_p131000 COMMAND rue-wintest --mode cross --p0 131000 --tokens 64 --kv 131072)
+  add_test(NAME q8_gpu_kv128k_window_p131000_poison COMMAND rue-wintest --mode cross --p0 131000 --tokens 64 --kv 131072)
+  set_tests_properties(q8_gpu_kv128k_window_p131000_poison PROPERTIES ENVIRONMENT "${RUE_POISON_ENV};RUE_KV=q8-norot")
+  set_tests_properties(q8_gpu_kv128k_window_p70000 q8_gpu_kv128k_window_p131000 PROPERTIES ENVIRONMENT "RUE_KV=q8-norot")
+  # prompt reading of 131,000 tokens (chunks of 4,096: positions 65,536 .. 131,000 are read by chunks whose sparse attention selects from up to 32,768 blocks) with the workspace and the unwritten cells
+  # poisoned by two patterns and left stale: the sequence state from position 125,000 on (the cells, pooled keys, rings, recurrent states) must be bit-identical
+  add_test(NAME q8_gpu_kv128k_pfpoison COMMAND rue-pfpoison --text ${RUE_PFPOISON_TEXT} --n 131000 --kv 131072 --cap-from 125000 --cases "65000,131000;127000,131000"
+           --pats 0,0x7fc07fc0,0x57a1e0f1)
+  set_tests_properties(q8_gpu_kv128k_pfpoison PROPERTIES ENVIRONMENT "RUE_KV=q8-norot")
+  set_tests_properties(q8_gpu_kv128k_window_p70000 q8_gpu_kv128k_window_p131000 q8_gpu_kv128k_window_p131000_poison q8_gpu_kv128k_pfpoison PROPERTIES LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 3000)
+  # the same four with the f16 cache (the default): the lossless cache serves 131,072 cells since this version
+  add_test(NAME gpu_kv128k_window_p70000 COMMAND rue-wintest --mode cross --p0 70000 --tokens 120 --kv 131072)
+  add_test(NAME gpu_kv128k_window_p131000 COMMAND rue-wintest --mode cross --p0 131000 --tokens 64 --kv 131072)
+  add_test(NAME gpu_kv128k_window_p131000_poison COMMAND rue-wintest --mode cross --p0 131000 --tokens 64 --kv 131072)
+  set_tests_properties(gpu_kv128k_window_p131000_poison PROPERTIES ENVIRONMENT "${RUE_POISON_ENV}")
+  add_test(NAME gpu_kv128k_pfpoison COMMAND rue-pfpoison --text ${RUE_PFPOISON_TEXT} --n 131000 --kv 131072 --cap-from 125000 --cases "65000,131000;127000,131000"
+           --pats 0,0x7fc07fc0,0x57a1e0f1)
+  set_tests_properties(gpu_kv128k_window_p70000 gpu_kv128k_window_p131000 gpu_kv128k_window_p131000_poison gpu_kv128k_pfpoison PROPERTIES LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 3000)
+  # the rotated formats: windows against plain steps at 131,000 and the poison test of the long prompt read (`ctest -R '^kvf_'`)
+  foreach(_f q8 q8q4 nvfp4)
+    add_test(NAME kvf_${_f}_kv128k_window_p131000 COMMAND rue-wintest --mode cross --p0 131000 --tokens 64 --kv 131072)
+    add_test(NAME kvf_${_f}_kv128k_pfpoison COMMAND rue-pfpoison --text ${RUE_PFPOISON_TEXT} --n 131000 --kv 131072 --cap-from 125000 --cases "65000,131000;127000,131000" --pats 0,0x7fc07fc0,0x57a1e0f1)
+    set_tests_properties(kvf_${_f}_kv128k_window_p131000 kvf_${_f}_kv128k_pfpoison PROPERTIES ENVIRONMENT "RUE_KV=${_f}" LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 3000)
+  endforeach()
+endif()
+if(TARGET rue-wintest AND TARGET rue-prefillparity AND TARGET rue-mtpparity)
+  # short consistency tests of the rotated formats: prefill against decode steps, windows against plain steps across the dense / indexer border and at 8,000, the draft block's catch-up
+  foreach(_f q8 q8q4 nvfp4 f16-rot)
+    add_test(NAME kvf_${_f}_prefill_rows256 COMMAND rue-prefillparity --mode rows --inject --n 256 --kv 1024)
+    add_test(NAME kvf_${_f}_window_cross2051 COMMAND rue-wintest --mode cross --p0 2030 --tokens 60 --kv 4096)
+    add_test(NAME kvf_${_f}_window_ctx8k COMMAND rue-wintest --mode cross --p0 8000 --tokens 120 --kv 8448)
+    add_test(NAME kvf_${_f}_mtp_catchup COMMAND rue-mtpparity --mode catchup --seq code --tokens 24)
+    set_tests_properties(kvf_${_f}_prefill_rows256 kvf_${_f}_window_cross2051 kvf_${_f}_window_ctx8k kvf_${_f}_mtp_catchup PROPERTIES ENVIRONMENT "RUE_KV=${_f}" LABELS "gpu;model" SKIP_RETURN_CODE 77 TIMEOUT 1500)
+  endforeach()
 endif()

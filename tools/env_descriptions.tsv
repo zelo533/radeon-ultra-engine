@@ -5,7 +5,7 @@ RUE_NGRAM	user	n-gram table GGUF (default of --ngram)
 RUE_DRAFTER	user	DFlash2 drafter file (default of --drafter)
 RUE_WINDOW_ROWS	user	widest verification window in rows, 1..16 (default of --window-rows; 8 when neither is given); above 8 the wide window plans are built at start-up
 RUE_DRAFTER_DIR	user	directory searched for Qwen4-35B-A3B-DFlash2-Q8_0.gguf
-RUE_DEVICE	user	Vulkan device: index, 0x<pci id> or name substring (default: the RX 7900 XT, PCI id 0x744c)
+RUE_DEVICE	user	Vulkan device: index, 0x<pci id> or name substring (default: the first RDNA3 desktop card, Navi 31 / 32 / 33 = RX 7900 / 7800 / 7700 / 7600; another device is used with a warning)
 RUE_LOG	user	log level: error, warn, info (default), debug
 RUE_REF_THREADS	user	threads of the CPU reference backend (default 16)
 RUE_PREFILL	user	off = read prompts with decode steps instead of the batched path
@@ -26,6 +26,8 @@ RUE_ROUND_TRACE	user	file: one line per model offer, for tools/replay
 RUE_VK_VALIDATION	user	1 = Vulkan validation layer
 RUE_NO_DIRECT_MAP	user	1 = do not write weights through the BAR; use a staging buffer
 RUE_PIPELINE_CACHE	user	file: Vulkan pipeline cache, read at start
+RUE_VRAM_LIMIT_MIB	user	pretend the card has this much device-local memory (heap size, budget and allocations are capped to it; measuring what a 16 GB or 12 GB card would do on a larger one; the speed of the smaller card is not emulated)
+RUE_OFFLOAD	user	qwen4 weights that do not fit the card: auto (default), off or N MiB of routed experts kept in system memory (--offload)
 RUE_VRAM_RESERVE_MIB	user	device memory the engine leaves free when it checks that a load fits (default 512)
 RUE_HEAD_FP_WRONG	test	1 = corrupt the computed head fingerprint on purpose (tests the exact-head fallback)
 RUE_ATTN_CG	exp	attn_part, dense plan: columns per workgroup (0 = automatic)
@@ -206,3 +208,53 @@ RUE_HANDOVER	exp	hand-over between a drafter and the verification window, a sum 
 RUE_HANDOVER_FILE	test	measuring: a file with the RUE_HANDOVER value, read again at the start of every request, so that one server can alternate settings
 RUE_MTP_DUMP	test	PREFIX: write the draft block's head input of every generated position (four chain steps, act32 values) and the card's picks to PREFIX.rec, the texts to PREFIX.seq; forecasts at every position, so drafting speed is not representative
 RUE_IC_SWITCH	exp	with RUE_INFINITY_CACHE: 1 (default) maps the streaming memory back to allocating while a prompt is read in batches and to no-allocate before decoding; 0 leaves the flag on all the time
+RUE_KV	user	attention cache format when --kv is not given: f16 (default), q8, q8q4, nvfp4, with -norot / -rot (docs/ARCHITECTURE.md 2.1)
+RUE_PF_IDXGROUP	exp	rows per group of the indexer scores of a prompt read (default 1024; 512 above 65,536 cells)
+RUE_WS_DUMP	test	1: the layout of every workspace on stderr (name, bytes, offset; total, sum and peak of live bytes)
+RUE_WS_PACK	exp	1: the workspace layout tries four orders of its first-fit packing and keeps the smallest (never larger than the default order; no result changes)
+RUE_BACKTRACE	test	1: rue-wintest prints a backtrace on a fatal signal
+RUE_PIPE_TRACE	test	1: every pipeline that is created is named on stderr (finding the shader that crashes the driver's compiler)
+RUE_M5N_HOST_THREADS	exp	Mistral 5 Nano: host expert worker threads (default 6, 1..64)
+RUE_M5N_HOST_CPUS	exp	Mistral 5 Nano: CPU list for the host expert workers (e.g. 2,3,4,10,11,12; default: physical cores spread over the L3 domains)
+RUE_M5N_WAIT_US	exp	Mistral 5 Nano: how long the host workers wait for a layer's mail before answering with no experts (default 2000)
+RUE_M5N_POLICY	exp	Mistral 5 Nano card engine: VRAM expert cache policy, static (default: filled at load, then after every batched prompt with the most picked experts) or lru (a miss is copied into the least recently used slot)
+RUE_M5N_FILL	exp	Mistral 5 Nano card engine, policy lru: before (the miss is copied to VRAM, then computed there), after (computed from the host tier, copied after the layer) or async (default; computed from the host tier, copied on a second queue beside the decode)
+RUE_M5N_CACHE_MIB	exp	Mistral 5 Nano card engine: VRAM for expert slots in MiB (default: what is free after the dense weights, minus RUE_VRAM_RESERVE_MIB)
+RUE_M5N_HOST_MIB	exp	Mistral 5 Nano card engine: card-readable host memory (GTT) for the host expert tier in MiB (default: the host heap budget minus 2 GiB)
+RUE_M5N_HOSTMOE	exp	Mistral 5 Nano card engine: 1 (default) = experts that stay misses (static, fill=after, RUE_M5N_FILL_MAX) are computed by the host workers (nc_hostmoe, bit-identical) instead of read by the card over PCIe (0 = off)
+RUE_M5N_ONESUB	exp	Mistral 5 Nano card engine: 1 (default; 0 when policy lru fills before / after) = one submit per token; the host answers each MoE router's mail (device-coherent host memory) while the card runs on, and releases the expert kernels with an event (policy static, or lru with RUE_M5N_FILL=async)
+RUE_M5N_PREFILL	exp	Mistral 5 Nano card engine: prompt batch size B; prompts are consumed B tokens at a time layer by layer (dense products in 8-column passes, routed experts grouped by expert over the batch), bit-identical to token-by-token; 0 = token by token (default 2048)
+RUE_M5N_RESEED	exp	Mistral 5 Nano card engine: 1 = after a batched prompt the most picked experts are copied into VRAM (ExpertStore::reseed); 0 = off (default: the rank places them better, for static and lru)
+RUE_M5N_RANK	exp	Mistral 5 Nano card engine: u32 [MoE layers][512] expert pick counts; warm-start order of the VRAM pool and the host tier (default: the built-in rank src/nc/data/m5n-rank.u32; none = by expert id)
+RUE_M5N_FILL_MAX	exp	Mistral 5 Nano card engine, policy lru: at most this many VRAM fills per token (default -1: no limit)
+RUE_M5N_CTX	exp	Mistral 5 Nano card engine: largest context the engine accepts (default 16384; the MQA caches are sized for min(--context, this))
+RUE_M5N_VERBOSE	exp	Mistral 5 Nano card engine: load and memory report on stderr
+RUE_M5N_MODEL	test	Mistral 5 Nano: model of the llama.cpp oracle tools in the m5n build (default of --model there, then RUE_MODEL)
+RUE_NC_STATS	test	kernel parity of nc_moe_up / nc_moe_down / nc_router: print the largest deviation from the ggml order
+RUE_NCGDP_STATS	test	kernel parity of nc_gdp_delta: print per buffer the worst |error| / tolerance and the largest error
+RUE_M5N_HOST_ISA	exp	Mistral 5 Nano: host expert kernels, scalar or avx512 (default: avx512 when the CPU has AVX-512 VNNI)
+RUE_M5N_DRAFT	user	Mistral 5 Nano: drafting when --draft is not given: auto (default, = copy), copy, none (mtp and dflash2 are refused: research/m5n/SPEC.md)
+RUE_M5N_DRAFT_K	exp	Mistral 5 Nano: drafted tokens per verify window when the ladder is off (default 4, at most 7; --window-rows N sets N - 1)
+RUE_M5N_COPY_MIN	exp	Mistral 5 Nano: shortest copy match that drafts when the ladder is off (default 4; RUE_M5N_COPY_LADDER=off)
+RUE_M5N_COPY_LADDER	exp	Mistral 5 Nano: copy-drafter ladder MATCH:DRAFTED[,...] mapping the match length to the drafted tokens (default 16:7; off = RUE_M5N_COPY_MIN and RUE_M5N_DRAFT_K)
+RUE_M5N_CKPT	exp	Mistral 5 Nano: number of state checkpoints kept for prompt-prefix reuse (default 8, 0 = off; research/m5n/CACHE.md)
+RUE_M5N_CKPT_EVERY	exp	Mistral 5 Nano: a checkpoint every this many tokens while a long prompt is read (default 4096, 0 = only at the end of a prompt)
+RUE_M5N_CKPT_VRAM	exp	Mistral 5 Nano: 1 keeps the checkpoints in VRAM instead of host memory (costs expert slots)
+RUE_M5N_CACHE_LOG	exp	Mistral 5 Nano: 1 prints what each request reused (live, checkpoint, nothing), the tokens read and the time
+RUE_M5N_LONG_DIR	test	directory with prose.txt and code.txt for the long prompts (lprose / lcode) of rue-ncgpu spec
+RUE_M5N_IDXBENCH	test	1: rue-ncgpu idx also times the decode indexer score / select dispatches
+RUE_M5N_LATCHECK	test	1: the host MoE workers check whether the latent changed while they read it (debug)
+RUE_M5N_PART1	test	0: one attention-partials dispatch per column instead of one per column group (debug; the single dispatch makes a known driver fault about 15x rarer, research/m5n/SPEC.md)
+RUE_M5N_PARTDBG	test	debug: keep the partials of this block for every column (rue-ncgpu determinism hunt)
+RUE_M5N_PFAT	test	1: debug dumps of the attention output per segment during a batched prompt read
+RUE_M5N_PFDBG	test	1: debug report of the batched prompt read
+RUE_M5N_DBG_ATTN	test	debug: 1 = a barrier after every attention part, 2 = after every merge
+RUE_M5N_DETLOG	test	1: hash log of the host MoE jobs and their mail (determinism hunt)
+RUE_M5N_WTAP_COL	test	rue-ncgpu wtest: the window column whose taps are dumped
+RUE_WTEST_DBG	test	rue-ncgpu wtest: isolate a mismatch (logits or not, window after window)
+RUE_WTEST_REREF	test	rue-ncgpu wtest: how many times a mismatching column is re-read from the reference (default 2)
+RUE_DET_ATTNREP	test	rue-ncgpu: rerun the last attention partials this many times on the same inputs
+RUE_DET_ATTNREP_FULL	test	with RUE_DET_ATTNREP: compare the full partials
+RUE_DET_ATTNREP_SERIAL	test	with RUE_DET_ATTNREP: one dispatch per rerun, serialised
+RUE_DET_STATE	test	rue-ncgpu: state hashes after the prefill, the first block whose state differs
+RUE_DET_TAPS	test	rue-ncgpu: taps on step 0, the first block whose output differs

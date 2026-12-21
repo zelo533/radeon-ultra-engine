@@ -2,15 +2,19 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "rue_bda.glsl"
 #include "attn_rope.glsl"
+#include "kv_fmt_w.glsl"
 
 // attn_prep: the per-token preparation of one attention (QSA) layer for COLS consecutive tokens (docs/MODEL.md 4.7, DESIGN.md 5.3
 // Q4 prologue + review F6.2, DESIGN-windows 0.1):
 //   q head h:   qn = RoPE( rms(q_h) * attn_q_norm )       (rms: x * 1/sqrt(mean(x^2) + 1e-6); RoPE on dims 0..63, pairs (i, i+32),
 //                                                        base 1e7, angle p * 1e7^(-i/32), position p = pos0 + c)
-//   kv head g:  K cell = RoPE( rms(k_g) * attn_k_norm ) as f16 at cache row p;  V cell = f16(v_g)
+//   kv head g:  K cell = RoPE( rms(k_g) * attn_k_norm ) as f16 at cache row p;  V cell = f16(v_g)   (KVK / KVV != 0: quantised from the f32 values, kv_fmt.glsl; ROT = 1: the Walsh-Hadamard rotation of
+//               the q heads and K (256) and V (blocks of 64) after the RoPE, kv_fmt.hpp)
 //   index key:  ring[p mod 37] = f16(raw key);  when p mod 4 == 3 the block b = p/4 is complete: its pooled key
 //               = RoPE_{4b}( rms( mean_{j<4} ring[4b+j] ) * indexer.k_norm ) as f16 in pooled[b]   (the mean of the F16-rounded raw keys)
 // The K/V cells and the pooled key are written HERE, one dispatch before attn_part / idx_score read them: no workgroup of the
@@ -19,6 +23,10 @@
 // (all columns, in one workgroup, because pooling a block needs the keys of the previous columns); y = column (unused for x = 18).
 layout(local_size_x = 256) in;
 layout(constant_id = 1) const uint COLS = 1;
+layout(constant_id = 16) const uint KVK = 0;      // format of the K cells: 0 f16, 1 q8, 2 q4, 3 nvfp4 (kv_fmt.glsl), quantised from the f32 values computed here
+layout(constant_id = 17) const uint KVV_ = 0xFFFFFFFFu;   // format of the V cells; the default (unset) is the format of K
+const uint KVV = KVV_ == 0xFFFFFFFFu ? KVK : KVV_;
+layout(constant_id = 18) const uint ROT = 0;      // 1: q and K are rotated by the 256-point Walsh-Hadamard transform, V by the 64-point one (after the RoPE)
 
 layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer CoU16 { uint16_t v[]; };
 
@@ -81,6 +89,44 @@ float rope256(float y, uint p) {
     return o;
 }
 
+// normalised Walsh-Hadamard transform of blocks of n (64 or 256) values, thread t holds element t: the butterfly of kv_fmt.hpp wht() (stage s = 1, 2, 4 ...), times 1 / sqrt(n) (exact)
+float fwht(float v, uint n) {
+    const uint t = gl_LocalInvocationID.x;
+    for (uint s = 1u; s < n; s <<= 1) {
+        if (s < 32u) {
+            const float pv = subgroupShuffleXor(v, s);
+            v = (t & s) != 0u ? pv - v : v + pv;
+        } else {
+            sh_y[t] = v;
+            barrier();
+            const float pv = sh_y[t ^ s];
+            barrier();
+            v = (t & s) != 0u ? pv - v : v + pv;
+        }
+    }
+    return v * (n == 64u ? 0.125 : 0.0625);
+}
+
+// writes the value x of dim t of (cell p, head g) into the K or V cache `base` (format F); every thread of the workgroup calls it (the quantisers use the subgroup)
+void kvf_put(uint64_t base, uint F, uint p, uint g, uint t, float x) {
+    if (F == 0u) {
+        RUE_PTR(RwU16, base, (p * 512u + g * 256u + t) * 2u).v[0] = f16bits(x);
+    } else if (F == 1u) {
+        // the 256 threads of the workgroup are 8 groups of 32 (one wave each): the scale of a group is a wave-wide max
+        uint sb;
+        const int q = kv8_quant(x, sb);
+        RUE_PTR(RwU8, base, kv8_val(p, g) + t).v[0] = uint8_t(q & 255);
+        if ((t & 31u) == 0u) RUE_PTR(RwU16, base, kv8_scl(p, g) + (t >> 5) * 2u).v[0] = uint16_t(sb);
+    } else {
+        uint sb;
+        const int q = F == 2u ? kvf_quant_q4(x, sb) : kvf_quant_fp4(x, sb);
+        const int qn = subgroupShuffleXor(q, 1u);
+        if ((t & 1u) == 0u) RUE_PTR(RwU8, base, kvf_val(F, p, g) + (t >> 1)).v[0] = uint8_t(q | (qn << 4));
+        if (F == 2u) { if ((t & 31u) == 0u) RUE_PTR(RwU16, base, kvf_scl(F, p, g) + (t >> 5) * 2u).v[0] = uint16_t(sb); }
+        else { if ((t & 15u) == 0u) RUE_PTR(RwU8, base, kvf_scl(F, p, g) + (t >> 4)).v[0] = uint8_t(sb); }
+    }
+}
+
 void main() {
     const uint t = gl_LocalInvocationID.x;
     const uint item = gl_WorkGroupID.x;
@@ -93,6 +139,7 @@ void main() {
             float y = rms256(x, pc.qnw.v[t]);
             if (uint64_t(pc.qdbg) != 0ul) pc.qdbg.v[(c * 16u + h) * 256u + t] = y;
             float o = rope256(y, p);
+            if (ROT != 0u) o = fwht(o, 256u);
             pc.qn.v[(c * 16u + h) * 256u + t] = o;
         } else {
             const uint g = item - 16u;
@@ -100,8 +147,16 @@ void main() {
             float y = rms256(x, pc.knw.v[t]);
             if (uint64_t(pc.kdbg) != 0ul) pc.kdbg.v[(c * 2u + g) * 256u + t] = y;
             float o = rope256(y, p);
-            pc.kc.v[p * 512u + g * 256u + t] = f16bits(o);
-            pc.vc.v[p * 512u + g * 256u + t] = f16bits(pc.vraw.v[c * 512u + g * 256u + t]);
+            if (ROT != 0u) o = fwht(o, 256u);
+            if (KVK == 0u && KVV == 0u && ROT == 0u) {
+                pc.kc.v[p * 512u + g * 256u + t] = f16bits(o);
+                pc.vc.v[p * 512u + g * 256u + t] = f16bits(pc.vraw.v[c * 512u + g * 256u + t]);
+            } else {
+                float vx = pc.vraw.v[c * 512u + g * 256u + t];
+                if (ROT != 0u) vx = fwht(vx, 64u);
+                kvf_put(uint64_t(pc.kc), KVK, p, g, t, o);
+                kvf_put(uint64_t(pc.vc), KVV, p, g, t, vx);
+            }
         }
         return;
     }
